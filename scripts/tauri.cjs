@@ -6,6 +6,15 @@ const path = require('node:path');
 const repoRoot = path.resolve(__dirname, '..');
 const cargoBinPath = path.join(os.homedir(), '.cargo', 'bin');
 
+const APPLE_SIGNING_ENV_KEYS = [
+  'APPLE_SIGNING_IDENTITY',
+  'APPLE_ID',
+  'APPLE_PASSWORD',
+  'APPLE_TEAM_ID',
+  'APPLE_CERTIFICATE',
+  'APPLE_CERTIFICATE_PASSWORD',
+];
+
 function withToolchainPaths(options = {}) {
   const currentPath = process.env.PATH || '';
   const extraPaths = [cargoBinPath].filter((dir) => fs.existsSync(dir));
@@ -13,13 +22,23 @@ function withToolchainPaths(options = {}) {
     ? `${extraPaths.join(path.delimiter)}${path.delimiter}${currentPath}`
     : currentPath;
 
+  const env = {
+    ...process.env,
+    ...options.env,
+    PATH: pathValue,
+  };
+
+  // GitHub Actions expands unset secrets.APPLE_* to empty strings, which causes
+  // Tauri CLI on macOS to run `codesign --sign ""` and fail on personal builds.
+  for (const key of APPLE_SIGNING_ENV_KEYS) {
+    if (!String(env[key] ?? '').trim()) {
+      delete env[key];
+    }
+  }
+
   return {
     ...options,
-    env: {
-      ...process.env,
-      ...options.env,
-      PATH: pathValue,
-    },
+    env,
   };
 }
 
