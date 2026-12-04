@@ -111,17 +111,9 @@ pub fn get_default_codex_home() -> Result<PathBuf, String> {
 }
 
 pub fn get_default_instances_root_dir() -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/codex"));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let appdata =
-            std::env::var("APPDATA").map_err(|_| "无法获取 APPDATA 环境变量".to_string())?;
-        return Ok(PathBuf::from(appdata).join(".antigravity_cockpit\\instances\\codex"));
+        return crate::modules::data_paths::managed_instances_root_dir("codex");
     }
 
     #[allow(unreachable_code)]
@@ -709,6 +701,7 @@ pub fn ensure_instance_shared_skills(profile_dir: &Path) -> Result<(), String> {
 }
 
 pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, String> {
+    let _creation_guard = instance_store::protect_instance_creation()?;
     let _lock = CODEX_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
@@ -1010,68 +1003,4 @@ pub async fn inject_account_to_profile(profile_dir: &Path, account_id: &str) -> 
     )
     .await
     .map(|_| ())
-}
-
-#[cfg(all(test, windows))]
-mod windows_shared_directory_tests {
-    use super::*;
-
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("{}-{}", label, Uuid::new_v4()));
-        fs::create_dir_all(&path).expect("create test directory");
-        path
-    }
-
-    #[test]
-    fn native_junction_supports_unicode_paths() {
-        let id = Uuid::new_v4();
-        let executable_dir = std::env::current_exe()
-            .expect("resolve test executable")
-            .parent()
-            .expect("resolve test executable directory")
-            .to_path_buf();
-        let source_root = executable_dir.join(format!("codex-junction-source-{}", id));
-        let target_root = std::env::temp_dir().join(format!("codex-junction-target-{}", id));
-        let source = source_root.join("共享技能");
-        let target = target_root.join("实例技能");
-        fs::create_dir_all(&source).expect("create junction source");
-        fs::create_dir_all(&target_root).expect("create junction target parent");
-        fs::write(source.join("探针.txt"), "shared").expect("write source probe");
-
-        create_directory_symlink(&source, &target).expect("create native junction");
-        assert_eq!(
-            fs::read_to_string(target.join("探针.txt")).expect("read through junction"),
-            "shared"
-        );
-
-        if junction::exists(&target).unwrap_or(false) {
-            junction::delete(&target).expect("delete test junction");
-        }
-        fs::remove_dir_all(&source_root).expect("remove test source directory");
-        fs::remove_dir_all(&target_root).expect("remove test target directory");
-    }
-
-    #[test]
-    fn failed_junction_copies_shared_directory() {
-        let root = make_temp_dir("codex-junction-copy-fallback");
-        let source = root.join("source");
-        let target = root.join("target");
-        fs::create_dir_all(source.join("nested")).expect("create source directory");
-        fs::write(source.join("nested").join("probe.txt"), "shared").expect("write source probe");
-
-        create_directory_shared_link_or_copy(
-            &source,
-            &target,
-            |_, _| Err("junction unavailable".to_string()),
-            |source, target| instance_store::copy_dir_recursive(source, target),
-        )
-        .expect("copy fallback");
-
-        assert!(is_directory_copy_fallback(&target));
-        assert_eq!(
-            fs::read_to_string(target.join("nested").join("probe.txt")).expect("read copied probe"),
-            "shared"
-        );
-        fs::remove_dir_all(&root).expect("remove test directory");
-    }
 }

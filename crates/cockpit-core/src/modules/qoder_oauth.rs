@@ -1,31 +1,44 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use url::Url;
 use uuid::Uuid;
 
 use crate::models::qoder::{QoderAccount, QoderOAuthStartResponse};
-use crate::modules::{config, logger, qoder_account, qoder_instance};
+use crate::modules::qoder_channel::{
+    ide_source, preserve_refresh_source, Channel, CredentialSource,
+};
+use crate::modules::{logger, qoder_account, qoder_identity, qoder_instance};
+
+const REAUTH_REQUIRED: &str = "QODER_REAUTH_REQUIRED";
+const OPENAPI_UNAVAILABLE: &str = "QODER_SESSION_ENDPOINT_UNAVAILABLE";
+const UNAUTHORIZED: &str = "QODER_OPENAPI_UNAUTHORIZED";
+const RENEWAL_WINDOW_MS: i64 = 3 * 24 * 60 * 60 * 1000;
+type RefreshLock = tokio::sync::Mutex<()>;
+static REFRESH_LOCKS: LazyLock<Mutex<HashMap<String, Weak<RefreshLock>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 const OAUTH_TIMEOUT_SECONDS: i64 = 600;
 const OAUTH_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_LOGIN_BASE_URL: &str = "https://qoder.com/device/selectAccounts";
 const DEFAULT_OPENAPI_BASE_URL: &str = "https://openapi.qoder.sh";
-const QODER_CLI_BROWSER_LOGIN_CLIENT_ID: &str = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb";
+const QODER_IDE_REDIRECT_URI: &str = "qoder-ide://aicoding.aicoding-agent/login-success";
 const QODER_DEVICE_LOGIN_CHALLENGE_METHOD: &str = "S256";
+const DEVICE_TOKEN_REFRESH_PATH: &str = "/api/v1/deviceToken/refresh";
 const DEVICE_TOKEN_POLL_PATH: &str = "/api/v1/deviceToken/poll";
 const USER_INFO_PATH: &str = "/api/v1/userinfo";
 const USER_STATUS_PATH: &str = "/api/v3/user/status";
 const DATA_POLICY_PATH: &str = "/api/v2/config/getDataPolicy";
 const USER_PLAN_PATH: &str = "/api/v2/user/plan";
-const CREDIT_USAGE_PATH: &str = "/api/v2/quota/usage";
+const CREDIT_USAGE_PATH: &str = "/sash/api/v2/me/usage";
 const AUTH_STATUS_AUTHORIZED: i64 = 2;
 const AUTH_STATUS_IP_BANNED_ERROR: i64 = 6;
 const AUTH_STATUS_APP_DISABLED_ERROR: i64 = 7;
@@ -40,12 +53,12 @@ const WHITELIST_NOT_ALLOW: i64 = 7;
 #[derive(Debug, Clone)]
 struct PendingOAuthState {
     login_id: String,
+    channel: Channel,
     expected_nonce: String,
     code_verifier: String,
     challenge_method: String,
     openapi_base_url: String,
-    machine_token: Option<String>,
-    machine_type: Option<String>,
+    machine_info: Option<QoderMachineInfo>,
     verification_uri: String,
     expires_at: i64,
     cancelled: bool,
@@ -55,6 +68,11 @@ struct PendingOAuthState {
 struct QoderMachineInfo {
     token: String,
     machine_type: Option<String>,
+    machine_code: Option<String>,
+    machine_id: Option<String>,
+    machine_hostname: Option<String>,
+    machine_os: Option<String>,
+    cosy_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +82,16 @@ struct QoderMachineTokenCache {
     token: Option<String>,
     #[serde(default, rename = "type")]
     machine_type: Option<String>,
+    #[serde(default, rename = "code")]
+    machine_code: Option<String>,
+    #[serde(default, rename = "id")]
+    machine_id: Option<String>,
+    #[serde(default, rename = "hostname")]
+    machine_hostname: Option<String>,
+    #[serde(default, rename = "os")]
+    machine_os: Option<String>,
+    #[serde(default, rename = "version")]
+    cosy_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,12 +133,12 @@ fn generate_pkce_verifier() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn generate_pkce_challenge(verifier: &str) -> String {
+pub(crate) fn generate_pkce_challenge(verifier: &str) -> String {
     let digest = Sha256::digest(verifier.as_bytes());
     URL_SAFE_NO_PAD.encode(digest)
 }
 
-fn generate_login_nonce() -> String {
+pub(crate) fn generate_login_nonce() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
@@ -133,9 +161,11 @@ fn resolve_qoder_cli_login_endpoint() -> String {
 
 fn build_cli_device_login_url(
     login_base_url: &str,
+    redirect_uri: &str,
     nonce: &str,
     challenge: &str,
     challenge_method: &str,
+    machine_token: Option<&str>,
     machine_id: Option<&str>,
 ) -> Result<String, String> {
     let mut url =
@@ -145,12 +175,37 @@ fn build_cli_device_login_url(
         query_pairs.append_pair("nonce", nonce);
         query_pairs.append_pair("challenge", challenge);
         query_pairs.append_pair("challenge_method", challenge_method);
-        query_pairs.append_pair("client_id", QODER_CLI_BROWSER_LOGIN_CLIENT_ID);
+        query_pairs.append_pair("redirect_uri", redirect_uri);
+        if let Some(machine_token) =
+            machine_token.and_then(|value| normalize_non_empty(Some(value)))
+        {
+            query_pairs.append_pair("machine_token", &machine_token);
+        }
         if let Some(machine_id) = machine_id.and_then(|value| normalize_non_empty(Some(value))) {
             query_pairs.append_pair("machine_id", &machine_id);
         }
     }
     Ok(url.to_string())
+}
+
+fn installed_ide_redirect_uri() -> &'static str {
+    let Some(executable) = crate::modules::process::resolve_qoder_launch_path().ok() else {
+        return QODER_IDE_REDIRECT_URI;
+    };
+    let legacy = build_qoder_product_file_candidates(&executable)
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "product.json"))
+        .filter_map(|path| fs::read(path).ok())
+        .find_map(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .is_some_and(|product| {
+            product.get("deeplinkUrlProtocol").is_none()
+                && product.get("urlProtocol").and_then(Value::as_str) == Some("qoder")
+        });
+    if legacy {
+        "qoder://aicoding.aicoding-agent/login-success"
+    } else {
+        QODER_IDE_REDIRECT_URI
+    }
 }
 
 fn parse_expire_timestamp_ms(raw: Option<&str>) -> Option<String> {
@@ -232,6 +287,9 @@ fn ensure_user_status_allowed(user_status: &Value) -> Result<(), String> {
         .and_then(|value| normalize_non_empty(Some(value)))
         .is_some();
 
+    if whitelist_status.as_deref() == Some("LoginExpire") {
+        return Err(UNAUTHORIZED.into());
+    }
     if !has_user_id {
         return Err("Qoder 用户状态缺少 id，无法确认登录身份".to_string());
     }
@@ -239,7 +297,6 @@ fn ensure_user_status_allowed(user_status: &Value) -> Result<(), String> {
     match whitelist_status.as_deref() {
         Some("NoIpPermission") => Err("企业设置了 IP 白名单，当前 IP 无法登录".to_string()),
         Some("AppDisable") => Err("Qoder 应用已被停用，无法登录".to_string()),
-        Some("LoginExpire") => Err("Qoder 登录已失效，请重试".to_string()),
         Some("NotAllow") | Some("NOT_ALLOW") => Err("当前账号暂无 Qoder 使用权限".to_string()),
         _ => Ok(()),
     }
@@ -263,7 +320,7 @@ fn build_qoder_product_file_candidates(base_path: &Path) -> Vec<PathBuf> {
         let Some(name) = ancestor.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        if name.eq_ignore_ascii_case("Qoder.app") {
+        if name.eq_ignore_ascii_case("Qoder.app") || name.eq_ignore_ascii_case("Qoder IDE.app") {
             app_roots.push(ancestor.to_path_buf());
             break;
         }
@@ -279,7 +336,12 @@ fn build_qoder_product_file_candidates(base_path: &Path) -> Vec<PathBuf> {
     }
 
     if app_roots.is_empty() {
-        app_roots.push(base_path.to_path_buf());
+        let root = if base_path.is_file() {
+            base_path.parent().unwrap_or(base_path)
+        } else {
+            base_path
+        };
+        app_roots.push(root.to_path_buf());
     }
 
     let mut candidates = Vec::new();
@@ -315,62 +377,15 @@ fn read_version_from_json_file(path: &Path) -> Option<String> {
 }
 
 fn detect_qoder_product_version() -> Option<String> {
-    let mut base_paths: Vec<PathBuf> = Vec::new();
-    let configured_path = config::get_user_config().qoder_app_path.trim().to_string();
-    if !configured_path.is_empty() {
-        base_paths.push(PathBuf::from(configured_path));
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        base_paths.push(PathBuf::from("/Applications/Qoder.app"));
-        base_paths.push(PathBuf::from(
-            "/Applications/Qoder.app/Contents/MacOS/Qoder",
-        ));
-        base_paths.push(PathBuf::from(
-            "/Applications/Qoder.app/Contents/MacOS/Electron",
-        ));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            base_paths.push(
-                PathBuf::from(&local_app_data)
-                    .join("Programs")
-                    .join("Qoder")
-                    .join("Qoder.exe"),
-            );
-        }
-        if let Ok(program_files) = std::env::var("ProgramFiles") {
-            base_paths.push(PathBuf::from(program_files).join("Qoder").join("Qoder.exe"));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        base_paths.push(PathBuf::from("/usr/share/qoder"));
-        base_paths.push(PathBuf::from("/opt/Qoder"));
-        if let Some(home) = dirs::home_dir() {
-            base_paths.push(home.join(".local").join("share").join("Qoder"));
-        }
-    }
-
-    for base_path in base_paths {
-        for candidate in build_qoder_product_file_candidates(&base_path) {
-            if let Some(version) = read_version_from_json_file(&candidate) {
-                return Some(version);
-            }
-        }
-    }
-
-    None
+    let executable = crate::modules::process::resolve_qoder_launch_path().ok()?;
+    build_qoder_product_file_candidates(&executable)
+        .iter()
+        .find_map(|path| read_version_from_json_file(path))
 }
 
-fn build_qoder_status_headers(
+fn build_qoder_headers(
     token: &str,
-    machine_token: Option<&str>,
-    machine_type: Option<&str>,
+    machine_info: Option<&QoderMachineInfo>,
 ) -> reqwest::header::HeaderMap {
     use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 
@@ -382,34 +397,66 @@ fn build_qoder_status_headers(
     if let Ok(value) = HeaderValue::from_str("application/json") {
         headers.insert(ACCEPT, value);
     }
-    let cosy_version = detect_qoder_product_version();
+    let cosy_version = machine_info
+        .and_then(|value| value.cosy_version.clone())
+        .or_else(detect_qoder_product_version);
     if let Some(version) = cosy_version.as_deref() {
         if let Ok(value) = HeaderValue::from_str(&version) {
             headers.insert("Cosy-Version", value);
         }
     }
-    if let Some(machine_token) = machine_token.and_then(|value| normalize_non_empty(Some(value))) {
+    if let Some(machine_token) = machine_info
+        .map(|value| value.token.as_str())
+        .and_then(|value| normalize_non_empty(Some(value)))
+    {
         if let Ok(value) = HeaderValue::from_str(&machine_token) {
             headers.insert("Cosy-MachineToken", value);
         }
     }
-    if let Some(machine_type) = machine_type.and_then(|value| normalize_non_empty(Some(value))) {
+    if let Some(machine_type) = machine_info
+        .and_then(|value| value.machine_type.as_deref())
+        .and_then(|value| normalize_non_empty(Some(value)))
+    {
         if let Ok(value) = HeaderValue::from_str(&machine_type) {
             headers.insert("Cosy-MachineType", value);
         }
     }
-    if let Ok(value) = HeaderValue::from_str(&build_cosy_machine_os()) {
+    let machine_os = machine_info
+        .and_then(|value| value.machine_os.as_deref())
+        .and_then(|value| normalize_non_empty(Some(value)))
+        .unwrap_or_else(build_cosy_machine_os);
+    if let Ok(value) = HeaderValue::from_str(&machine_os) {
         headers.insert("Cosy-MachineOS", value);
+    }
+    for (header, value) in [
+        (
+            "Cosy-MachineCode",
+            machine_info.and_then(|v| v.machine_code.as_deref()),
+        ),
+        (
+            "Cosy-MachineId",
+            machine_info.and_then(|v| v.machine_id.as_deref()),
+        ),
+        (
+            "Cosy-MachineHostname",
+            machine_info.and_then(|v| v.machine_hostname.as_deref()),
+        ),
+    ] {
+        if let Some(value) = value.and_then(|value| normalize_non_empty(Some(value))) {
+            if let Ok(header_value) = HeaderValue::from_str(&value) {
+                headers.insert(header, header_value);
+            }
+        }
     }
     if let Ok(value) = HeaderValue::from_str("0") {
         headers.insert("Cosy-ClientType", value);
     }
     logger::log_info(&format!(
-        "[Qoder OAuth] 构造状态请求头: has_cosy_version={}, has_machine_token={}, has_machine_type={}, machine_os={}",
+        "[Qoder OAuth] 构造请求头: has_cosy_version={}, has_machine_token={}, has_machine_type={}, machine_os={}",
         cosy_version.is_some(),
-        machine_token.is_some(),
-        machine_type.is_some(),
-        build_cosy_machine_os()
+        machine_info.is_some_and(|value| !value.token.is_empty()),
+        machine_info.and_then(|value| value.machine_type.as_ref()).is_some(),
+        machine_os
     ));
     headers
 }
@@ -476,7 +523,9 @@ fn merge_user_status_into_user_info(
     copy_optional_field(user_status, map, "isSubAccount", "isSubAccount");
     copy_optional_field(user_status, map, "quota", "quota");
     copy_optional_field(user_status, map, "isQuotaExceeded", "isQuotaExceeded");
-    copy_optional_field(user_status, map, "orgId", "orgId");
+    if qoder_identity::field(Some(user_status), "orgId").is_some() {
+        copy_optional_field(user_status, map, "orgId", "orgId");
+    }
     copy_optional_field(user_status, map, "orgName", "orgName");
     copy_optional_field(user_status, map, "yxUid", "yxUid");
     copy_optional_field(user_status, map, "staffId", "staffId");
@@ -512,8 +561,46 @@ fn merge_user_status_into_user_info(
     }
 }
 
+type AccountProxyFuture = std::pin::Pin<Box<dyn std::future::Future<
+    Output = Result<Option<reqwest::Proxy>, String>> + Send>>;
+type AccountProxyResolver = fn(String, String) -> AccountProxyFuture;
+static ACCOUNT_PROXY_RESOLVER: OnceLock<AccountProxyResolver> = OnceLock::new();
+
+pub fn set_account_proxy_resolver(resolver: AccountProxyResolver) {
+    let _ = ACCOUNT_PROXY_RESOLVER.set(resolver);
+}
+
 fn build_reqwest_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    build_client_with_proxy(None)
+}
+
+async fn build_account_client(account: &QoderAccount) -> Result<reqwest::Client, String> {
+    let Some(resolve) = ACCOUNT_PROXY_RESOLVER.get() else { return build_reqwest_client(); };
+    let platform = if crate::modules::qoder_channel::credential_source(account)? == CredentialSource::PublicCn {
+        "qoder_cn"
+    } else {
+        "qoder"
+    };
+    build_client_with_proxy(resolve(platform.to_owned(), account.id.clone()).await?)
+}
+
+fn build_client_with_proxy(proxy: Option<reqwest::Proxy>) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder();
+    match proxy {
+        Some(proxy) => builder.no_proxy().proxy(proxy),
+        None => builder,
+    }
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let same_origin = attempt
+                .previous()
+                .first()
+                .is_some_and(|url| url.origin() == attempt.url().origin());
+            if same_origin && attempt.previous().len() < 10 {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|err| format!("创建 Qoder HTTP 客户端失败: {}", err))
@@ -589,6 +676,9 @@ async fn fetch_openapi_json(
         .await
         .map_err(|err| format!("请求 Qoder OpenAPI 失败 ({}): {}", path, err))?;
     let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(UNAUTHORIZED.into());
+    }
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         return Err(format!(
@@ -608,16 +698,9 @@ async fn fetch_qoder_user_info(
     client: &reqwest::Client,
     openapi_base_url: &str,
     token: &str,
+    machine_info: Option<&QoderMachineInfo>,
 ) -> Result<Value, String> {
-    use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
-
-    let mut headers = HeaderMap::new();
-    let bearer = format!("Bearer {}", token);
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&bearer)
-            .map_err(|err| format!("构造 Qoder userinfo 授权头失败: {}", err))?,
-    );
+    let headers = build_qoder_headers(token, machine_info);
     fetch_openapi_json(client, openapi_base_url, USER_INFO_PATH, headers, &[]).await
 }
 
@@ -625,10 +708,9 @@ async fn fetch_qoder_user_status_bundle(
     client: &reqwest::Client,
     openapi_base_url: &str,
     token: &str,
-    machine_token: Option<&str>,
-    machine_type: Option<&str>,
+    machine_info: Option<&QoderMachineInfo>,
 ) -> Result<(Value, Option<Value>), String> {
-    let status_headers = build_qoder_status_headers(token, machine_token, machine_type);
+    let status_headers = build_qoder_headers(token, machine_info);
     let status = fetch_openapi_json(
         client,
         openapi_base_url,
@@ -655,16 +737,9 @@ async fn fetch_qoder_user_plan(
     client: &reqwest::Client,
     openapi_base_url: &str,
     token: &str,
+    machine_info: Option<&QoderMachineInfo>,
 ) -> Result<Value, String> {
-    use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
-
-    let mut headers = HeaderMap::new();
-    let bearer = format!("Bearer {}", token);
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&bearer)
-            .map_err(|err| format!("构造 Qoder user plan 授权头失败: {}", err))?,
-    );
+    let headers = build_qoder_headers(token, machine_info);
     fetch_openapi_json(client, openapi_base_url, USER_PLAN_PATH, headers, &[]).await
 }
 
@@ -672,17 +747,25 @@ async fn fetch_qoder_credit_usage(
     client: &reqwest::Client,
     openapi_base_url: &str,
     token: &str,
+    _machine_info: Option<&QoderMachineInfo>,
 ) -> Result<Value, String> {
-    use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
-
-    let mut headers = HeaderMap::new();
-    let bearer = format!("Bearer {}", token);
+    // Official 1.38 uses raw Authorization headers for the usage endpoint.
+    let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&bearer)
-            .map_err(|err| format!("构造 Qoder credit usage 授权头失败: {}", err))?,
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {}", token)
+            .parse()
+            .map_err(|_| "QODER_USAGE_INVALID_AUTH_HEADER".to_string())?,
     );
-    fetch_openapi_json(client, openapi_base_url, CREDIT_USAGE_PATH, headers, &[]).await
+    let value =
+        fetch_openapi_json(client, openapi_base_url, CREDIT_USAGE_PATH, headers, &[]).await?;
+    if !crate::modules::qoder_usage::is_envelope(&value)
+        && value.get("totalUsagePercentage").is_none()
+        && value.get("userQuota").is_none()
+    {
+        return Err("QODER_USAGE_RESPONSE_INVALID".into());
+    }
+    Ok(value)
 }
 
 fn get_string_at_path(root: &Value, path: &[&str]) -> Option<String> {
@@ -693,8 +776,8 @@ fn get_string_at_path(root: &Value, path: &[&str]) -> Option<String> {
     value_to_string(current)
 }
 
-fn extract_access_token_from_account(account: &QoderAccount) -> Option<String> {
-    let user_info = account.auth_user_info_raw.as_ref()?;
+pub(crate) fn access_token_from_info(user_info: Option<&Value>) -> Option<String> {
+    let user_info = user_info?;
     let candidate_paths: &[&[&str]] = &[
         &["token"],
         &["securityOauthToken"],
@@ -752,6 +835,16 @@ fn ensure_refresh_identity_consistent(
         }
     }
 
+    let scope = qoder_identity::scope(
+        target.auth_user_info_raw.as_ref(),
+        target.auth_user_plan_raw.as_ref(),
+    );
+    let returned = qoder_identity::scope(Some(user_status), None);
+    if (scope.1.is_some() && user_status.get("orgId").is_some() && scope.1 != returned.1)
+        || matches!((scope.0, returned.0), (Some(left), Some(right)) if left != right)
+    {
+        return Err("QODER_SESSION_CHANGED".into());
+    }
     Ok(())
 }
 
@@ -804,126 +897,443 @@ fn build_refresh_user_info_raw(
     user_info
 }
 
-async fn fetch_qoder_user_status_bundle_with_machine_info(
-    client: &reqwest::Client,
-    openapi_base_url: &str,
-    token: &str,
-    machine_info: Option<&QoderMachineInfo>,
-) -> Result<(Value, Option<Value>), String> {
-    fetch_qoder_user_status_bundle(
-        client,
-        openapi_base_url,
-        token,
-        machine_info.map(|item| item.token.as_str()),
-        machine_info.and_then(|item| item.machine_type.as_deref()),
-    )
-    .await
+fn refresh_lock(account_id: &str) -> Result<Arc<RefreshLock>, String> {
+    let mut locks = REFRESH_LOCKS.lock().map_err(|_| "QODER_ACCOUNT_BUSY")?;
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(account_id).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(RefreshLock::new(()));
+    locks.insert(account_id.to_string(), Arc::downgrade(&lock));
+    Ok(lock)
 }
 
-async fn refresh_account_from_openapi_once(account_id: &str) -> Result<QoderAccount, String> {
-    let target = qoder_account::load_account(account_id)
-        .ok_or_else(|| format!("Qoder 账号不存在: {}", account_id))?;
+pub(crate) fn token_expiry(info: Option<&Value>, key: &str) -> Option<i64> {
+    let value = info?.get(key)?;
+    let raw = value_to_string(value)?;
+    parse_expire_timestamp_ms(Some(&raw))?.parse().ok()
+}
 
-    let access_token = extract_access_token_from_account(&target)
-        .ok_or_else(|| "Qoder 账号缺少 access token，请重新登录后再刷新".to_string())?;
+fn session_endpoint(account: &QoderAccount) -> Result<String, String> {
+    let source = crate::modules::qoder_channel::credential_source(account)?;
+    if matches!(
+        source,
+        CredentialSource::LegacyCnIde | CredentialSource::DedicatedIde
+    ) {
+        if let Some(origin) = account.verified_openapi_origin.as_deref() {
+            return Ok(origin.to_string());
+        }
+    }
+    match source {
+        CredentialSource::GlobalIde => Ok(DEFAULT_OPENAPI_BASE_URL.to_string()),
+        CredentialSource::PublicCn => Channel::for_source(CredentialSource::PublicCn)
+            .map(|channel| channel.openapi_base_url().to_string())
+            .ok_or_else(|| OPENAPI_UNAVAILABLE.into()),
+        CredentialSource::DedicatedIde => {
+            let root = qoder_instance::get_default_qoder_user_data_dir()?;
+            if !qoder_account::local_session_matches(&root, account)? {
+                return Err(OPENAPI_UNAVAILABLE.into());
+            }
+            let config = fs::read(root.join("User/app.json")).map_err(|_| OPENAPI_UNAVAILABLE)?;
+            let config: Value = serde_json::from_slice(&config).map_err(|_| OPENAPI_UNAVAILABLE)?;
+            let configured = config
+                .pointer("/config/general/dedicatedUrl")
+                .and_then(Value::as_str)
+                .ok_or(OPENAPI_UNAVAILABLE)?;
+            dedicated_openapi_endpoint(configured).ok_or_else(|| OPENAPI_UNAVAILABLE.into())
+        }
+        CredentialSource::LegacyCnIde => {
+            let root = qoder_instance::get_default_qoder_user_data_dir()?;
+            if !qoder_account::local_session_matches(&root, account)? {
+                return Err(OPENAPI_UNAVAILABLE.into());
+            }
+            let executable = crate::modules::process::resolve_qoder_launch_path()?;
+            let flags = build_qoder_product_file_candidates(&executable)
+                .into_iter()
+                .filter_map(|path| fs::read(path.with_file_name("featureFlags.json")).ok())
+                .find_map(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .ok_or(OPENAPI_UNAVAILABLE)?;
+            let url = flags
+                .get("defaultOpenApiBaseUrl")
+                .and_then(Value::as_str)
+                .and_then(|value| Url::parse(value).ok())
+                .ok_or(OPENAPI_UNAVAILABLE)?;
+            let hostname = url.host_str().unwrap_or_default();
+            let official = ["qoder.cn", "qoder.com.cn"]
+                .iter()
+                .any(|suffix| hostname == *suffix || hostname.ends_with(&format!(".{suffix}")));
+            if url.scheme() == "https" && official {
+                return Ok(url.origin().ascii_serialization());
+            }
+            Err(OPENAPI_UNAVAILABLE.into())
+        }
+        _ => Err(OPENAPI_UNAVAILABLE.into()),
+    }
+}
 
-    let client = build_reqwest_client()?;
-    let machine_info = match read_qoder_machine_info_cache() {
-        Ok(value) => value,
-        Err(err) => {
-            logger::log_warn(&format!(
-                "[Qoder Refresh] 读取官方 machine token 缓存失败，将继续尝试无机器标识链路: {}",
-                err
-            ));
-            None
+fn dedicated_openapi_endpoint(configured: &str) -> Option<String> {
+    let mut url = Url::parse(configured.trim()).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    if let Some(url::Host::Domain(host)) = url.host() {
+        if let Some((first, rest)) = host.split_once('.') {
+            url.set_host(Some(&format!("{first}-openapi.{rest}")))
+                .ok()?;
+        }
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+#[derive(Deserialize)]
+struct RenewedDeviceToken {
+    device_token: String,
+    refresh_token: String,
+    expires_at: String,
+    refresh_token_expires_at: Option<String>,
+}
+
+async fn request_renewed_token(
+    client: &reqwest::Client,
+    endpoint: &str,
+    access: &str,
+    refresh_token: &str,
+) -> Result<RenewedDeviceToken, String> {
+    let response = client
+        .post(format!("{endpoint}{DEVICE_TOKEN_REFRESH_PATH}"))
+        .bearer_auth(access)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&serde_json::json!({ "refresh_token": refresh_token }))
+        .send()
+        .await
+        .map_err(|_| "QODER_RENEWAL_FAILED")?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(REAUTH_REQUIRED.into());
+    }
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        let body = response.text().await.unwrap_or_default();
+        if body.contains("invalid refresh_token") || body.contains("invalid_grant") {
+            return Err(REAUTH_REQUIRED.into());
+        }
+        return Err(format!("QODER_RENEWAL_FAILED: {status}"));
+    }
+    if !status.is_success() {
+        return Err(format!("QODER_RENEWAL_FAILED: {status}"));
+    }
+
+    response
+        .json()
+        .await
+        .map_err(|_| "QODER_RENEWAL_FAILED".into())
+}
+
+async fn renew_device_token(
+    client: &reqwest::Client,
+    endpoint: &str,
+    account: &QoderAccount,
+) -> Result<QoderAccount, String> {
+    let info = account.auth_user_info_raw.as_ref();
+    let refresh_token = qoder_identity::field(info, "refreshToken").ok_or(REAUTH_REQUIRED)?;
+    if token_expiry(info, "refreshTokenExpireTime")
+        .is_some_and(|expires| expires <= chrono::Utc::now().timestamp_millis())
+    {
+        return Err(REAUTH_REQUIRED.into());
+    }
+    let access = access_token_from_info(info).ok_or(REAUTH_REQUIRED)?;
+    let tokens = request_renewed_token(client, endpoint, &access, refresh_token).await?;
+    let mut updated = info
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or(REAUTH_REQUIRED)?;
+    let device_token =
+        normalize_non_empty(Some(&tokens.device_token)).ok_or("QODER_RENEWAL_FAILED")?;
+    let refresh_token =
+        normalize_non_empty(Some(&tokens.refresh_token)).ok_or("QODER_RENEWAL_FAILED")?;
+    let expiry =
+        parse_expire_timestamp_ms(Some(&tokens.expires_at)).ok_or("QODER_RENEWAL_FAILED")?;
+    updated.insert("token".into(), Value::String(device_token.clone()));
+    updated.insert("securityOauthToken".into(), Value::String(device_token));
+    updated.insert("refreshToken".into(), Value::String(refresh_token));
+    updated.insert("expireTime".into(), Value::String(expiry));
+    updated.remove("refreshTokenExpireTime");
+    insert_string_field(
+        &mut updated,
+        "refreshTokenExpireTime",
+        parse_expire_timestamp_ms(tokens.refresh_token_expires_at.as_deref()),
+    );
+
+    // Persist the rotated token before making further requests that can fail.
+    let verified_origin = (endpoint != DEFAULT_OPENAPI_BASE_URL).then(|| endpoint.to_string());
+    let account = account.clone();
+    tokio::task::spawn_blocking(move || {
+        save_refreshed_account(
+            &account,
+            Value::Object(updated),
+            None,
+            None,
+            account.quota_query_last_error.clone(),
+            verified_origin,
+        )
+    })
+    .await
+    .map_err(|_| "QODER_ACCOUNT_BUSY")?
+}
+
+async fn load_refresh_target(account_id: &str) -> Result<QoderAccount, String> {
+    load_refresh_target_for_source(account_id, None).await
+}
+
+async fn load_refresh_target_for_source(
+    account_id: &str,
+    source: Option<CredentialSource>,
+) -> Result<QoderAccount, String> {
+    let id = account_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        if source != Some(CredentialSource::PublicCn) {
+            if let Some(account) = qoder_account::load_account(&id) {
+                if let Some(expected) = source {
+                    if crate::modules::qoder_channel::credential_source(&account)? != expected {
+                        return Err("QODER_PLATFORM_MISMATCH".into());
+                    }
+                }
+                return Ok(account);
+            }
+            if source.is_some() {
+                return Err("QODER_SESSION_CHANGED".into());
+            }
+        }
+        crate::modules::qoder_cn_account::QoderCnAccountStore::default_store()
+            .map_err(|_| "QODER_SESSION_CHANGED".to_string())?
+            .load_account(&id)?
+            .ok_or_else(|| "QODER_SESSION_CHANGED".to_string())
+    })
+    .await
+    .map_err(|_| "QODER_ACCOUNT_BUSY")?
+}
+
+/// Stores a refreshed snapshot in the channel that owns the account.
+fn save_refreshed_account(
+    account: &QoderAccount,
+    user_info: Value,
+    plan: Option<Value>,
+    usage: Option<Value>,
+    quota_error: Option<String>,
+    verified_origin: Option<String>,
+) -> Result<QoderAccount, String> {
+    match crate::modules::qoder_channel::credential_source(account)? {
+        CredentialSource::PublicCn => {
+            crate::modules::qoder_cn_account::QoderCnAccountStore::default_store()?.save_refresh(
+                account,
+                user_info,
+                plan,
+                usage,
+                quota_error,
+            )
+        }
+        _ => qoder_account::save_refresh(
+            account,
+            user_info,
+            plan,
+            usage,
+            quota_error,
+            verified_origin,
+        ),
+    }
+}
+
+/// Records a failed quota query on the account that was queried, which for the
+/// public CN client means the CN store rather than the IDE index.
+fn mark_refresh_error(account: &QoderAccount, error: String) -> Result<(), String> {
+    match crate::modules::qoder_channel::credential_source(account)? {
+        CredentialSource::PublicCn => {
+            crate::modules::qoder_cn_account::QoderCnAccountStore::default_store()?
+                .mark_quota_query_error(account, error)
+        }
+        _ => qoder_account::mark_quota_query_error(account, error),
+    }
+}
+
+async fn account_endpoint(account: &QoderAccount) -> Result<String, String> {
+    let account = account.clone();
+    tokio::task::spawn_blocking(move || session_endpoint(&account))
+        .await
+        .map_err(|_| "QODER_ACCOUNT_BUSY")?
+}
+
+pub(crate) async fn prepare_account_for_switch(account_id: &str) -> Result<(), String> {
+    let target = load_refresh_target(account_id).await?;
+    ide_source(&target)?;
+    prepare_target_for_switch(target, None).await
+}
+
+/// Same preparation for the public CN client, which writes credentials into its
+/// own store instead of the IDE database.
+pub(crate) async fn prepare_cn_account_for_switch(account_id: &str) -> Result<(), String> {
+    prepare_account_for_client(account_id, CredentialSource::PublicCn).await
+}
+
+pub(crate) async fn prepare_account_for_client(
+    account_id: &str,
+    source: CredentialSource,
+) -> Result<(), String> {
+    let target = load_refresh_target_for_source(account_id, Some(source)).await?;
+    prepare_target_for_switch(target, Some(source)).await
+}
+
+/// Guarantees the account has a usable access token, renewing it when the
+/// recorded expiry has passed.
+async fn prepare_target_for_switch(
+    target: QoderAccount,
+    source: Option<CredentialSource>,
+) -> Result<(), String> {
+    let account_id = target.id.clone();
+    let info = target.auth_user_info_raw.as_ref();
+    access_token_from_info(info).ok_or(REAUTH_REQUIRED)?;
+    if !token_expiry(info, "expireTime")
+        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp_millis())
+    {
+        return Ok(());
+    }
+    let lock = refresh_lock(&account_id)?;
+    let _guard = lock.lock().await;
+    let target = load_refresh_target_for_source(&account_id, source).await?;
+    let info = target.auth_user_info_raw.as_ref();
+    access_token_from_info(info).ok_or(REAUTH_REQUIRED)?;
+    if token_expiry(info, "expireTime")
+        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp_millis())
+    {
+        let endpoint = account_endpoint(&target).await?;
+        renew_device_token(&build_account_client(&target).await?, &endpoint, &target).await?;
+    }
+    Ok(())
+}
+
+async fn refresh_account_from_openapi_once(
+    mut target: QoderAccount,
+) -> Result<QoderAccount, String> {
+    let endpoint = account_endpoint(&target).await?;
+    let client = build_account_client(&target).await?;
+    let machine_info = tokio::task::spawn_blocking(read_qoder_machine_info_cache)
+        .await
+        .map_err(|_| "QODER_ACCOUNT_BUSY")?
+        .map_err(|error| logger::log_warn(&format!("[Qoder Refresh] 读取机器信息失败: {error}")))
+        .ok()
+        .flatten();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let info = target.auth_user_info_raw.as_ref();
+    let expiry = token_expiry(info, "expireTime");
+    let refresh_expiry = token_expiry(info, "refreshTokenExpireTime");
+    let mut renewed = expiry.is_some_and(|expiry| expiry <= now)
+        || (expiry.is_some_and(|expiry| expiry - now < RENEWAL_WINDOW_MS)
+            && qoder_identity::field(info, "refreshToken").is_some()
+            && refresh_expiry.is_none_or(|expiry| expiry - now >= RENEWAL_WINDOW_MS));
+    if renewed {
+        target = renew_device_token(&client, &endpoint, &target).await?;
+    }
+    let mut access =
+        access_token_from_info(target.auth_user_info_raw.as_ref()).ok_or(REAUTH_REQUIRED)?;
+    let (user_status, data_policy) = loop {
+        match fetch_qoder_user_status_bundle(&client, &endpoint, &access, machine_info.as_ref())
+            .await
+        {
+            Err(error) if error == UNAUTHORIZED && !renewed => {
+                target = renew_device_token(&client, &endpoint, &target).await?;
+                access = access_token_from_info(target.auth_user_info_raw.as_ref())
+                    .ok_or(REAUTH_REQUIRED)?;
+                renewed = true;
+            }
+            Err(error) if error == UNAUTHORIZED => return Err(REAUTH_REQUIRED.into()),
+            result => break result?,
         }
     };
-
-    let (user_status, data_policy) = fetch_qoder_user_status_bundle_with_machine_info(
-        &client,
-        DEFAULT_OPENAPI_BASE_URL,
-        &access_token,
-        machine_info.as_ref(),
-    )
-    .await?;
-
     ensure_refresh_identity_consistent(&target, &user_status)?;
+    let mut user_info =
+        build_refresh_user_info_raw(&target, &access, &user_status, data_policy.as_ref());
 
-    let user_info_raw =
-        build_refresh_user_info_raw(&target, &access_token, &user_status, data_policy.as_ref());
-
-    let user_plan_raw =
-        match fetch_qoder_user_plan(&client, DEFAULT_OPENAPI_BASE_URL, &access_token).await {
-            Ok(value) => Some(value),
-            Err(err) => {
-                logger::log_warn(&format!(
-                    "[Qoder Refresh] 获取 /api/v2/user/plan 失败，将沿用本地缓存: {}",
-                    err
-                ));
-                target.auth_user_plan_raw.clone()
-            }
-        };
-
-    let mut quota_query_error: Option<String> = None;
-    let credit_usage_raw =
-        match fetch_qoder_credit_usage(&client, DEFAULT_OPENAPI_BASE_URL, &access_token).await {
-            Ok(value) => Some(value),
-            Err(err) => {
-                logger::log_warn(&format!(
-                    "[Qoder Refresh] 获取 /api/v2/quota/usage 失败，将沿用本地缓存: {}",
-                    err
-                ));
-                quota_query_error = Some(err.clone());
-                target.auth_credit_usage_raw.clone()
-            }
-        };
-
-    let refreshed = qoder_account::upsert_account_from_snapshot(
-        user_info_raw,
-        user_plan_raw,
-        credit_usage_raw,
-    )?;
-    let refreshed = if refreshed.id == target.id {
-        qoder_account::update_quota_query_error(&refreshed.id, quota_query_error)?
-            .unwrap_or(refreshed)
-    } else {
-        refreshed
+    let (plan, usage) = tokio::join!(
+        fetch_qoder_user_plan(&client, &endpoint, &access, machine_info.as_ref()),
+        fetch_qoder_credit_usage(&client, &endpoint, &access, machine_info.as_ref())
+    );
+    let plan = plan
+        .map_err(|error| logger::log_warn(&format!("[Qoder Refresh] 套餐查询失败: {error}")))
+        .ok();
+    preserve_refresh_source(&target, &mut user_info, plan.as_ref())?;
+    let (usage, quota_error) = match usage {
+        Ok(usage) => (Some(usage), None),
+        Err(error) => (None, Some(error)),
     };
-    if refreshed.id != target.id {
-        return Err(format!(
-            "刷新结果账号不一致: target_id={}, actual_id={}",
-            target.id, refreshed.id
-        ));
-    }
-    Ok(refreshed)
+    let verified_origin = (endpoint != DEFAULT_OPENAPI_BASE_URL).then_some(endpoint);
+    tokio::task::spawn_blocking(move || {
+        save_refreshed_account(
+            &target,
+            user_info,
+            plan,
+            usage,
+            quota_error,
+            verified_origin,
+        )
+    })
+    .await
+    .map_err(|_| "QODER_ACCOUNT_BUSY")?
 }
 
 pub async fn refresh_account_from_openapi(account_id: &str) -> Result<QoderAccount, String> {
-    let result = refresh_account_from_openapi_once(account_id).await;
-    if let Err(err) = &result {
-        let _ = qoder_account::update_quota_query_error(account_id, Some(err.clone()));
+    refresh_account_for_source(account_id, None).await
+}
+
+pub(crate) async fn refresh_account_for_source(
+    account_id: &str,
+    source: Option<CredentialSource>,
+) -> Result<QoderAccount, String> {
+    let lock = refresh_lock(account_id)?;
+    let _guard = lock.lock().await;
+    let target = load_refresh_target_for_source(account_id, source).await?;
+    let result = refresh_account_from_openapi_once(target.clone()).await;
+    if let Err(error) = &result {
+        if error != "QODER_SESSION_CHANGED" {
+            let error = error.clone();
+            let _ = tokio::task::spawn_blocking(move || mark_refresh_error(&target, error)).await;
+        }
     }
     result
 }
 
 pub async fn refresh_all_accounts_from_openapi() -> Result<i32, String> {
-    let accounts = qoder_account::list_accounts();
-    if accounts.is_empty() {
-        return Ok(0);
+    let account_ids = tokio::task::spawn_blocking(qoder_account::list_account_ids)
+        .await
+        .map_err(|_| "QODER_ACCOUNT_BUSY")??;
+    let mut success_count = 0;
+    for account_id in account_ids {
+        match refresh_account_from_openapi(&account_id).await {
+            Ok(account) if account.quota_query_last_error.is_none() => success_count += 1,
+            Ok(_) => {}
+            Err(error) => logger::log_warn(&format!(
+                "[Qoder Refresh] 批量刷新失败: account_id={account_id}, error={error}"
+            )),
+        }
     }
 
-    let mut success_count: i32 = 0;
-    for account in accounts {
-        match refresh_account_from_openapi(&account.id).await {
-            Ok(_) => {
-                success_count += 1;
-            }
-            Err(err) => {
-                logger::log_warn(&format!(
-                    "[Qoder Refresh] 批量刷新失败: account_id={}, email={}, error={}",
-                    account.id, account.email, err
-                ));
-            }
+    Ok(success_count)
+}
+
+/// Refreshes every account of the public CN client. The CN store owns its own
+/// account list, so it cannot reuse `refresh_all_accounts_from_openapi`.
+pub async fn refresh_all_cn_accounts_from_openapi() -> Result<i32, String> {
+    let account_ids = tokio::task::spawn_blocking(|| {
+        crate::modules::qoder_cn_account::QoderCnAccountStore::default_store()?.list_account_ids()
+    })
+    .await
+    .map_err(|_| "QODER_ACCOUNT_BUSY")??;
+    let mut success_count = 0;
+    for account_id in account_ids {
+        match refresh_account_from_openapi(&account_id).await {
+            Ok(account) if account.quota_query_last_error.is_none() => success_count += 1,
+            Ok(_) => {}
+            Err(error) => logger::log_warn(&format!(
+                "[Qoder CN Refresh] 批量刷新失败: account_id={account_id}, error={error}"
+            )),
         }
     }
 
@@ -968,6 +1378,26 @@ fn read_qoder_machine_info_cache() -> Result<Option<QoderMachineInfo>, String> {
         .machine_type
         .as_deref()
         .and_then(|value| normalize_non_empty(Some(value)));
+    let machine_code = parsed
+        .machine_code
+        .as_deref()
+        .and_then(|value| normalize_non_empty(Some(value)));
+    let machine_id = parsed
+        .machine_id
+        .as_deref()
+        .and_then(|value| normalize_non_empty(Some(value)));
+    let machine_hostname = parsed
+        .machine_hostname
+        .as_deref()
+        .and_then(|value| normalize_non_empty(Some(value)));
+    let machine_os = parsed
+        .machine_os
+        .as_deref()
+        .and_then(|value| normalize_non_empty(Some(value)));
+    let cosy_version = parsed
+        .cosy_version
+        .as_deref()
+        .and_then(|value| normalize_non_empty(Some(value)));
 
     logger::log_info(&format!(
         "[Qoder OAuth] 官方 machine token 缓存已加载: path={}, has_token={}, has_machine_type={}",
@@ -979,6 +1409,11 @@ fn read_qoder_machine_info_cache() -> Result<Option<QoderMachineInfo>, String> {
     Ok(token.map(|token| QoderMachineInfo {
         token,
         machine_type,
+        machine_code,
+        machine_id,
+        machine_hostname,
+        machine_os,
+        cosy_version,
     }))
 }
 
@@ -1062,6 +1497,25 @@ fn get_string_from_object(
     get_object_field(object, keys).and_then(value_to_string)
 }
 pub async fn start_login() -> Result<QoderOAuthStartResponse, String> {
+    tokio::task::spawn_blocking(|| start_login_blocking(global_channel()))
+        .await
+        .map_err(|_| "QODER_ACCOUNT_BUSY")?
+}
+
+/// Starts a login against the public CN client instead of the global IDE.
+pub async fn start_cn_login() -> Result<QoderOAuthStartResponse, String> {
+    let channel = Channel::for_source(CredentialSource::PublicCn)
+        .ok_or_else(|| "QODER_REGION_UNSUPPORTED".to_string())?;
+    tokio::task::spawn_blocking(move || start_login_blocking(channel))
+        .await
+        .map_err(|_| "QODER_ACCOUNT_BUSY")?
+}
+
+fn global_channel() -> Channel {
+    Channel::for_source(CredentialSource::GlobalIde).expect("global channel is always available")
+}
+
+fn start_login_blocking(channel: Channel) -> Result<QoderOAuthStartResponse, String> {
     logger::log_info("[Qoder OAuth] 开始创建登录会话");
     let login_base_url = resolve_qoder_cli_login_endpoint();
     let machine_info = match read_qoder_machine_info_cache() {
@@ -1074,36 +1528,44 @@ pub async fn start_login() -> Result<QoderOAuthStartResponse, String> {
             None
         }
     };
-    let login_machine_id = if let Some(machine_token) = machine_info
+    let machine_id = machine_info
         .as_ref()
-        .and_then(|value| normalize_non_empty(Some(value.token.as_str())))
-    {
-        Some(machine_token)
+        .and_then(|value| value.machine_id.as_deref());
+    let cached_machine_id = if machine_id.is_none() {
+        read_qoder_cached_machine_id()
+            .map_err(|error| {
+                logger::log_warn(&format!("[Qoder OAuth] 读取机器标识失败: {error}"));
+            })
+            .ok()
+            .flatten()
     } else {
-        match read_qoder_cached_machine_id() {
-            Ok(value) => value,
-            Err(err) => {
-                logger::log_warn(&format!(
-                    "[Qoder OAuth] 读取官方 machine id 缓存失败，将继续使用无机器标识链路: {}",
-                    err
-                ));
-                None
-            }
-        }
+        None
     };
+    let login_machine_id = machine_id.or(cached_machine_id.as_deref());
     let expected_nonce = generate_login_nonce();
     let code_verifier = generate_pkce_verifier();
     let challenge_method = QODER_DEVICE_LOGIN_CHALLENGE_METHOD.to_string();
     let code_challenge = generate_pkce_challenge(&code_verifier);
-    let verification_uri = build_cli_device_login_url(
-        &login_base_url,
-        &expected_nonce,
-        &code_challenge,
-        &challenge_method,
-        login_machine_id.as_deref(),
-    )?;
-    let login_machine_id_source = if machine_info.is_some() {
-        "machine_token"
+    let verification_uri = if channel.source() == CredentialSource::PublicCn {
+        channel.sign_in_url(
+            &expected_nonce,
+            &code_challenge,
+            &challenge_method,
+            login_machine_id,
+        )?
+    } else {
+        build_cli_device_login_url(
+            &login_base_url,
+            installed_ide_redirect_uri(),
+            &expected_nonce,
+            &code_challenge,
+            &challenge_method,
+            machine_info.as_ref().map(|info| info.token.as_str()),
+            login_machine_id,
+        )?
+    };
+    let login_machine_id_source = if machine_id.is_some() {
+        "machine_info"
     } else if login_machine_id.is_some() {
         "cache_id"
     } else {
@@ -1127,12 +1589,12 @@ pub async fn start_login() -> Result<QoderOAuthStartResponse, String> {
 
     let state = PendingOAuthState {
         login_id: login_id.clone(),
+        channel,
         expected_nonce: expected_nonce.clone(),
         code_verifier,
         challenge_method: challenge_method.clone(),
-        openapi_base_url: DEFAULT_OPENAPI_BASE_URL.to_string(),
-        machine_token: machine_info.as_ref().map(|value| value.token.clone()),
-        machine_type: machine_info.and_then(|value| value.machine_type),
+        openapi_base_url: channel.openapi_base_url().to_string(),
+        machine_info,
         verification_uri: verification_uri.clone(),
         expires_at: now_timestamp() + OAUTH_TIMEOUT_SECONDS,
         cancelled: false,
@@ -1146,8 +1608,8 @@ pub async fn start_login() -> Result<QoderOAuthStartResponse, String> {
     }
 
     logger::log_info(&format!(
-        "[Qoder OAuth] 登录会话已创建: login_id={}, client_id={}, expires_in={}s",
-        login_id, QODER_CLI_BROWSER_LOGIN_CLIENT_ID, OAUTH_TIMEOUT_SECONDS
+        "[Qoder OAuth] 登录会话已创建: login_id={}, redirect_uri={}, expires_in={}s",
+        login_id, QODER_IDE_REDIRECT_URI, OAUTH_TIMEOUT_SECONDS
     ));
 
     Ok(QoderOAuthStartResponse {
@@ -1160,10 +1622,8 @@ pub async fn start_login() -> Result<QoderOAuthStartResponse, String> {
 }
 
 pub async fn complete_login(login_id: &str) -> Result<QoderAccount, String> {
-    logger::log_info(&format!(
-        "[Qoder OAuth] 开始等待回调完成: login_id={}",
-        login_id
-    ));
+    let completion = refresh_lock(&format!("login:{login_id}"))?;
+    let _completion = completion.try_lock().map_err(|_| "QODER_ACCOUNT_BUSY")?;
     let wait_started = Instant::now();
     let mut next_wait_log_at = Duration::from_secs(5);
     let client = build_reqwest_client()?;
@@ -1185,6 +1645,7 @@ pub async fn complete_login(login_id: &str) -> Result<QoderAccount, String> {
                 return Err("Qoder OAuth 登录已取消".to_string());
             }
             if now_timestamp() > state.expires_at {
+                drop(guard);
                 clear_pending_if_matches(login_id);
                 return Err(
                     last_poll_error.unwrap_or_else(|| "Qoder OAuth 登录已超时，请重试".to_string())
@@ -1196,8 +1657,8 @@ pub async fn complete_login(login_id: &str) -> Result<QoderAccount, String> {
                 state.code_verifier.clone(),
                 state.challenge_method.clone(),
                 state.openapi_base_url.clone(),
-                state.machine_token.clone(),
-                state.machine_type.clone(),
+                state.machine_info.clone(),
+                state.channel,
             )
         };
 
@@ -1214,24 +1675,29 @@ pub async fn complete_login(login_id: &str) -> Result<QoderAccount, String> {
                 let access_token = normalize_non_empty(token_data.token.as_deref())
                     .ok_or_else(|| "Qoder device token 响应缺少 token".to_string())?;
 
-                let user_info_response =
-                    match fetch_qoder_user_info(&client, &snapshot.3, &access_token).await {
-                        Ok(value) => Some(value),
-                        Err(err) => {
-                            logger::log_warn(&format!(
-                                "[Qoder OAuth] 获取 /userinfo 失败，将继续使用 user/status: {}",
-                                err
-                            ));
-                            None
-                        }
-                    };
+                let user_info_response = match fetch_qoder_user_info(
+                    &client,
+                    &snapshot.3,
+                    &access_token,
+                    snapshot.4.as_ref(),
+                )
+                .await
+                {
+                    Ok(value) => Some(value),
+                    Err(err) => {
+                        logger::log_warn(&format!(
+                            "[Qoder OAuth] 获取 /userinfo 失败，将继续使用 user/status: {}",
+                            err
+                        ));
+                        None
+                    }
+                };
 
                 let (user_status, data_policy) = fetch_qoder_user_status_bundle(
                     &client,
                     &snapshot.3,
                     &access_token,
-                    snapshot.4.as_deref(),
-                    snapshot.5.as_deref(),
+                    snapshot.4.as_ref(),
                 )
                 .await?;
 
@@ -1243,36 +1709,75 @@ pub async fn complete_login(login_id: &str) -> Result<QoderAccount, String> {
                     data_policy.as_ref(),
                 );
 
-                let user_plan_raw =
-                    match fetch_qoder_user_plan(&client, &snapshot.3, &access_token).await {
-                        Ok(value) => Some(value),
-                        Err(err) => {
-                            logger::log_warn(&format!(
-                                "[Qoder OAuth] 获取 /api/v2/user/plan 失败，将以缺省快照继续: {}",
-                                err
-                            ));
-                            None
-                        }
-                    };
+                let user_plan_raw = match fetch_qoder_user_plan(
+                    &client,
+                    &snapshot.3,
+                    &access_token,
+                    snapshot.4.as_ref(),
+                )
+                .await
+                {
+                    Ok(value) => Some(value),
+                    Err(err) => {
+                        logger::log_warn(&format!(
+                            "[Qoder OAuth] 获取 /api/v2/user/plan 失败，将以缺省快照继续: {}",
+                            err
+                        ));
+                        None
+                    }
+                };
 
-                let credit_usage_raw =
-                    match fetch_qoder_credit_usage(&client, &snapshot.3, &access_token).await {
-                        Ok(value) => Some(value),
-                        Err(err) => {
-                            logger::log_warn(&format!(
-                                "[Qoder OAuth] 获取 /api/v2/quota/usage 失败，将以缺省快照继续: {}",
-                                err
-                            ));
-                            None
-                        }
-                    };
+                let credit_usage_raw = match fetch_qoder_credit_usage(
+                    &client,
+                    &snapshot.3,
+                    &access_token,
+                    snapshot.4.as_ref(),
+                )
+                .await
+                {
+                    Ok(value) => Some(value),
+                    Err(err) => {
+                        logger::log_warn(&format!(
+                            "[Qoder OAuth] 获取 /sash/api/v2/me/usage 失败，将以缺省快照继续: {}",
+                            err
+                        ));
+                        None
+                    }
+                };
 
-                let account = qoder_account::upsert_account_from_snapshot(
-                    user_info_raw,
-                    user_plan_raw,
-                    credit_usage_raw,
-                )?;
-                clear_pending_if_matches(login_id);
+                let id = login_id.to_string();
+                let channel = snapshot.5;
+                let account = tokio::task::spawn_blocking(move || {
+                    let state = {
+                        let mut pending = PENDING_OAUTH_STATE
+                            .lock()
+                            .map_err(|_| "QODER_ACCOUNT_BUSY")?;
+                        if !pending.as_ref().is_some_and(|state| {
+                            state.login_id == id
+                                && !state.cancelled
+                                && now_timestamp() <= state.expires_at
+                        }) {
+                            return Err("QODER_SESSION_CHANGED".into());
+                        }
+                        pending.take()
+                    };
+                    let result = persist_login_snapshot(
+                        channel,
+                        user_info_raw,
+                        user_plan_raw,
+                        credit_usage_raw,
+                    );
+                    if result.is_err() {
+                        if let Ok(mut pending) = PENDING_OAUTH_STATE.lock() {
+                            if pending.is_none() {
+                                *pending = state;
+                            }
+                        }
+                    }
+                    result
+                })
+                .await
+                .map_err(|_| "QODER_ACCOUNT_BUSY")??;
                 logger::log_info(&format!(
                     "[Qoder OAuth] 登录完成并入库成功: login_id={}, account_id={}, email={}",
                     login_id, account.id, account.email
@@ -1302,10 +1807,41 @@ pub async fn complete_login(login_id: &str) -> Result<QoderAccount, String> {
     }
 }
 
+/// Stores a finished login in the channel that started it: the IDE keeps the
+/// global store, the public CN client has its own encrypted one.
+fn persist_login_snapshot(
+    channel: Channel,
+    user_info_raw: Value,
+    user_plan_raw: Option<Value>,
+    credit_usage_raw: Option<Value>,
+) -> Result<QoderAccount, String> {
+    match channel.source() {
+        CredentialSource::PublicCn => {
+            crate::modules::qoder_cn_account::QoderCnAccountStore::default_store()?
+                .upsert_from_snapshot(user_info_raw, user_plan_raw, credit_usage_raw)
+        }
+        _ => qoder_account::upsert_account_from_snapshot(
+            user_info_raw,
+            user_plan_raw,
+            credit_usage_raw,
+        ),
+    }
+}
+
 pub fn peek_pending_login() -> Option<QoderOAuthStartResponse> {
+    peek_login_for(|channel| channel.source() != CredentialSource::PublicCn)
+}
+
+/// Peeks only a login started by the public CN client, so the CN page never
+/// resumes a login that the IDE page owns.
+pub fn peek_pending_cn_login() -> Option<QoderOAuthStartResponse> {
+    peek_login_for(|channel| channel.source() == CredentialSource::PublicCn)
+}
+
+fn peek_login_for(channel_matches: impl Fn(Channel) -> bool) -> Option<QoderOAuthStartResponse> {
     let guard = PENDING_OAUTH_STATE.lock().ok()?;
     let state = guard.as_ref()?;
-    if state.cancelled {
+    if state.cancelled || !channel_matches(state.channel) {
         return None;
     }
     let now = now_timestamp();
@@ -1346,39 +1882,307 @@ pub fn cancel_login(login_id: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// Check-in campaigns
+//
+// The daily credit check-in runs on the same origin as the account's OpenAPI
+// endpoint, so it reuses the channel resolution above instead of a second base
+// URL. Only the CN client exposes it today; an account without the campaign is
+// reported as inactive rather than as an error.
+// ---------------------------------------------------------------------------
 
-    #[test]
-    // lgtm[rs/hardcoded-credentials] test-nonce 和 test-challenge 是单元测试专用占位字符串，不用于生产认证
-    fn builds_cli_device_login_url_without_redirect_uri() {
-        let url = build_cli_device_login_url(
-            DEFAULT_LOGIN_BASE_URL,
-            "test-nonce",
-            "test-challenge",
-            QODER_DEVICE_LOGIN_CHALLENGE_METHOD,
-            Some("test-machine-id"),
-        )
-        .expect("build login url");
+const CAMPAIGNS_PATH: &str = "/sash/api/v1/me/campaigns";
+const CAMPAIGNS_QUERY: &str = "?forceRefresh=true";
+const SASH_CLIENT_TYPE: &str = "10";
+const SASH_USER_AGENT: &str = "Qoder";
 
-        let parsed = Url::parse(&url).expect("parse login url");
-        let query = parsed
-            .query_pairs()
-            .into_owned()
-            .collect::<Vec<(String, String)>>();
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QoderCheckinStatus {
+    pub checked_in: bool,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validity_days: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_refresh_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub campaign_key: Option<String>,
+    pub message: String,
+}
 
-        assert!(query.contains(&("nonce".to_string(), "test-nonce".to_string())));
-        assert!(query.contains(&("challenge".to_string(), "test-challenge".to_string())));
-        assert!(query.contains(&(
-            "challenge_method".to_string(),
-            QODER_DEVICE_LOGIN_CHALLENGE_METHOD.to_string()
-        )));
-        assert!(query.contains(&(
-            "client_id".to_string(),
-            QODER_CLI_BROWSER_LOGIN_CLIENT_ID.to_string()
-        )));
-        assert!(query.contains(&("machine_id".to_string(), "test-machine-id".to_string())));
-        assert!(!query.iter().any(|(key, _)| key == "redirect_uri"));
+#[derive(Debug, Clone)]
+struct QoderCampaign {
+    campaign_id: String,
+    campaign_key: Option<String>,
+    action_type: String,
+    claim_status: String,
+    amount: Option<f64>,
+    validity_days: Option<i64>,
+    end_at: Option<i64>,
+}
+
+struct QoderSashResponse {
+    status: u16,
+    body: String,
+}
+
+fn json_number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_i64().map(|number| number as f64))
+        .or_else(|| value.as_str().and_then(|raw| raw.trim().parse().ok()))
+}
+
+fn parse_campaign_rows(value: &Value) -> Vec<QoderCampaign> {
+    let rows = value
+        .get("campaigns")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            value
+                .get("data")
+                .and_then(|data| data.get("campaigns"))
+                .and_then(Value::as_array)
+        });
+    rows.into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let campaign_id = entry.get("campaignId").and_then(Value::as_str)?.trim();
+            if campaign_id.is_empty() {
+                return None;
+            }
+            let benefit = entry.get("benefit");
+            let validity = benefit.and_then(|value| value.get("validity"));
+            let validity_days = validity
+                .filter(|value| value.get("mode").and_then(Value::as_str) == Some("RELATIVE_DAYS"))
+                .and_then(|value| value.get("days"))
+                .and_then(Value::as_i64);
+            Some(QoderCampaign {
+                campaign_id: campaign_id.to_string(),
+                campaign_key: entry
+                    .get("campaignKey")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
+                action_type: entry
+                    .get("actionType")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                claim_status: entry
+                    .get("claimStatus")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                amount: benefit
+                    .and_then(|value| value.get("amount"))
+                    .and_then(json_number)
+                    .or_else(|| entry.get("amount").and_then(json_number)),
+                validity_days,
+                end_at: entry.get("endAt").and_then(Value::as_i64),
+            })
+        })
+        .collect()
+}
+
+fn checkin_status_from_campaigns(
+    campaigns: &[QoderCampaign],
+    force_checked_in: bool,
+) -> QoderCheckinStatus {
+    let daily = campaigns
+        .iter()
+        .find(|campaign| campaign.action_type.eq_ignore_ascii_case("CLAIM_BENEFIT"));
+    let Some(daily) = daily else {
+        return QoderCheckinStatus {
+            checked_in: false,
+            active: false,
+            amount: None,
+            validity_days: None,
+            next_refresh_at: None,
+            campaign_key: None,
+            message: "当前没有可领取的签到活动".to_string(),
+        };
+    };
+    let claimed = daily.claim_status.eq_ignore_ascii_case("CLAIMED");
+    let claimable = daily.claim_status.eq_ignore_ascii_case("CLAIMABLE");
+    let checked_in = force_checked_in || claimed;
+    QoderCheckinStatus {
+        checked_in,
+        active: checked_in || claimable,
+        amount: daily.amount,
+        validity_days: daily.validity_days,
+        next_refresh_at: daily.end_at.and_then(|value| value.checked_mul(1000)),
+        campaign_key: daily.campaign_key.clone(),
+        message: if checked_in {
+            "本周期已领取".to_string()
+        } else if claimable {
+            "本周期可领取".to_string()
+        } else {
+            format!("当前状态：{}", daily.claim_status)
+        },
+    }
+}
+
+fn build_sash_headers(token: &str) -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
+
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", token)) {
+        headers.insert(AUTHORIZATION, value);
+    }
+    if let Ok(value) = HeaderValue::from_str("application/json") {
+        headers.insert(ACCEPT, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(SASH_CLIENT_TYPE) {
+        headers.insert("cosy-clienttype", value);
+    }
+    if let Ok(value) = HeaderValue::from_str(SASH_USER_AGENT) {
+        headers.insert(USER_AGENT, value);
+    }
+    headers
+}
+
+/// One request against the account's OpenAPI origin, renewing the token once if
+/// the service rejects it.
+async fn qoder_sash_request(
+    account_id: &str,
+    method: reqwest::Method,
+    path_and_query: &str,
+    body: Option<Value>,
+) -> Result<QoderSashResponse, String> {
+    let mut target = load_refresh_target(account_id).await?;
+    let endpoint = account_endpoint(&target).await?;
+    let client = build_reqwest_client()?;
+    let mut renewed = false;
+    loop {
+        let access =
+            access_token_from_info(target.auth_user_info_raw.as_ref()).ok_or(REAUTH_REQUIRED)?;
+        // endpoint 由 `session_endpoint` 按渠道给出，固定为 https（国际站与 CN 的
+        // origin 都是常量，IDE 渠道用已校验的存储 origin）；凭证只走 Authorization
+        // 头，URL 里只有接口路径。Rust 侧的 CodeQL 没有行内抑制（codeql#21637），
+        // 所以这条 rust/cleartext-transmission 只能靠误报 dismiss 处理。
+        let mut request = client
+            .request(method.clone(), format!("{}{}", endpoint, path_and_query))
+            .headers(build_sash_headers(&access));
+        if let Some(payload) = body.as_ref() {
+            request = request.json(payload);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| format!("请求 Qoder 活动接口失败: {}", error))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            if renewed {
+                return Err(UNAUTHORIZED.into());
+            }
+            target = renew_device_token(&client, &endpoint, &target).await?;
+            renewed = true;
+            continue;
+        }
+        let status_code = status.as_u16();
+        let body = response.text().await.unwrap_or_default();
+        return Ok(QoderSashResponse {
+            status: status_code,
+            body,
+        });
+    }
+}
+
+fn parse_sash_json(response: &QoderSashResponse, action: &str) -> Result<Value, String> {
+    if !(200..300).contains(&response.status) {
+        return Err(format!(
+            "{}失败 (HTTP {}): body_len={}",
+            action,
+            response.status,
+            response.body.len()
+        ));
+    }
+    serde_json::from_str(&response.body)
+        .map_err(|error| format!("解析 {} 响应失败: {}", action, error))
+}
+
+pub async fn get_qoder_checkin_status(account_id: &str) -> Result<QoderCheckinStatus, String> {
+    let path = format!("{}{}", CAMPAIGNS_PATH, CAMPAIGNS_QUERY);
+    let response = qoder_sash_request(account_id, reqwest::Method::GET, &path, None).await?;
+    let value = parse_sash_json(&response, "获取签到状态")?;
+    let status = checkin_status_from_campaigns(&parse_campaign_rows(&value), false);
+    logger::log_info(&format!(
+        "[Qoder Checkin] 状态查询: account_id={}, checked_in={}, active={}, amount={:?}",
+        account_id, status.checked_in, status.active, status.amount
+    ));
+    Ok(status)
+}
+
+pub async fn claim_qoder_checkin(account_id: &str) -> Result<QoderCheckinStatus, String> {
+    let path = format!("{}{}", CAMPAIGNS_PATH, CAMPAIGNS_QUERY);
+    let response = qoder_sash_request(account_id, reqwest::Method::GET, &path, None).await?;
+    let value = parse_sash_json(&response, "获取签到活动")?;
+    let campaigns = parse_campaign_rows(&value);
+    let Some(daily) = campaigns
+        .iter()
+        .find(|campaign| campaign.action_type.eq_ignore_ascii_case("CLAIM_BENEFIT"))
+        .cloned()
+    else {
+        return Ok(checkin_status_from_campaigns(&campaigns, false));
+    };
+    if daily.claim_status.eq_ignore_ascii_case("CLAIMED") {
+        return Ok(checkin_status_from_campaigns(&campaigns, true));
+    }
+    if !daily.claim_status.eq_ignore_ascii_case("CLAIMABLE") {
+        return Ok(checkin_status_from_campaigns(&campaigns, false));
+    }
+
+    let encoded_id: String =
+        url::form_urlencoded::byte_serialize(daily.campaign_id.as_bytes()).collect();
+    let claim_path = format!("{}/{}/claim", CAMPAIGNS_PATH, encoded_id);
+    let response = qoder_sash_request(
+        account_id,
+        reqwest::Method::POST,
+        &claim_path,
+        Some(serde_json::json!({})),
+    )
+    .await?;
+    if response.status == reqwest::StatusCode::CONFLICT.as_u16() {
+        logger::log_info(&format!(
+            "[Qoder Checkin] 领取幂等命中: account_id={}, campaign_id={}",
+            account_id, daily.campaign_id
+        ));
+        return Ok(checkin_status_from_campaigns(&campaigns, true));
+    }
+    let claimed_body = parse_sash_json(&response, "领取签到积分")?;
+    let upstream_status = claimed_body
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let confirmed = upstream_status.eq_ignore_ascii_case("CLAIMED")
+        || upstream_status.eq_ignore_ascii_case("SUCCESS")
+        || claimed_body.get("success").and_then(Value::as_bool) == Some(true)
+        || claimed_body.get("replayed").and_then(Value::as_bool) == Some(true);
+    if !confirmed {
+        return Err(format!(
+            "领取签到积分未完成（上游状态 {}）",
+            if upstream_status.is_empty() {
+                "未知"
+            } else {
+                upstream_status
+            }
+        ));
+    }
+    logger::log_info(&format!(
+        "[Qoder Checkin] 领取成功: account_id={}, campaign_id={}, amount={:?}",
+        account_id, daily.campaign_id, daily.amount
+    ));
+    match get_qoder_checkin_status(account_id).await {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            logger::log_warn(&format!(
+                "[Qoder Checkin] 领取后状态复查失败（不影响领取结果）: account_id={}, {}",
+                account_id, error
+            ));
+            Ok(checkin_status_from_campaigns(&campaigns, true))
+        }
     }
 }

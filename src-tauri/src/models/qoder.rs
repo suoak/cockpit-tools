@@ -29,12 +29,17 @@ pub struct QoderAccount {
     pub tags: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_user_info_raw: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified_openapi_origin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_user_plan_raw: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_credit_usage_raw: Option<Value>,
     pub created_at: i64,
     pub last_used: i64,
+    /// Last successful credential switch; absent for historical/imported accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_switched_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +60,8 @@ pub struct QoderAccountSummary {
 pub struct QoderAccountIndex {
     pub version: String,
     pub accounts: Vec<QoderAccountSummary>,
+    #[serde(skip)]
+    pub(crate) storage_revision: crate::modules::provider_account_index::Revision,
 }
 
 impl QoderAccountIndex {
@@ -62,11 +69,38 @@ impl QoderAccountIndex {
         Self {
             version: "1.0".to_string(),
             accounts: Vec::new(),
+            storage_revision: Default::default(),
         }
     }
 }
 
 impl Default for QoderAccountIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Index for the public Qoder CN client. Kept as its own type so the CN store
+/// never shares a database, a legacy file or a revision with the IDE index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QoderCnAccountIndex {
+    pub version: String,
+    pub accounts: Vec<QoderAccountSummary>,
+    #[serde(skip)]
+    pub(crate) storage_revision: crate::modules::provider_account_index::Revision,
+}
+
+impl QoderCnAccountIndex {
+    pub fn new() -> Self {
+        Self {
+            version: "1.0".to_string(),
+            accounts: Vec::new(),
+            storage_revision: Default::default(),
+        }
+    }
+}
+
+impl Default for QoderCnAccountIndex {
     fn default() -> Self {
         Self::new()
     }

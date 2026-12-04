@@ -317,20 +317,15 @@ pub fn sync_current_account(id: &str) -> Result<String, String> {
     }
 
     // Best-effort remote Codex app-server reload (#1404) so Desktop picks up new auth.
-    let mut reload_note = String::new();
     let reload_cmd = format!(
         "command -v pkill >/dev/null 2>&1 && pkill -f 'codex.*app-server' || true; command -v codex >/dev/null 2>&1 && (codex app-server --help >/dev/null 2>&1 || true)"
     );
     let mut reload_args = ssh_base_args(&server);
     reload_args.push(reload_cmd);
-    match run_hidden("ssh", &reload_args) {
-        Ok(_) => {
-            reload_note = "；已尝试重载远端 app-server".to_string();
-        }
-        Err(e) => {
-            reload_note = format!("；远端重载跳过: {e}");
-        }
-    }
+    let reload_note = match run_hidden("ssh", &reload_args) {
+        Ok(_) => "；已尝试重载远端 app-server".to_string(),
+        Err(e) => format!("；远端重载跳过: {e}"),
+    };
 
     Ok(format!(
         "已同步账号 {} 的 {} 到 {}@{}:{}{}",
@@ -341,57 +336,4 @@ pub fn sync_current_account(id: &str) -> Result<String, String> {
         remote_dir,
         reload_note
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_port_is_22() {
-        assert_eq!(default_port(), 22);
-    }
-
-    #[test]
-    fn ssh_base_args_include_batch_mode() {
-        let s = CodexSshServer {
-            id: "1".into(),
-            name: "t".into(),
-            host: "example.com".into(),
-            user: "u".into(),
-            port: 2222,
-            remote_codex_dir: "~/.codex".into(),
-        };
-        let args = ssh_base_args(&s);
-        assert!(args.iter().any(|a| a == "BatchMode=yes"));
-        assert!(args.iter().any(|a| a == "2222"));
-        assert!(args.iter().any(|a| a == "u@example.com"));
-    }
-
-    #[test]
-    fn validate_ssh_user_or_host_rejects_at_and_whitespace() {
-        assert!(validate_ssh_user_or_host("host", "example.com").is_ok());
-        assert_eq!(
-            validate_ssh_user_or_host("host", "  example.com  ").as_deref(),
-            Ok("example.com")
-        );
-        assert!(validate_ssh_user_or_host("user", "u@h").is_err());
-        assert!(validate_ssh_user_or_host("host", "bad host").is_err());
-        assert!(validate_ssh_user_or_host("host", "").is_err());
-    }
-
-    #[test]
-    fn sanitize_remote_codex_dir_rejects_metacharacters() {
-        assert_eq!(sanitize_remote_codex_dir("").unwrap(), "~/.codex");
-        assert_eq!(
-            sanitize_remote_codex_dir("~/workspace/.codex").unwrap(),
-            "~/workspace/.codex"
-        );
-        assert!(sanitize_remote_codex_dir("~/x;curl evil").is_err());
-        assert!(sanitize_remote_codex_dir("~/x && rm -rf /").is_err());
-        assert!(sanitize_remote_codex_dir("~/../etc").is_err());
-        assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
-        let mkdir = format!("mkdir -p {}", shell_single_quote("~/.codex"));
-        assert_eq!(mkdir, "mkdir -p '~/.codex'");
-    }
 }

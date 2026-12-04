@@ -26,8 +26,6 @@ dist-ssr
 *.sln
 *.sw?
 
-# Local AI instructions
-AGENTS.md
 
 locale-check-report.md
 
@@ -37,6 +35,7 @@ docs/plugin-architecture-design.md
 # Runtime caches
 src-tauri/arms_cache/
 arms.biz.trace.*
+sidecars/sing-box/bin/
 sidecars/cockpit-cliproxy/bin/
 src-tauri/resources/electron/*
 !src-tauri/resources/electron/.gitkeep
@@ -51,3 +50,5 @@ target/
 docs/plugin-architecture-proposal.md
 .aitasks
 .qoder/
+
+sidecars/mihomo/bin/

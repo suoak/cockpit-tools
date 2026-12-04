@@ -4,11 +4,17 @@ use std::sync::{Arc, Mutex};
 use crate::models::workbuddy::{WorkbuddyOAuthCompletePayload, WorkbuddyOAuthStartResponse};
 use crate::modules::logger;
 
-const WORKBUDDY_API_ENDPOINT: &str = "https://www.codebuddy.cn";
+pub(super) const WORKBUDDY_API_ENDPOINT: &str = "https://copilot.tencent.com";
+const WORKBUDDY_LOGIN_HOST: &str = "www.workbuddy.cn";
 const WORKBUDDY_API_PREFIX: &str = "/v2/plugin";
 const WORKBUDDY_PLATFORM: &str = "workbuddy";
+// WorkBuddy 与 CodeBuddy 共用同一网关校验，缺少 User-Agent 会返回 403 / code=10085。
+const WORKBUDDY_HTTP_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const OAUTH_TIMEOUT_SECONDS: u64 = 600;
 const OAUTH_POLL_INTERVAL_MS: u64 = 1500;
+/// 企业版套餐代码（本地标识，用于前端识别企业用量资源）
+const ENTERPRISE_PACKAGE_CODE: &str = "TCACA_code_enterprise";
 
 #[derive(Clone)]
 struct PendingOAuthState {
@@ -39,11 +45,42 @@ fn generate_login_id() -> String {
     )
 }
 
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                  (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
 fn build_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::utils::http::account_proxy_builder()
+        .user_agent(UA)
         .timeout(std::time::Duration::from_secs(30))
+        .user_agent(WORKBUDDY_HTTP_USER_AGENT)
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败:{}", e))
+}
+
+fn decorate_workbuddy_auth_url(
+    raw_url: &str,
+    version: Option<&str>,
+    login_session_id: &str,
+) -> String {
+    let Ok(mut url) = url::Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    // The legacy browser entry redirects to CodeBuddy's login options.
+    if url.scheme() == "https"
+        && url.host_str() == Some("copilot.tencent.com")
+        && url.port().is_none()
+        && matches!(url.path(), "/login" | "/login/")
+    {
+        let _ = url.set_host(Some(WORKBUDDY_LOGIN_HOST));
+    }
+    {
+        let mut query = url.query_pairs_mut();
+        if let Some(version) = version.map(str::trim).filter(|value| !value.is_empty()) {
+            query.append_pair("version", version);
+        }
+        query.append_pair("loginSessionId", login_session_id);
+    }
+    url.to_string()
 }
 
 fn normalize_non_empty(value: Option<&str>) -> Option<String> {
@@ -53,27 +90,60 @@ fn normalize_non_empty(value: Option<&str>) -> Option<String> {
         .map(|v| v.to_string())
 }
 
-fn normalize_product_code(value: Option<&str>) -> String {
-    normalize_non_empty(value).unwrap_or_else(|| "p_tcaca".to_string())
+fn user_resource_items(body: &Value) -> Option<&Vec<Value>> {
+    [
+        "/data/resources",
+        "/data/data/resources",
+        "/data/Response/Data/Accounts",
+        "/data/data/Response/Data/Accounts",
+        "/Response/Data/Accounts",
+    ]
+    .into_iter()
+    .find_map(|path| body.pointer(path).and_then(Value::as_array))
 }
 
-fn normalize_user_resource_status(status: &[i32]) -> Vec<i32> {
-    let mut normalized: Vec<i32> = status.iter().copied().filter(|v| *v >= 0).collect();
-    if normalized.is_empty() {
-        return vec![0, 3];
+fn user_resource_has_shape(body: &Value) -> bool {
+    user_resource_items(body).is_some()
+}
+
+fn enterprise_usage_data(body: &Value) -> Option<&Value> {
+    body.pointer("/data/data")
+        .or_else(|| body.get("data"))
+        .or(Some(body))
+}
+
+fn token_expiry_at(data: &Value) -> Option<i64> {
+    let parse = |value: Option<&Value>| {
+        value.and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+        })
+    };
+    parse(data.get("expiresAt").or_else(|| data.get("expires_at")))
+        .map(|value| {
+            if value > 0 && value < 100_000_000_000 {
+                value.saturating_mul(1000)
+            } else {
+                value
+            }
+        })
+        .or_else(|| {
+            parse(data.get("expiresIn").or_else(|| data.get("expires_in")))
+                .map(|seconds| chrono::Utc::now().timestamp_millis() + seconds.saturating_mul(1000))
+        })
+}
+fn json_f64(value: Option<&Value>) -> Option<f64> {
+    value.and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str()?.trim().parse::<f64>().ok())
+    })
+}
+fn json_scalar_string(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
     }
-    normalized.sort_unstable();
-    normalized.dedup();
-    normalized
-}
-
-fn build_default_user_resource_time_range() -> (String, String) {
-    let now = chrono::Local::now();
-    let begin = now.format("%Y-%m-%d %H:%M:%S").to_string();
-    let end = (now + chrono::Duration::days(365 * 101))
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string();
-    (begin, end)
 }
 
 fn clear_pending_login(login_id: &str) -> Result<(), String> {
@@ -105,6 +175,10 @@ async fn start_login_with_platform(platform: &str) -> Result<WorkbuddyOAuthStart
 
     let resp = client
         .post(&url)
+        .header("X-No-Authorization", "true")
+        .header("X-No-User-Id", "true")
+        .header("X-No-Enterprise-Id", "true")
+        .header("X-No-Department-Info", "true")
         .json(&json!({}))
         .send()
         .await
@@ -139,12 +213,29 @@ async fn start_login_with_platform(platform: &str) -> Result<WorkbuddyOAuthStart
         .to_string();
 
     let login_id = generate_login_id();
+    let login_session_id = uuid::Uuid::new_v4().to_string();
+    let configured_path = crate::modules::config::get_user_config().workbuddy_app_path;
+    let version = tokio::task::spawn_blocking(move || {
+        crate::modules::client_version::detect_client_version("WorkBuddy", Some(&configured_path))
+    })
+    .await
+    .ok()
+    .flatten();
 
-    let verification_uri = if auth_url.is_empty() {
-        format!("{}/login?state={}", WORKBUDDY_API_ENDPOINT, state)
+    let base_verification_uri = if auth_url.is_empty() {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("state", &state)
+            .append_pair("platform", platform)
+            .finish();
+        format!("https://{WORKBUDDY_LOGIN_HOST}/login?{query}")
     } else {
         auth_url.clone()
     };
+    let verification_uri = decorate_workbuddy_auth_url(
+        &base_verification_uri,
+        version.as_deref(),
+        &login_session_id,
+    );
 
     {
         let mut pending = PENDING_OAUTH_STATE
@@ -207,7 +298,15 @@ pub async fn complete_login(login_id: &str) -> Result<WorkbuddyOAuthCompletePayl
             WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX, state_info.state
         );
 
-        match client.get(&url).send().await {
+        match client
+            .get(&url)
+            .header("X-No-Authorization", "true")
+            .header("X-No-User-Id", "true")
+            .header("X-No-Enterprise-Id", "true")
+            .header("X-No-Department-Info", "true")
+            .send()
+            .await
+        {
             Ok(resp) => {
                 if let Ok(body) = resp.json::<Value>().await {
                     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -230,10 +329,7 @@ pub async fn complete_login(login_id: &str) -> Result<WorkbuddyOAuthCompletePayl
                                     .and_then(|v| v.as_str())
                                     .map(|s| s.to_string());
 
-                                let expires_at = data
-                                    .get("expiresAt")
-                                    .or_else(|| data.get("expires_at"))
-                                    .and_then(|v| v.as_i64());
+                                let expires_at = token_expiry_at(data);
 
                                 let domain = data
                                     .get("domain")
@@ -355,7 +451,10 @@ async fn fetch_account_info(
 
     let mut req = client
         .get(&url)
-        .header("Authorization", format!("Bearer {}", access_token));
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("X-No-User-Id", "true")
+        .header("X-No-Enterprise-Id", "true")
+        .header("X-No-Department-Info", "true");
 
     if let Some(d) = domain {
         req = req.header("X-Domain", d);
@@ -417,31 +516,35 @@ async fn fetch_account_info(
     ))
 }
 
+fn token_refresh_request(
+    client: &reqwest::Client,
+    access_token: &str,
+    refresh_token: &str,
+    domain: Option<&str>,
+) -> Result<reqwest::Request, String> {
+    let url = url::Url::parse(&format!("{WORKBUDDY_API_ENDPOINT}{WORKBUDDY_API_PREFIX}/auth/token/refresh"))
+        .map_err(|error| error.to_string())?;
+    // The desktop client falls back to the authentication endpoint's authority.
+    let domain = domain.map(str::trim).filter(|value| !value.is_empty())
+        .unwrap_or(url.authority());
+    client.post(url.clone())
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("X-Refresh-Token", refresh_token)
+        .header("X-Auth-Refresh-Source", "plugin")
+        .header("X-Domain", domain)
+        .json(&json!({}))
+        .build()
+        .map_err(|error| format!("构造刷新请求失败: {error}"))
+}
+
 pub async fn refresh_token(
     access_token: &str,
     refresh_token: &str,
     domain: Option<&str>,
 ) -> Result<Value, String> {
     let client = build_client()?;
-    let url = format!(
-        "{}{}/auth/token/refresh",
-        WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX
-    );
-
-    let mut req = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", access_token))
-        .header("X-Refresh-Token", refresh_token)
-        .json(&json!({}));
-
-    if let Some(d) = domain {
-        req = req.header("X-Domain", d);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("刷新 token 失败:{}", e))?;
+    let request = token_refresh_request(&client, access_token, refresh_token, domain)?;
+    let resp = client.execute(request).await.map_err(|e| format!("刷新 token 失败:{}", e))?;
 
     let body: Value = resp
         .json()
@@ -552,78 +655,171 @@ pub async fn fetch_user_resource_with_access_token(
     domain: Option<&str>,
     product_code: &str,
     status: &[i32],
-    package_end_time_range_begin: &str,
-    package_end_time_range_end: &str,
-    page_number: i32,
-    page_size: i32,
+    _package_end_time_range_begin: &str,
+    _package_end_time_range_end: &str,
+    _page_number: i32,
+    _page_size: i32,
+) -> Result<Value, String> {
+    let _ = (product_code, status);
+    post_user_resource(access_token, uid, enterprise_id, domain).await
+}
+
+pub(super) fn billing_headers(
+    access_token: &str,
+    uid: Option<&str>,
+    enterprise_id: Option<&str>,
+    domain: Option<&str>,
+    language: &'static str,
+) -> Result<reqwest::header::HeaderMap, String> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "Authorization",
+        format!("Bearer {}", access_token)
+            .parse()
+            .map_err(|e| format!("Invalid authorization header: {}", e))?,
+    );
+    headers.insert(
+        "Accept",
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        "Accept-Language",
+        reqwest::header::HeaderValue::from_static(language),
+    );
+    headers.insert(
+        "X-User-Id",
+        uid.unwrap_or_default()
+            .parse()
+            .map_err(|e| format!("Invalid user header: {}", e))?,
+    );
+    if let Some(id) = enterprise_id {
+        headers.insert(
+            "X-Enterprise-Id",
+            id.parse()
+                .map_err(|e| format!("Invalid enterprise header: {}", e))?,
+        );
+        headers.insert(
+            "X-Tenant-Id",
+            id.parse()
+                .map_err(|e| format!("Invalid tenant header: {}", e))?,
+        );
+    }
+    if let Some(domain) = domain.filter(|value| !value.is_empty()) {
+        headers.insert(
+            "X-Domain",
+            domain
+                .parse()
+                .map_err(|e| format!("Invalid domain header: {}", e))?,
+        );
+    }
+    Ok(headers)
+}
+
+async fn post_user_resource(
+    access_token: &str,
+    uid: Option<&str>,
+    enterprise_id: Option<&str>,
+    domain: Option<&str>,
+) -> Result<Value, String> {
+    let client = build_client()?;
+    let headers = billing_headers(access_token, uid, enterprise_id, domain, "zh")?;
+    crate::modules::buddy_resource_api::fetch(&client, WORKBUDDY_API_ENDPOINT, headers).await
+}
+
+pub async fn fetch_credit_packages(
+    account: &crate::models::workbuddy::WorkbuddyAccount,
+    package_codes: &[String],
+    expired: bool,
+    page: u32,
+    locale: &str,
+) -> Result<Value, String> {
+    let language = if locale.to_ascii_lowercase().starts_with("zh") {
+        "zh"
+    } else {
+        "en"
+    };
+    let headers = billing_headers(
+        &account.access_token,
+        account.uid.as_deref(),
+        account.enterprise_id.as_deref(),
+        account.domain.as_deref(),
+        language,
+    )?;
+    crate::modules::buddy_resource_api::fetch_credit_packages(
+        &build_client()?,
+        WORKBUDDY_API_ENDPOINT,
+        headers,
+        package_codes,
+        expired,
+        page,
+    )
+    .await
+}
+
+pub async fn fetch_recent_credit_usage(
+    account: &crate::models::workbuddy::WorkbuddyAccount,
+) -> Result<Vec<Value>, String> {
+    let mut headers = billing_headers(
+        &account.access_token,
+        account.uid.as_deref(),
+        account.enterprise_id.as_deref(),
+        account.domain.as_deref(),
+        "zh",
+    )?;
+    headers.insert(
+        "X-Client-Platform",
+        reqwest::header::HeaderValue::from_static("workbuddy"),
+    );
+    crate::modules::buddy_resource_api::fetch_recent_credit_usage(
+        &build_client()?,
+        WORKBUDDY_API_ENDPOINT,
+        headers,
+    )
+    .await
+}
+
+/// 企业版用户用量（网页端 /profile/usage 实际使用的接口）
+pub async fn fetch_enterprise_user_usage(
+    access_token: &str,
+    uid: Option<&str>,
+    enterprise_id: &str,
+    domain: Option<&str>,
 ) -> Result<Value, String> {
     let client = build_client()?;
     let url = format!(
-        "{}/v2/billing/meter/get-user-resource",
+        "{}/v2/billing/meter/get-enterprise-user-usage",
         WORKBUDDY_API_ENDPOINT
     );
-
-    let body = json!({
-        "PageNumber": page_number,
-        "PageSize": page_size,
-        "ProductCode": product_code,
-        "Status": status,
-        "PackageEndTimeRangeBegin": package_end_time_range_begin,
-        "PackageEndTimeRangeEnd": package_end_time_range_end
-    });
 
     let mut req = client
         .post(&url)
         .header("Accept", "application/json, text/plain, */*")
         .header("Accept-Language", "zh-CN,zh;q=0.9")
         .header("Authorization", format!("Bearer {}", access_token))
-        .header("Content-Type", "application/json");
-
-    if let Some(u) = uid {
-        req = req.header("X-User-Id", u);
+        .header("Content-Type", "application/json")
+        .header("X-Enterprise-Id", enterprise_id)
+        .header("X-Tenant-Id", enterprise_id);
+    if let Some(uid) = uid {
+        req = req.header("X-User-Id", uid);
     }
-    if let Some(eid) = enterprise_id {
-        req = req.header("X-Enterprise-Id", eid);
-        req = req.header("X-Tenant-Id", eid);
-    }
-    if let Some(d) = domain {
-        req = req.header("X-Domain", d);
+    if let Some(domain) = domain {
+        req = req.header("X-Domain", domain);
     }
 
     let resp = req
-        .json(&body)
+        .json(&json!({}))
         .send()
         .await
-        .map_err(|e| format!("请求 user resource（Token）失败:{}", e))?;
+        .map_err(|e| format!("请求 enterprise user usage 失败:{}", e))?;
 
     let status_code = resp.status();
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let content_encoding = resp
-        .headers()
-        .get(reqwest::header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| {
-            format!(
-                "解析 user resource（Token）响应失败:{} (http={}, url={}, has_uid={}, has_enterprise_id={}, content_type={}, content_encoding={})",
-                e,
-                status_code.as_u16(),
-                url,
-                uid.is_some(),
-                enterprise_id.is_some(),
-                content_type,
-                content_encoding
-            )
-        })?;
+    let body: Value = resp.json().await.map_err(|e| {
+        format!(
+            "解析 enterprise user usage 响应失败:{} (http={})",
+            e,
+            status_code.as_u16()
+        )
+    })?;
 
     if !status_code.is_success() {
         let message = body
@@ -632,7 +828,7 @@ pub async fn fetch_user_resource_with_access_token(
             .and_then(|v| v.as_str())
             .unwrap_or("unknown error");
         return Err(format!(
-            "请求 user resource（Token）失败 (http={}): {}",
+            "请求 enterprise user usage 失败 (http={}):{}",
             status_code.as_u16(),
             message
         ));
@@ -646,13 +842,90 @@ pub async fn fetch_user_resource_with_access_token(
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown error");
             return Err(format!(
-                "请求 user resource（Token）失败 (code={}): {}",
+                "请求 enterprise user usage 失败 (code={}):{}",
                 code, message
             ));
         }
     }
 
+    if enterprise_usage_data(&body)
+        .and_then(|data| data.get("limit_num").or_else(|| data.get("limitNum")))
+        .and_then(|value| json_f64(Some(value)))
+        .is_none()
+    {
+        return Err("enterprise user usage 响应缺少 limit_num/limitNum".to_string());
+    }
+
     Ok(body)
+}
+
+/// 将企业用量响应包装成前端可识别的 get-user-resource 结构
+pub fn wrap_enterprise_usage_as_resource(usage_body: &Value) -> Result<Value, String> {
+    let data = enterprise_usage_data(usage_body)
+        .ok_or_else(|| "enterprise user usage 响应缺少 data".to_string())?;
+    let limit_num = data
+        .get("limit_num")
+        .or_else(|| data.get("limitNum"))
+        .and_then(|value| json_f64(Some(value)))
+        .ok_or_else(|| "enterprise user usage 响应缺少 limit_num/limitNum".to_string())?;
+    let used_num = data
+        .get("used_num")
+        .or_else(|| data.get("usedNum"))
+        .or_else(|| data.get("credit"))
+        .and_then(|value| json_f64(Some(value)))
+        .ok_or_else(|| "enterprise user usage 响应缺少 credit/used_num".to_string())?;
+    let unlimited = limit_num == -1.0;
+    let remain = if unlimited {
+        -1.0
+    } else {
+        (limit_num - used_num).max(0.0)
+    };
+    let cycle_start_time = json_scalar_string(
+        data.get("cycle_start_time")
+            .or_else(|| data.get("cycleStartTime")),
+    );
+    let cycle_end_time = json_scalar_string(
+        data.get("cycle_end_time")
+            .or_else(|| data.get("cycleEndTime")),
+    );
+    let cycle_reset_time = json_scalar_string(
+        data.get("cycle_reset_time")
+            .or_else(|| data.get("cycleResetTime")),
+    );
+
+    let account = json!({
+        "PackageCode": ENTERPRISE_PACKAGE_CODE,
+        "PackageName": "企业版",
+        "CycleCapacitySizePrecise": limit_num.to_string(),
+        "CycleCapacityRemainPrecise": remain.to_string(),
+        "CycleCapacityUsedPrecise": used_num.to_string(),
+        "CycleCapacitySize": limit_num,
+        "CycleCapacityRemain": remain,
+        "CycleCapacityUsed": used_num,
+        "CapacitySize": limit_num,
+        "CapacityRemain": remain,
+        "CapacityUsed": used_num,
+        "CapacityUnit": "credits",
+        "CycleStartTime": cycle_start_time,
+        "CycleEndTime": cycle_end_time,
+        "CycleResetTime": cycle_reset_time,
+        "Unlimited": unlimited,
+        "Status": 0
+    });
+
+    Ok(json!({
+        "code": 0,
+        "msg": "OK",
+        "data": {
+            "Response": {
+                "Data": {
+                    "Accounts": [account],
+                    "TotalCount": 1,
+                    "TotalDosage": used_num
+                }
+            }
+        }
+    }))
 }
 
 async fn fetch_user_resource_with_access_token_default(
@@ -661,23 +934,158 @@ async fn fetch_user_resource_with_access_token_default(
     enterprise_id: Option<&str>,
     domain: Option<&str>,
 ) -> Result<Value, String> {
-    let product_code = normalize_product_code(None);
-    let status = normalize_user_resource_status(&[]);
-    let (package_end_time_range_begin, package_end_time_range_end) =
-        build_default_user_resource_time_range();
-    fetch_user_resource_with_access_token(
-        access_token,
-        uid,
-        enterprise_id,
-        domain,
-        product_code.as_str(),
-        &status,
-        package_end_time_range_begin.as_str(),
-        package_end_time_range_end.as_str(),
-        1,
-        100,
-    )
-    .await
+    let payload = post_user_resource(access_token, uid, enterprise_id, domain).await?;
+    if user_resource_has_shape(&payload) {
+        Ok(payload)
+    } else {
+        Err("user resource 响应缺少 resources/Accounts".to_string())
+    }
+}
+
+async fn fetch_quota_resource_for_account(
+    access_token: &str,
+    uid: Option<&str>,
+    enterprise_id: Option<&str>,
+    domain: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(enterprise_id) = normalize_non_empty(enterprise_id) {
+        let body = fetch_enterprise_user_usage(access_token, uid, &enterprise_id, domain).await?;
+        wrap_enterprise_usage_as_resource(&body)
+    } else {
+        fetch_user_resource_with_access_token_default(access_token, uid, None, domain).await
+    }
+}
+
+/// Refresh only the existing identity: never pick a different last-login user
+/// or another enterprise returned by the same token.
+fn merge_refreshed_profile(
+    account: &crate::models::workbuddy::WorkbuddyAccount,
+    body: &Value,
+) -> Result<crate::models::workbuddy::WorkbuddyAccount, String> {
+    let uid = normalize_non_empty(account.uid.as_deref()).ok_or("无法刷新缺少 UID 的账号资料")?;
+    let enterprise_id = normalize_non_empty(account.enterprise_id.as_deref());
+    let profile = body
+        .pointer("/data/accounts")
+        .and_then(Value::as_array)
+        .and_then(|accounts| {
+            accounts.iter().find(|profile| {
+                normalize_non_empty(profile.get("uid").and_then(Value::as_str)).as_deref()
+                    == Some(uid.as_str())
+                    && normalize_non_empty(profile.get("enterpriseId").and_then(Value::as_str))
+                        == enterprise_id
+            })
+        })
+        .ok_or("账号资料响应中未找到匹配的 UID 和企业身份")?;
+
+    let mut updated = account.clone();
+    updated.enterprise_id = enterprise_id;
+    updated.nickname = normalize_non_empty(profile.get("nickname").and_then(Value::as_str))
+        .or_else(|| account.nickname.clone());
+    updated.enterprise_name =
+        normalize_non_empty(profile.get("enterpriseName").and_then(Value::as_str))
+            .or_else(|| account.enterprise_name.clone());
+    // The email field also stores a display-name fallback for accounts without
+    // an email. Replace stale/imported placeholders, but keep a real email when
+    // the profile endpoint does not return one.
+    updated.email = normalize_non_empty(profile.get("email").and_then(Value::as_str))
+        .or_else(|| {
+            if account.email.contains('@') {
+                Some(account.email.clone())
+            } else {
+                updated.nickname.clone()
+            }
+        })
+        .unwrap_or_else(|| account.email.clone());
+    updated.profile_raw = Some(profile.clone());
+    Ok(updated)
+}
+
+async fn fetch_refreshed_profile(
+    account: &crate::models::workbuddy::WorkbuddyAccount,
+    access_token: &str,
+    domain: Option<&str>,
+) -> Result<crate::models::workbuddy::WorkbuddyAccount, String> {
+    let client = build_client()?;
+    let mut request = client
+        .get(format!(
+            "{}{}/accounts",
+            WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX
+        ))
+        .bearer_auth(access_token);
+    if let Some(domain) = normalize_non_empty(domain) {
+        request = request.header("X-Domain", domain);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| "请求账号资料失败".to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("请求账号资料失败 (http={})", status.as_u16()));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| "解析账号资料失败".to_string())?;
+    if let Some(code) = body.get("code").and_then(Value::as_i64) {
+        if code != 0 && code != 200 {
+            return Err(format!("请求账号资料失败 (code={})", code));
+        }
+    }
+    merge_refreshed_profile(account, &body)
+}
+
+pub(super) const REAUTH_REQUIRED: &str = "WORKBUDDY_REAUTH_REQUIRED";
+
+fn classify_quota_refresh_error<'a>(token_refresh_error: Option<&str>, quota_error: &'a str) -> &'a str {
+    let access_rejected = quota_error
+        .strip_prefix("BUDDY_RESOURCE_HTTP: ")
+        .and_then(|error| error.rsplit_once(' '))
+        .is_some_and(|(_, status)| status == "401")
+        || quota_error.starts_with("请求 enterprise user usage 失败 (http=401):")
+        || (quota_error.starts_with("解析 enterprise user usage 响应失败:")
+            && quota_error.ends_with(" (http=401)"));
+    let refresh_revoked = token_refresh_error.is_some_and(|error| {
+        error.contains("invalid_grant") && error.contains("refresh token revoked")
+    });
+    if access_rejected && refresh_revoked {
+        REAUTH_REQUIRED
+    } else {
+        quota_error
+    }
+}
+
+#[cfg(test)]
+mod quota_refresh_tests {
+    use super::{classify_quota_refresh_error, REAUTH_REQUIRED};
+
+    const REVOKED: &str = "刷新 token 失败 (code=12153): 12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)";
+    const QUOTA_UNAUTHORIZED: &str = "BUDDY_RESOURCE_HTTP: get-user-resource-summary 401";
+
+    #[test]
+    fn reports_reauthorization_when_refresh_is_revoked_and_quota_rejects_the_access_token() {
+        for quota_error in [
+            QUOTA_UNAUTHORIZED,
+            "请求 enterprise user usage 失败 (http=401):Unauthorized",
+            "解析 enterprise user usage 响应失败:empty body (http=401)",
+        ] {
+            assert_eq!(
+                classify_quota_refresh_error(Some(REVOKED), quota_error),
+                REAUTH_REQUIRED
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_errors_remain_quota_failures() {
+        for (refresh_error, quota_error) in [
+            (None, QUOTA_UNAUTHORIZED),
+            (Some("gateway timeout"), QUOTA_UNAUTHORIZED),
+            (Some(REVOKED), "BUDDY_RESOURCE_TIMEOUT"),
+        ] {
+            assert_eq!(classify_quota_refresh_error(refresh_error, quota_error), quota_error);
+        }
+    }
 }
 
 async fn refresh_payload_for_account_inner(
@@ -688,6 +1096,7 @@ async fn refresh_payload_for_account_inner(
     let mut new_refresh_token = account.refresh_token.clone();
     let mut new_expires_at = account.expires_at;
     let mut new_domain = account.domain.clone();
+    let mut token_refresh_error = None;
 
     if let Some(refresh_tk) = account.refresh_token.as_deref() {
         match refresh_token(&account.access_token, refresh_tk, account.domain.as_deref()).await {
@@ -706,11 +1115,7 @@ async fn refresh_payload_for_account_inner(
                     .map(|s| s.to_string())
                     .or_else(|| account.refresh_token.clone());
 
-                new_expires_at = token_data
-                    .get("expiresAt")
-                    .or_else(|| token_data.get("expires_at"))
-                    .and_then(|v| v.as_i64())
-                    .or(account.expires_at);
+                new_expires_at = token_expiry_at(&token_data).or(account.expires_at);
 
                 new_domain = token_data
                     .get("domain")
@@ -723,17 +1128,28 @@ async fn refresh_payload_for_account_inner(
                     "[WorkBuddy] Token 刷新失败，将使用现有 token 查询配额:{}",
                     e
                 ));
+                token_refresh_error = Some(e);
             }
         }
     }
 
-    let resolved_email =
-        normalize_non_empty(Some(account.email.as_str())).unwrap_or_else(|| account.email.clone());
-    let resolved_uid = account.uid.clone();
-    let resolved_nickname = account.nickname.clone();
-    let resolved_enterprise_id = account.enterprise_id.clone();
-    let resolved_enterprise_name = account.enterprise_name.clone();
-    let resolved_profile_raw = account.profile_raw.clone();
+    let resolved_account =
+        match fetch_refreshed_profile(account, &new_access_token, new_domain.as_deref()).await {
+            Ok(updated) => updated,
+            Err(error) => {
+                logger::log_warn(&format!(
+                    "[WorkBuddy] 刷新账号资料失败，保留原身份并继续查询配额:{}",
+                    error
+                ));
+                account.clone()
+            }
+        };
+    let resolved_email = resolved_account.email;
+    let resolved_uid = resolved_account.uid;
+    let resolved_nickname = resolved_account.nickname;
+    let resolved_enterprise_id = normalize_non_empty(resolved_account.enterprise_id.as_deref());
+    let resolved_enterprise_name = resolved_account.enterprise_name;
+    let resolved_profile_raw = resolved_account.profile_raw;
 
     let dosage = fetch_dosage_notify(
         &new_access_token,
@@ -760,7 +1176,7 @@ async fn refresh_payload_for_account_inner(
         resolved_enterprise_id.is_some(),
         new_domain.is_some()
     ));
-    let user_resource = match fetch_user_resource_with_access_token_default(
+    let user_resource = match fetch_quota_resource_for_account(
         new_access_token.as_str(),
         resolved_uid.as_deref(),
         resolved_enterprise_id.as_deref(),
@@ -769,7 +1185,7 @@ async fn refresh_payload_for_account_inner(
     .await
     {
         Ok(payload) => {
-            logger::log_info("[WorkBuddy][IDE Token] 刷新 user_resource 成功");
+            logger::log_info("[WorkBuddy][IDE Token] 刷新额度成功");
             Some(payload)
         }
         Err(err) => {
@@ -777,7 +1193,9 @@ async fn refresh_payload_for_account_inner(
                 "[WorkBuddy][IDE Token] 刷新 user_resource 失败:{}",
                 err
             ));
-            quota_refresh_error = Some(err.clone());
+            quota_refresh_error = Some(
+                classify_quota_refresh_error(token_refresh_error.as_deref(), &err).to_owned(),
+            );
             if require_user_resource {
                 return Err(
                     "使用 IDE token 刷新 user_resource 失败，无法获取资源包配额".to_string()
@@ -817,7 +1235,12 @@ async fn refresh_payload_for_account_inner(
         })
         .or_else(|| account.payment_type.clone());
 
-    let mut combined_quota = serde_json::Map::new();
+    let mut combined_quota = account
+        .quota_raw
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     if let Some(d) = &dosage {
         combined_quota.insert("dosage".to_string(), d.clone());
     }

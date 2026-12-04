@@ -5,22 +5,26 @@ import {
   calculateOverallQuota,
 } from '../services/groupService';
 import { getAntigravityGroupResetTimestamp } from '../presentation/platformAccountPresentation';
+import { resolveEffectiveAntigravityQuota } from './antigravityQuotaReset';
 import { compareCurrentAccountFirst } from './currentAccountSort';
 
 export type AntigravitySortDirection = 'asc' | 'desc';
 
-export const ANTIGRAVITY_ACCOUNTS_SORT_BY_STORAGE_KEY = 'accountsSortBy';
-export const ANTIGRAVITY_ACCOUNTS_SORT_DIRECTION_STORAGE_KEY = 'accountsSortDirection';
 export const ANTIGRAVITY_RESET_SORT_PREFIX = 'reset:';
 export const DEFAULT_ANTIGRAVITY_SORT_BY = 'overall';
 export const DEFAULT_ANTIGRAVITY_SORT_DIRECTION: AntigravitySortDirection = 'desc';
 
 const getAccountQuotas = (account: Account): Record<string, number> => {
   const quotas: Record<string, number> = {};
-  if (!account.quota?.models) {
+  const effectiveQuota = resolveEffectiveAntigravityQuota(
+    account.quota,
+    Date.now(),
+    Boolean(account.disabled),
+  );
+  if (!effectiveQuota?.models) {
     return quotas;
   }
-  for (const model of account.quota.models) {
+  for (const model of effectiveQuota.models) {
     quotas[model.name] = model.percentage;
   }
   return quotas;
@@ -62,6 +66,18 @@ const compareByCreatedAt = (
   b: Account,
   direction: AntigravitySortDirection,
 ) => toDirectionValue(b.created_at - a.created_at, direction);
+
+const compareByLastSwitchedAt = (
+  a: Account,
+  b: Account,
+  direction: AntigravitySortDirection,
+) => {
+  const aTime = a.last_switched_at ?? 0;
+  const bTime = b.last_switched_at ?? 0;
+  if (aTime <= 0) return bTime > 0 ? 1 : 0;
+  if (bTime <= 0) return -1;
+  return toDirectionValue(bTime - aTime, direction);
+};
 
 const compareByGroupReset = (
   a: Account,
@@ -131,6 +147,10 @@ export const createAntigravityAccountComparator = ({
         return aIndex - bIndex;
       }
       return b.created_at - a.created_at;
+    }
+
+    if (normalizedSortBy === 'last_switched_at') {
+      return compareByLastSwitchedAt(a, b, sortDirection);
     }
 
     const currentFirstDiff = compareCurrentAccountFirst(a.id, b.id, currentAccountId);

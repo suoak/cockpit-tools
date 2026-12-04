@@ -1,10 +1,16 @@
+import type { LocalHistoryRead } from '../hooks/useLocalHistory';
 import { invoke } from '@tauri-apps/api/core';
-import { Account, RefreshStats } from '../types/account';
-import { AntigravityRuntimeTarget } from '../utils/antigravityRuntimeTarget';
+import { Account, AccountNoteUpdate, RefreshStats } from '../types/account';
+import { AntigravityRuntimeTarget, getAntigravityRuntimeTarget } from '../utils/antigravityRuntimeTarget';
+import type { AntigravitySshSwitchResult } from './antigravitySshService';
 
 
 export async function listAccounts(): Promise<Account[]> {
     return await invoke('list_accounts');
+}
+
+export function syncAntigravityStandaloneAcp(accountId: string): Promise<void> {
+    return invoke('sync_antigravity_standalone_acp', { accountId });
 }
 
 export async function addAccountWithToken(refreshToken: string): Promise<Account> {
@@ -13,6 +19,13 @@ export async function addAccountWithToken(refreshToken: string): Promise<Account
 
 export async function addAccount(_email: string, refreshToken: string): Promise<Account> {
     return await addAccountWithToken(refreshToken);
+}
+
+export async function createPendingOAuthAccount(
+    email: string,
+    update: AccountNoteUpdate,
+): Promise<Account> {
+    return await invoke('create_pending_oauth_account', { email, ...update });
 }
 
 export async function deleteAccount(accountId: string): Promise<void> {
@@ -33,6 +46,18 @@ export async function getCurrentAccount(
     return await invoke('get_current_account', { runtimeTarget });
 }
 
+export interface AntigravityQuotaCapsuleSyncStatus {
+    enabled: boolean;
+    active: boolean;
+    accountId?: string | null;
+}
+
+export async function getAntigravityQuotaCapsuleSyncStatus(
+    runtimeTarget?: AntigravityRuntimeTarget,
+): Promise<AntigravityQuotaCapsuleSyncStatus> {
+    return await invoke('get_antigravity_quota_capsule_sync_status', { runtimeTarget });
+}
+
 export async function setCurrentAccount(
     accountId: string,
     runtimeTarget?: AntigravityRuntimeTarget,
@@ -44,20 +69,22 @@ export async function fetchAccountQuota(accountId: string): Promise<Account> {
     return await invoke('fetch_account_quota', { accountId });
 }
 
-export async function refreshAllQuotas(): Promise<RefreshStats> {
-    return await invoke('refresh_all_quotas');
+export async function refreshAllQuotas(
+    trigger?: 'auto' | 'manual',
+): Promise<RefreshStats> {
+    return await invoke('refresh_all_quotas', { trigger, runtimeTarget: getAntigravityRuntimeTarget() });
 }
 
-export async function startOAuthLogin(): Promise<Account> {
-    return await invoke('start_oauth_login');
+export async function startOAuthLogin(update?: AccountNoteUpdate): Promise<Account> {
+    return await invoke('start_oauth_login', { ...(update ?? {}) });
 }
 
 export async function prepareOAuthUrl(): Promise<string> {
     return await invoke('prepare_oauth_url');
 }
 
-export async function completeOAuthLogin(): Promise<Account> {
-    return await invoke('complete_oauth_login');
+export async function completeOAuthLogin(update?: AccountNoteUpdate): Promise<Account> {
+    return await invoke('complete_oauth_login', { ...(update ?? {}) });
 }
 
 export async function submitOAuthCallbackUrl(callbackUrl: string): Promise<void> {
@@ -75,9 +102,46 @@ export async function openDataFolder(): Promise<void> {
 export async function switchAccount(
     accountId: string,
     runtimeTarget?: AntigravityRuntimeTarget,
+    launch?: boolean,
+    inlinePathRecovery?: boolean,
 ): Promise<Account> {
-    return await invoke('switch_account', { accountId, runtimeTarget });
+    return await invoke('switch_account', { accountId, runtimeTarget, launch, inlinePathRecovery });
 }
+
+export interface AntigravitySwitchReport {
+    account: Account;
+    launchError: string | null;
+    sshResults: AntigravitySshSwitchResult[];
+    sshError: boolean;
+}
+
+export function switchAntigravityAccountFromDialog(
+    accountId: string,
+    runtimeTarget: AntigravityRuntimeTarget,
+    launch: boolean,
+): Promise<AntigravitySwitchReport> {
+    return invoke('switch_antigravity_account_from_dialog', { accountId, runtimeTarget, launch });
+}
+
+export interface AntigravityCliLaunchOptions {
+    workingDir?: string;
+    terminal?: string;
+    customCommand?: string;
+}
+
+export function switchAntigravityCli(accountId: string, launch: boolean, options?: AntigravityCliLaunchOptions): Promise<Account> {
+    return invoke('switch_antigravity_cli', { accountId, launch, ...options });
+}
+
+export function launchAntigravityCli(options: AntigravityCliLaunchOptions): Promise<void> {
+    return invoke('launch_antigravity_cli', { ...options });
+}
+
+export function getAntigravityCliLaunchCommand(options: AntigravityCliLaunchOptions, accountId?: string): Promise<string> {
+    return invoke('antigravity_cli_launch_command', { ...options, ...(accountId ? { accountId } : {}) });
+}
+
+
 
 export interface AntigravitySwitchHistoryItem {
     id: string;
@@ -124,8 +188,8 @@ export interface AntigravityAutoSwitchReason {
   selectedPolicy: string;
 }
 
-export async function loadAntigravitySwitchHistory(): Promise<AntigravitySwitchHistoryItem[]> {
-    return await invoke('load_antigravity_switch_history');
+export function loadAntigravitySwitchHistory(retry = false): Promise<LocalHistoryRead<AntigravitySwitchHistoryItem>> {
+    return invoke('load_antigravity_switch_history', { retry });
 }
 
 export async function clearAntigravitySwitchHistory(): Promise<void> {
@@ -140,6 +204,13 @@ export async function updateAccountNotes(accountId: string, notes: string): Prom
     return await invoke('update_account_notes', { accountId, notes });
 }
 
+export async function updateAccountNote(
+    accountId: string,
+    update: AccountNoteUpdate,
+): Promise<Account> {
+    return await invoke('update_account_note', { accountId, ...update });
+}
+
 export async function syncFromExtension(): Promise<number> {
     return await invoke('sync_from_extension');
 }
@@ -149,8 +220,8 @@ export async function importFromOldTools(): Promise<Account[]> {
 }
 
 
-export async function importFromLocal(): Promise<Account> {
-    return await invoke('import_from_local');
+export async function importFromLocal(runtimeTarget: AntigravityRuntimeTarget): Promise<Account> {
+    return await invoke('import_from_local', { runtimeTarget });
 }
 
 export async function importFromJson(jsonContent: string): Promise<Account[]> {
@@ -168,6 +239,19 @@ export async function importFromFiles(filePaths: string[]): Promise<FileImportRe
 
 export async function exportAccounts(accountIds: string[]): Promise<string> {
     return await invoke('export_accounts', { accountIds });
+}
+
+export interface AccountMailPreviewFetchResult {
+  status: number;
+  contentType?: string | null;
+  body: string;
+  truncated: boolean;
+}
+
+export async function fetchAccountNoteMailUrl(
+  mailUrl: string,
+): Promise<AccountMailPreviewFetchResult> {
+  return await invoke('fetch_account_note_mail_url', { mailUrl });
 }
 
 export async function syncCurrentFromClient(): Promise<string | null> {

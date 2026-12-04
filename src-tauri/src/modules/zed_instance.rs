@@ -116,7 +116,7 @@ pub fn get_runtime_status() -> ZedRuntimeStatus {
 
 fn build_launch_command(launch_path: &std::path::Path) -> Command {
     let mut command = Command::new(launch_path);
-    process::apply_managed_proxy_env_to_command(&mut command);
+    process::apply_platform_proxy_env_to_command(&mut command, "zed");
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -145,7 +145,7 @@ pub fn start_default_session() -> Result<ZedRuntimeStatus, String> {
     let child = command
         .spawn()
         .map_err(|e| format!("启动 Zed 失败: {}", e))?;
-    let pid = child.id();
+    let pid = process::background_child_pid(child);
 
     update_runtime_state(Some(pid), Some(now_ts()))?;
     logger::log_info(&format!(

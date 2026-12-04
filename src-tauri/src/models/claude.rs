@@ -99,6 +99,9 @@ pub struct ClaudeAccount {
     pub account_note: Option<String>,
     pub created_at: i64,
     pub last_used: i64,
+    /// Last successful credential switch; absent for historical/imported accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_switched_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +194,8 @@ pub struct ClaudeAccountSummary {
 pub struct ClaudeAccountIndex {
     pub version: String,
     pub accounts: Vec<ClaudeAccountSummary>,
+    #[serde(skip)]
+    pub(crate) storage_revision: crate::modules::provider_account_index::Revision,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,15 +203,6 @@ pub struct ClaudeAccountIndex {
 pub struct ClaudeDesktopLoginStartResponse {
     pub login_id: String,
     pub user_data_dir: String,
-    pub expires_in: u64,
-    pub interval_seconds: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaudeOAuthStartResponse {
-    pub login_id: String,
-    pub verification_uri: String,
     pub expires_in: u64,
     pub interval_seconds: u64,
 }
@@ -250,6 +246,7 @@ impl ClaudeAccountIndex {
         Self {
             version: "1.0".to_string(),
             accounts: Vec::new(),
+            storage_revision: Default::default(),
         }
     }
 }

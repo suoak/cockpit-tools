@@ -15,6 +15,7 @@ use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::config::{get_preferred_port, init_server_status, PORT_RANGE};
+use super::automation_protocol;
 
 const WS_AUTH_TOKEN_BYTES: usize = 32;
 
@@ -81,7 +82,17 @@ pub enum WsMessage {
         account_id: String,
         #[serde(default)]
         request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_on_switch: Option<bool>,
     },
+
+    #[serde(rename = "request.automation")]
+    Automation(automation_protocol::Request),
+
+    #[serde(rename = "response.automation")]
+    AutomationReply(automation_protocol::Reply),
 
     /// 请求设置语言
     #[serde(rename = "request.set_language")]
@@ -594,7 +605,7 @@ async fn handle_connection(server: Arc<WsServer>, stream: TcpStream, addr: Socke
             msg = ws_receiver.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        if let Err(e) = handle_client_message(&server, &mut ws_sender, &text).await {
+                        if let Err(e) = handle_client_message(&server, &mut ws_sender, addr, &text).await {
                             crate::modules::logger::log_error(&format!("[WS] 处理消息失败: {}", e));
                         }
                     }
@@ -637,11 +648,22 @@ async fn handle_client_message(
         tokio_tungstenite::WebSocketStream<TcpStream>,
         Message,
     >,
+    peer: SocketAddr,
     text: &str,
 ) -> Result<(), String> {
     let msg: WsMessage = serde_json::from_str(text).map_err(|e| format!("解析消息失败: {}", e))?;
 
     match msg {
+        WsMessage::Automation(request) => {
+            let authorized = peer.ip().is_loopback()
+                && require_ws_auth(Some(&request.auth_token), "automation").is_ok();
+            let reply = super::automation::handle(request, authorized).await;
+            let json = serde_json::to_string(&WsMessage::AutomationReply(reply))
+                .map_err(|error| error.to_string())?;
+            sender.send(Message::Text(json.into())).await
+                .map_err(|error| error.to_string())?;
+        }
+
         WsMessage::Ping => {
             let pong = serde_json::to_string(&WsMessage::Pong).unwrap();
             sender
@@ -726,31 +748,47 @@ async fn handle_client_message(
         WsMessage::SwitchAccount {
             account_id,
             request_id,
+            runtime_target,
+            launch_on_switch,
         } => {
             crate::modules::logger::log_info("[WS] 收到切换请求");
 
             // 异步执行切换
             let server_clone = server.tx.clone();
             tokio::spawn(async move {
-                let dual_no_restart_enabled = crate::modules::config::get_user_config()
-                    .antigravity_dual_switch_no_restart_enabled;
-                let switch_result = if dual_no_restart_enabled {
-                    crate::modules::account::switch_account_dual_no_restart(
-                        &account_id,
-                        "manual",
-                        "tools.ws.request_switch_account",
-                        "ws_request_switch_account",
-                        None,
-                    )
-                    .await
-                } else {
-                    crate::modules::account::switch_account_internal(&account_id).await
+                let config = crate::modules::config::get_user_config();
+                let dual_no_restart_enabled = config.antigravity_launch_on_switch
+                    && config.antigravity_dual_switch_no_restart_enabled;
+                let target = resolve_ws_switch_target(runtime_target.as_deref(), launch_on_switch);
+                let desktop_switch = matches!(target, Ok(WsSwitchTarget::Desktop { .. }));
+                let switch_result = match target {
+                    Err(error) => Err(error),
+                    Ok(WsSwitchTarget::Desktop { launch_on_switch }) => {
+                        crate::commands::account::switch_account_desktop(
+                            account_id,
+                            launch_on_switch,
+                        )
+                        .await
+                    }
+                    Ok(WsSwitchTarget::Ide) if dual_no_restart_enabled => {
+                        crate::modules::account::switch_account_dual_no_restart(
+                            &account_id,
+                            "manual",
+                            "tools.ws.request_switch_account",
+                            "ws_request_switch_account",
+                            None,
+                        )
+                        .await
+                    }
+                    Ok(WsSwitchTarget::Ide) => {
+                        crate::modules::account::switch_account_internal(&account_id).await
+                    }
                 };
 
                 match switch_result {
                     Ok(account) => {
-                        // 无感双通道链路内已广播 account_switched，这里避免重复广播。
-                        if !dual_no_restart_enabled {
+                        // 桌面和无感双通道链路内已广播，避免重复 account_switched。
+                        if !desktop_switch && !dual_no_restart_enabled {
                             let msg = WsMessage::AccountSwitched {
                                 account_id: account.id,
                                 email: account.email,
@@ -1111,4 +1149,29 @@ fn handle_set_language(language: &str, source: Option<&str>) -> Result<String, S
     broadcast_language_changed(&normalized, source.unwrap_or("ws"));
 
     Ok(format!("语言已更新为 {}", normalized))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WsSwitchTarget {
+    Ide,
+    Desktop { launch_on_switch: bool },
+}
+
+fn resolve_ws_switch_target(
+    runtime_target: Option<&str>,
+    launch_on_switch: Option<bool>,
+) -> Result<WsSwitchTarget, String> {
+    match runtime_target
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "antigravity" => Ok(WsSwitchTarget::Desktop {
+            launch_on_switch: launch_on_switch.unwrap_or(false),
+        }),
+        "" | "antigravity_ide" if launch_on_switch.is_none() => Ok(WsSwitchTarget::Ide),
+        "" | "antigravity_ide" => Err("WS_SWITCH_LAUNCH_POLICY_INVALID".to_string()),
+        _ => Err("WS_SWITCH_TARGET_INVALID".to_string()),
+    }
 }

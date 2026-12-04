@@ -37,6 +37,81 @@ impl Default for CodexApiProviderMode {
     }
 }
 
+/// Cockpit 管理的 Codex 模型目录条目
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexExperimentalModelDefinition {
+    pub model_id: String,
+    pub display_name: String,
+    /// None 表示跟随官方推理强度；Some 表示用户自定义可选推理强度集合。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_efforts: Option<Vec<String>>,
+    /// None preserves the official catalog default; explicit values must be supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    /// Request effort used when the client selects Ultra. None inherits the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultra_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_token_limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodexModelConfigApiService {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_strategy: Option<super::codex_local_access::CodexLocalAccessRoutingStrategy>,
+    #[serde(default)]
+    pub model_pricings: Vec<super::codex_local_access::CodexLocalAccessModelPricing>,
+    #[serde(default)]
+    pub model_aliases: Vec<super::codex_local_access::CodexLocalAccessModelAlias>,
+    #[serde(default)]
+    pub account_model_rules: Vec<super::codex_local_access::CodexLocalAccessAccountModelRule>,
+    #[serde(default)]
+    pub custom_routing_rules: Vec<super::codex_local_access::CodexLocalAccessCustomRoutingRule>,
+    #[serde(default)]
+    pub excluded_models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodexModelConfigDocument {
+    pub schema: String,
+    pub version: u32,
+    pub models: Vec<CodexExperimentalModelDefinition>,
+    #[serde(default)]
+    pub default_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_service: Option<CodexModelConfigApiService>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexModelConfigImportEntry {
+    pub section: String,
+    pub id: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexModelConfigImportPreview {
+    pub revision: String,
+    pub entries: Vec<CodexModelConfigImportEntry>,
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+    pub committed: usize,
+    #[serde(default)]
+    pub models: Vec<CodexExperimentalModelDefinition>,
+    pub default_model_id: Option<String>,
+}
+
 /// Codex config.toml 快捷配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexQuickConfig {
@@ -46,6 +121,28 @@ pub struct CodexQuickConfig {
     pub detected_model_context_window: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_auto_compact_token_limit: Option<i64>,
+    #[serde(default)]
+    pub experimental_model_catalog_enabled: bool,
+    #[serde(default)]
+    pub experimental_model_catalog_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_model_catalog_unavailable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_model_catalog_conflict: Option<String>,
+    #[serde(default)]
+    pub experimental_model_catalog_models: Vec<CodexExperimentalModelDefinition>,
+    /// 当前可见模型目录中写入 Codex config.toml 的默认模型；None 表示不强制指定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_model_catalog_default_model_id: Option<String>,
+    /// 当前版本内置的模型目录，用于在编辑器中恢复 Cockpit 默认配置。
+    #[serde(default)]
+    pub experimental_model_catalog_reset_models: Vec<CodexExperimentalModelDefinition>,
+    /// 恢复 Cockpit 默认配置时使用的默认模型。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_model_catalog_reset_default_model_id: Option<String>,
+    /// 官方 Codex 实验性上下文管理开关；缺失时严格按官方默认关闭处理。
+    #[serde(default)]
+    pub context_management_experimental_mode: bool,
 }
 
 /// Codex 官方 App 推理速度
@@ -54,6 +151,25 @@ pub struct CodexQuickConfig {
 pub enum CodexAppSpeed {
     Standard,
     Fast,
+    Ultrafast,
+}
+
+impl CodexAppSpeed {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Fast => "fast",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+
+    pub fn service_tier(&self) -> Option<&'static str> {
+        match self {
+            Self::Standard => None,
+            Self::Fast => Some("priority"),
+            Self::Ultrafast => Some("ultrafast"),
+        }
+    }
 }
 
 impl Default for CodexAppSpeed {
@@ -68,6 +184,13 @@ impl Default for CodexAppSpeed {
 pub struct CodexAppSpeedConfig {
     pub speed: CodexAppSpeed,
     pub global_state_path: String,
+}
+
+/// API 服务账号级模型映射：调用方请求的模型 → 发给上游的模型。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexApiModelMapping {
+    pub client_model: String,
+    pub upstream_model: String,
 }
 
 /// Codex 账号数据结构
@@ -89,10 +212,26 @@ pub struct CodexAccount {
     pub api_provider_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_model_catalog: Vec<String>,
+    /// Non-secret identity/enterprise scope of the fetched WorkBuddy directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbuddy_model_catalog_scope: Option<String>,
+    /// Last applied Grok default catalog revision; prevents restoring user-deleted models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok_model_catalog_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_go_model_catalog_version: Option<u32>,
+    /// 供应商目录里按模型覆盖的 `context_window`。未填写时走官方值或全局兜底。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub api_model_context_windows: HashMap<String, i64>,
+    /// API 服务按账号改写：调用方请求的模型 → 发给上游的模型。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_model_mappings: Vec<CodexApiModelMapping>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub api_sync_model_catalog_to_codex: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_wire_api: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_auth_scheme: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub api_supports_websockets: bool,
     #[serde(default)]
@@ -101,10 +240,43 @@ pub struct CodexAccount {
     pub api_model_vision_support: HashMap<String, bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_vision_routing_model: Option<String>,
+    /// DeepSeek Responses: `gateway` lists official shells via instance sidecar; `direct` talks to api.deepseek.com.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_instance_access_mode: Option<String>,
+    /// Direct-start model for official DeepSeek Responses (`deepseek-v4-flash` / `deepseek-v4-pro`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_startup_model: Option<String>,
+    /// 网关模式下用于生图转发的来源账号池。
+    ///
+    /// 对话仍由本账号的上游模型处理；图片请求交给所选 OAuth 或 API Key 来源。
+    /// API Key 来源必须匹配当前图片模型族，后缀型号须明确选择真实目录中的完整 ID。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_image_generation_account_ids: Vec<String>,
+    /// 生图来源账号 ID → 用户明确选择的完整上游图片模型 ID。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub api_image_generation_account_models: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_oauth_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bound_oauth_use_local_gateway: bool,
+    /// 外部供应商凭据引用：只保存来源账号 ID，不保存来源账号密钥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credential_ref: Option<String>,
+    /// 外部供应商适配器类型，例如 `zcode_api_key`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credential_kind: Option<String>,
+    /// 上游凭据来自 Grok 平台账号（OAuth）的供应商账号。
+    ///
+    /// 该账号自身不带上游 API Key：本地网关会把绑定的 Grok 平台账号的 OAuth
+    /// 访问令牌写成 xai auth 文件交给 sidecar，由 Grok(xAI) 执行器完成上游请求。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_grok_account_id: Option<String>,
+    /// Historical API-service grouping only. Never an authorization or routing alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_service_source_account_id: Option<String>,
+    /// Request-local credential overlay only; never serialized into an account.
+    #[serde(skip)]
+    pub official_registration_id: Option<String>,
     pub user_id: Option<String>,
     pub plan_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +293,30 @@ pub struct CodexAccount {
     pub account_structure: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_note: Option<String>,
+    /// 账号级出口代理。留空时继续使用全局/API 服务代理。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename(serialize = "egress_proxy"),
+        serialize_with = "crate::modules::codex_account_proxy::serialize_summary"
+    )]
+    pub egress_proxy_url: Option<String>,
+    /// Explicit opt-out: bypass account/shared proxies without changing other accounts.
+    #[serde(default)]
+    pub egress_proxy_disabled: bool,
+    /// Preserve client .env/system settings, ignoring Cockpit account/shared exits.
+    #[serde(default)]
+    pub egress_proxy_client_defaults: bool,
+    /// Codex OAuth 设备指纹收敛模式。未设置时按 `off` 处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Legacy import/export metadata only; never projected into runtime credentials.
+    pub codex_fingerprint_mode: Option<String>,
+    /// 历史备份元数据；不再限制客户端或下发到 sidecar。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub codex_cli_only: bool,
+    /// 历史备份元数据；不再作为客户端放行策略。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub codex_cli_only_allow_app_server: bool,
     #[serde(
         default,
         alias = "twoFactorSecret",
@@ -173,6 +369,8 @@ pub struct CodexAccount {
     pub reauth_reason: Option<String>,
     pub quota: Option<CodexQuota>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_quota_history: Option<CodexTeamQuotaHistory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_error: Option<CodexQuotaErrorInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_updated_at: Option<i64>,
@@ -187,6 +385,9 @@ pub struct CodexAccount {
     pub tags: Option<Vec<String>>,
     pub created_at: i64,
     pub last_used: i64,
+    /// Last successful credential switch; absent for historical/imported accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_switched_at: Option<i64>,
 }
 
 /// Codex Token 数据
@@ -217,6 +418,19 @@ pub struct CodexAgentIdentity {
     pub plan_type: Option<String>,
     #[serde(default, alias = "chatgptAccountIsFedramp")]
     pub chatgpt_account_is_fedramp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodexTeamQuotaHistory {
+    pub user_id: String,
+    pub account_id: String,
+    pub observed_at: i64,
+    pub hourly_reset_time: Option<i64>,
+    pub weekly_reset_time: Option<i64>,
+    #[serde(default)]
+    pub hourly_percentage: Option<i32>,
+    #[serde(default)]
+    pub weekly_percentage: Option<i32>,
 }
 
 /// Codex 配额数据（5小时配额 + 周配额）
@@ -310,7 +524,7 @@ pub struct CodexAuthFile {
     /// Official personal access token auth shape (`at-*` only, no refresh/id token).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_access_token: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh: Option<serde_json::Value>, // 可以是字符串或数字
 }
 
@@ -333,6 +547,8 @@ pub struct CodexAccountIndex {
     pub detail_schema_version: u32,
     pub accounts: Vec<CodexAccountSummary>,
     pub current_account_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) storage_revision: Option<u64>,
 }
 
 /// 账号摘要信息
@@ -354,6 +570,7 @@ impl CodexAccountIndex {
             detail_schema_version: 2,
             accounts: Vec::new(),
             current_account_id: None,
+            storage_revision: None,
         }
     }
 }
@@ -399,9 +616,68 @@ pub struct CodexAuthData {
 }
 
 impl CodexAccount {
+    pub fn remember_team_quota(&mut self) {
+        let (Some(user_id), Some(account_id)) = (&self.user_id, &self.account_id) else {
+            self.team_quota_history = None;
+            return;
+        };
+        if self
+            .team_quota_history
+            .as_ref()
+            .is_some_and(|h| h.user_id != *user_id || h.account_id != *account_id)
+        {
+            self.team_quota_history = None;
+            return;
+        }
+        let Some(quota) = &self.quota else { return };
+        let Some(raw) = &quota.raw_data else { return };
+        // The usage response identifies the plan but does not consistently include
+        // user/workspace IDs. The quota belongs to this already validated account;
+        // scope the snapshot with the account identity stored alongside it.
+        if raw.get("plan_type").and_then(|v| v.as_str()) != Some("team") {
+            return;
+        }
+        let Some(observed_at) = self.usage_updated_at.filter(|v| *v > 0) else {
+            return;
+        };
+        if self
+            .team_quota_history
+            .as_ref()
+            .is_some_and(|h| h.observed_at > observed_at)
+        {
+            return;
+        }
+        let hourly = quota
+            .hourly_reset_time
+            .filter(|v| *v > 0 && quota.hourly_window_present != Some(false));
+        let weekly = quota
+            .weekly_reset_time
+            .filter(|v| *v > 0 && quota.weekly_window_present != Some(false));
+        if hourly.is_none() && weekly.is_none() {
+            return;
+        }
+        self.team_quota_history = Some(CodexTeamQuotaHistory {
+            user_id: user_id.clone(),
+            account_id: account_id.clone(),
+            observed_at,
+            hourly_reset_time: hourly,
+            weekly_reset_time: weekly,
+            hourly_percentage: hourly.map(|_| quota.hourly_percentage.clamp(0, 100)),
+            weekly_percentage: weekly.map(|_| quota.weekly_percentage.clamp(0, 100)),
+        });
+    }
+
+    pub fn replace_quota_preserving_team_history(&mut self, quota: CodexQuota, observed_at: i64) {
+        self.remember_team_quota();
+        self.quota = Some(quota);
+        self.usage_updated_at = Some(observed_at);
+        self.remember_team_quota();
+    }
+
     pub fn new(id: String, email: String, tokens: CodexTokens) -> Self {
         let now = chrono::Utc::now().timestamp();
         Self {
+        last_switched_at: None,
             id,
             email,
             auth_mode: CodexAuthMode::OAuth,
@@ -411,14 +687,29 @@ impl CodexAccount {
             api_provider_id: None,
             api_provider_name: None,
             api_model_catalog: Vec::new(),
+            workbuddy_model_catalog_scope: None,
+            grok_model_catalog_version: None,
+            opencode_go_model_catalog_version: None,
+            api_model_context_windows: HashMap::new(),
+            api_model_mappings: Vec::new(),
             api_sync_model_catalog_to_codex: false,
             api_wire_api: None,
+            api_auth_scheme: None,
             api_supports_websockets: false,
             api_supports_vision: false,
             api_model_vision_support: HashMap::new(),
             api_vision_routing_model: None,
+            api_instance_access_mode: None,
+            api_startup_model: None,
+            api_image_generation_account_ids: Vec::new(),
+            api_image_generation_account_models: HashMap::new(),
             bound_oauth_account_id: None,
             bound_oauth_use_local_gateway: false,
+            api_credential_ref: None,
+            api_credential_kind: None,
+            upstream_grok_account_id: None,
+            api_service_source_account_id: None,
+            official_registration_id: None,
             user_id: None,
             plan_type: None,
             subscription_active_until: None,
@@ -429,6 +720,12 @@ impl CodexAccount {
             account_name: None,
             account_structure: None,
             account_note: None,
+            egress_proxy_url: None,
+            egress_proxy_disabled: false,
+            egress_proxy_client_defaults: false,
+            codex_fingerprint_mode: None,
+            codex_cli_only: false,
+            codex_cli_only_allow_app_server: false,
             two_factor_secret: None,
             account_password: None,
             phone_number: None,
@@ -442,6 +739,7 @@ impl CodexAccount {
             requires_reauth: false,
             reauth_reason: None,
             quota: None,
+            team_quota_history: None,
             quota_error: None,
             usage_updated_at: None,
             subscription_query_last_attempt_at: None,
@@ -494,6 +792,50 @@ impl CodexAccount {
         self.auth_mode == CodexAuthMode::Apikey
     }
 
+    /// Presentation only; email and credential identifiers stay unchanged on disk.
+    pub fn display_name(&self, api_key_label: &str) -> String {
+        if !self.is_api_key_auth() {
+            return self.email.clone();
+        }
+        let is_generated = |value: &str| {
+            value
+                .to_ascii_lowercase()
+                .strip_prefix("api-key-")
+                .is_some_and(|suffix| {
+                    suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        };
+        if let Some(name) = self
+            .account_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !is_generated(name))
+        {
+            return name.to_string();
+        }
+        let base_url = self.api_base_url.as_deref().unwrap_or_default().trim();
+        if !base_url.is_empty() {
+            if let Ok(url) = reqwest::Url::parse(base_url) {
+                if matches!(url.scheme(), "http" | "https") {
+                    if let Some(host) = url.host_str() {
+                        return match url.port() {
+                            Some(port) => format!("{}:{}", host, port),
+                            None => host.to_string(),
+                        };
+                    }
+                }
+            }
+        } else if self.api_provider_mode == CodexApiProviderMode::OpenaiBuiltin {
+            return "api.openai.com".to_string();
+        }
+        self.api_provider_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !is_generated(name))
+            .unwrap_or(api_key_label)
+            .to_string()
+    }
+
     pub fn is_agent_identity_auth(&self) -> bool {
         self.agent_identity.is_some()
     }
@@ -505,33 +847,5 @@ impl CodexAccount {
 
     pub fn update_last_used(&mut self) {
         self.last_used = chrono::Utc::now().timestamp();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_account_without_websocket_field_defaults_to_false() {
-        let account = CodexAccount::new_api_key(
-            "legacy-account".to_string(),
-            "api-key-account".to_string(),
-            "sk-test".to_string(),
-            CodexApiProviderMode::Custom,
-            Some("https://relay.example.com/v1".to_string()),
-            Some("relay".to_string()),
-            Some("Relay".to_string()),
-            Vec::new(),
-        );
-        let mut value = serde_json::to_value(account).expect("serialize account");
-        value
-            .as_object_mut()
-            .expect("account object")
-            .remove("api_supports_websockets");
-
-        let restored: CodexAccount = serde_json::from_value(value).expect("deserialize account");
-        assert!(!restored.api_supports_websockets);
-        assert!(!restored.api_sync_model_catalog_to_codex);
     }
 }

@@ -4,7 +4,7 @@ use base64::{engine::general_purpose, Engine as _};
 use rusqlite::Connection;
 
 use crate::models::{DefaultInstanceSettings, InstanceProfileView};
-use crate::modules;
+use crate::modules::{self, process::AntigravityRestartClient};
 
 const DEFAULT_INSTANCE_ID: &str = "__default__";
 
@@ -200,22 +200,6 @@ pub async fn antigravity_legacy_update_instance(
         });
     }
 
-    let wants_bind = bind_account_id
-        .as_ref()
-        .and_then(|next| next.as_ref())
-        .is_some();
-    if wants_bind {
-        let store = modules::antigravity_legacy_instance::load_instance_store()?;
-        if let Some(target) = store.instances.iter().find(|item| item.id == instance_id) {
-            if !is_profile_initialized(&target.user_data_dir) {
-                return Err(
-                    "INSTANCE_NOT_INITIALIZED:请先启动一次实例创建数据后，再进行账号绑定"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
     let instance = modules::antigravity_legacy_instance::update_instance(
         modules::antigravity_legacy_instance::UpdateInstanceParams {
             working_dir: None,
@@ -257,6 +241,16 @@ pub async fn antigravity_legacy_start_instance(
         let default_dir_str = default_dir.to_string_lossy().to_string();
         let default_settings = modules::antigravity_legacy_instance::load_default_settings()?;
         let default_bind_account_id = resolve_default_account_id(&default_settings);
+        let launch_proxy = match default_bind_account_id.as_deref() {
+            Some(id) => modules::antigravity_proxy::launch_proxy(id).await?,
+            None => modules::antigravity_proxy::LaunchProxy::Follow,
+        };
+        let extra_args = modules::process::antigravity_restart_args(
+            AntigravityRestartClient::Desktop,
+            default_dir_str.clone(),
+            modules::process::parse_extra_args(&default_settings.extra_args),
+        )
+        .await;
         if let Some(pid) =
             modules::process::resolve_antigravity_legacy_pid(default_settings.last_pid, None)
         {
@@ -267,6 +261,7 @@ pub async fn antigravity_legacy_start_instance(
             &[default_dir_str.clone()],
             &default_dir_str,
             20,
+            modules::process::AntigravityCloseMode::Restart,
         )?;
         let _ = modules::antigravity_legacy_instance::update_default_pid(None)?;
         if let Some(ref account_id) = default_bind_account_id {
@@ -276,8 +271,11 @@ pub async fn antigravity_legacy_start_instance(
                 account_id,
             )?;
         }
-        let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
-        let pid = modules::process::start_antigravity_legacy_with_args("", &extra_args)?;
+        let pid = modules::process::start_antigravity_legacy_with_args_proxy(
+            "",
+            &extra_args,
+            &launch_proxy,
+        )?;
         let _ = modules::antigravity_legacy_instance::update_default_pid(Some(pid))?;
         let running = modules::process::is_pid_running(pid);
         return Ok(InstanceProfileView {
@@ -304,6 +302,16 @@ pub async fn antigravity_legacy_start_instance(
         .find(|item| item.id == instance_id)
         .ok_or("实例不存在")?;
 
+    let launch_proxy = match instance.bind_account_id.as_deref() {
+        Some(id) => modules::antigravity_proxy::launch_proxy(id).await?,
+        None => modules::antigravity_proxy::LaunchProxy::Follow,
+    };
+    let extra_args = modules::process::antigravity_restart_args(
+        AntigravityRestartClient::Desktop,
+        instance.user_data_dir.clone(),
+        modules::process::parse_extra_args(&instance.extra_args),
+    )
+    .await;
     if let Some(pid) = modules::process::resolve_antigravity_legacy_pid(
         instance.last_pid,
         Some(&instance.user_data_dir),
@@ -317,6 +325,7 @@ pub async fn antigravity_legacy_start_instance(
         &[instance.user_data_dir.clone()],
         &default_dir_str,
         20,
+        modules::process::AntigravityCloseMode::Restart,
     )?;
     let _ = modules::antigravity_legacy_instance::update_instance_pid(&instance.id, None)?;
 
@@ -326,9 +335,18 @@ pub async fn antigravity_legacy_start_instance(
         modules::antigravity_legacy_instance::inject_account_to_profile(&profile_dir, account_id)?;
     }
 
-    let extra_args = modules::process::parse_extra_args(&instance.extra_args);
-    let pid =
-        modules::process::start_antigravity_legacy_with_args(&instance.user_data_dir, &extra_args)?;
+    #[cfg(target_os = "macos")]
+    let pid = modules::process::start_managed_antigravity_on_macos_for_account(
+        &instance.user_data_dir,
+        &extra_args,
+        &launch_proxy,
+    )?;
+    #[cfg(not(target_os = "macos"))]
+    let pid = modules::process::start_antigravity_legacy_with_args_proxy(
+        &instance.user_data_dir,
+        &extra_args,
+        &launch_proxy,
+    )?;
     let updated =
         modules::antigravity_legacy_instance::update_instance_after_start(&instance.id, pid)?;
     let running = modules::process::is_pid_running(pid);
@@ -357,6 +375,7 @@ pub async fn antigravity_legacy_stop_instance(
             &[default_dir_str.clone()],
             &default_dir_str,
             20,
+            modules::process::AntigravityCloseMode::Stop,
         )?;
         let _ = modules::antigravity_legacy_instance::update_default_pid(None)?;
         let default_bind_account_id = resolve_default_account_id(&default_settings);
@@ -396,6 +415,7 @@ pub async fn antigravity_legacy_stop_instance(
         &[instance.user_data_dir.clone()],
         &default_dir_str,
         20,
+        modules::process::AntigravityCloseMode::Stop,
     )?;
     let updated = modules::antigravity_legacy_instance::update_instance_pid(&instance.id, None)?;
     let initialized = is_profile_initialized(&updated.user_data_dir);
@@ -420,7 +440,12 @@ pub async fn antigravity_legacy_close_all_instances() -> Result<(), String> {
         }
     }
 
-    modules::process::close_antigravity_legacy_instances(&target_dirs, &default_dir_str, 20)?;
+    modules::process::close_antigravity_legacy_instances(
+        &target_dirs,
+        &default_dir_str,
+        20,
+        modules::process::AntigravityCloseMode::Stop,
+    )?;
     let _ = modules::antigravity_legacy_instance::clear_all_pids();
     Ok(())
 }

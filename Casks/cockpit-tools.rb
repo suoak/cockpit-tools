@@ -10,13 +10,13 @@ cask "cockpit-tools" do
 
   auto_updates true
 
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-cr", "#{appdir}/SC-Cockpit Tools.app"],
-                   sudo: true
-  end
-
   app "SC-Cockpit Tools.app"
+
+  postflight_steps do
+    run "/usr/bin/xattr",
+        args: ["-cr", "{{appdir}}/SC-Cockpit Tools.app"],
+        sudo: true
+  end
 
   zap trash: [
     "~/Library/Application Support/com.suoak.cockpit-tools",

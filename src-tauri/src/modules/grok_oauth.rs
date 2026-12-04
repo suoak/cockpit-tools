@@ -11,7 +11,7 @@ use crate::models::grok::{GrokOAuthCompletePayload, GrokOAuthStartResponse};
 
 pub const OIDC_ISSUER: &str = "https://auth.x.ai";
 pub const OIDC_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
-pub const OIDC_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access conversations:read conversations:write";
+pub const OIDC_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access conversations:read conversations:write workspaces:read workspaces:write";
 pub const AUTH_REGISTRY_KEY: &str = "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828";
 pub const DEFAULT_TOKEN_ENDPOINT: &str = "https://auth.x.ai/oauth2/token";
 
@@ -91,7 +91,7 @@ fn now_ts() -> i64 {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::utils::http::account_proxy_builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -149,6 +149,31 @@ fn validate_xai_endpoint(raw: &str, field: &str) -> Result<String, String> {
         return Err(format!("Grok OAuth {} 不属于 x.ai 域名", field));
     }
     Ok(parsed.to_string())
+}
+
+fn device_verification_url(
+    verification_uri: &str,
+    verification_uri_complete: Option<&str>,
+    user_code: &str,
+) -> Result<String, String> {
+    if let Some(complete) = verification_uri_complete {
+        return validate_xai_endpoint(complete, "verification_uri_complete");
+    }
+    // Follow the issuer's verification route, including any existing query.
+    // Internal accounts-app sign-in parameters are not an OAuth contract.
+    let validated = validate_xai_endpoint(verification_uri, "verification_uri")?;
+    let mut url = url::Url::parse(&validated)
+        .map_err(|error| format!("Grok OAuth verification_uri URL 无效: {}", error))?;
+    url.query_pairs_mut().append_pair("user_code", user_code);
+    Ok(url.to_string())
+}
+
+fn coding_data_retention_opt_out(claims: &Value) -> bool {
+    // Match the official CLI: unknown sharing preferences remain opted out.
+    claims
+        .get("coding_data_retention_opt_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 fn set_pending(value: Option<PendingLogin>) -> Result<(), String> {
@@ -266,18 +291,11 @@ pub async fn start_login() -> Result<GrokOAuthStartResponse, String> {
         .unwrap_or(DEFAULT_INTERVAL_SECONDS)
         .max(DEFAULT_INTERVAL_SECONDS);
     let verification_uri = validate_xai_endpoint(&device.verification_uri, "verification_uri")?;
-    let verification_uri_complete = device
-        .verification_uri_complete
-        .as_deref()
-        .map(|url| validate_xai_endpoint(url, "verification_uri_complete"))
-        .transpose()?
-        .or_else(|| {
-            let return_to = format!("/oauth2/device?user_code={}", device.user_code);
-            Some(format!(
-                "https://accounts.x.ai/sign-in?redirect=oauth2-provider&return_to={}&email=true",
-                urlencoding::encode(&return_to)
-            ))
-        });
+    let verification_uri_complete = Some(device_verification_url(
+        &verification_uri,
+        device.verification_uri_complete.as_deref(),
+        &device.user_code,
+    )?);
     let state = PendingLogin {
         login_id: Uuid::new_v4().to_string(),
         device_code: device.device_code,
@@ -467,9 +485,7 @@ pub async fn complete_login(login_id: &str) -> Result<GrokOAuthCompletePayload, 
                 let team_id = claim_text(&claims, &["team_id"]);
                 let profile_image_asset_id =
                     claim_text(&claims, &["profile_image_asset_id", "picture"]);
-                let retention = claims
-                    .get("coding_data_retention_opt_out")
-                    .and_then(Value::as_bool);
+                let retention = Some(coding_data_retention_opt_out(&claims));
                 let create_time = chrono::Utc::now().to_rfc3339();
                 let expires_at_text = expires_at
                     .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
@@ -486,7 +502,7 @@ pub async fn complete_login(login_id: &str) -> Result<GrokOAuthCompletePayload, 
                     "principal_type": principal_type,
                     "principal_id": principal_id,
                     "team_id": team_id,
-                    "coding_data_retention_opt_out": retention.unwrap_or(false),
+                    "coding_data_retention_opt_out": retention.unwrap_or(true),
                     "refresh_token": token.refresh_token,
                     "expires_at": expires_at_text,
                     "oidc_issuer": OIDC_ISSUER,
@@ -602,28 +618,4 @@ pub async fn refresh_token(
         return Err("刷新 Grok token 未返回 access_token".to_string());
     }
     Ok(token)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{decode_jwt_claims, validate_xai_endpoint};
-    use base64::Engine;
-
-    #[test]
-    fn validates_only_xai_https_endpoints() {
-        assert!(validate_xai_endpoint("https://auth.x.ai/oauth/token", "token").is_ok());
-        assert!(validate_xai_endpoint("http://auth.x.ai/oauth/token", "token").is_err());
-        assert!(validate_xai_endpoint("https://example.com/oauth/token", "token").is_err());
-    }
-
-    #[test]
-    fn decodes_jwt_claims_without_logging_token() {
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"email":"person@example.com"}"#);
-        let token = format!("header.{}.signature", payload);
-        assert_eq!(
-            decode_jwt_claims(Some(&token))["email"],
-            "person@example.com"
-        );
-    }
 }

@@ -1,4 +1,5 @@
-import { Settings, Rocket, GaugeCircle, LayoutGrid, SlidersHorizontal, FileText, ChevronDown, PanelLeftClose, PanelLeftOpen, ShieldCheck } from 'lucide-react';
+import { openProxyManagement } from '../../utils/proxyManagementNavigation';
+import { Settings, Rocket, GaugeCircle, LayoutGrid, SlidersHorizontal, FileText, ChevronDown, PanelLeftClose, PanelLeftOpen, ShieldCheck, Globe2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
@@ -8,6 +9,7 @@ import { isMenuVisiblePlatform, PlatformId, PLATFORM_PAGE_MAP } from '../../type
 import {
   API_RELAY_LAYOUT_ENTRY_ID,
   ApiRelayLayoutEntryId,
+  makePlatformEntryId,
   resolveGroupChildIcon,
   resolveGroupChildName,
   parseGroupEntryId,
@@ -18,14 +20,17 @@ import {
   resolveEntryIdForPlatform,
   usePlatformLayoutStore,
 } from '../../stores/usePlatformLayoutStore';
-import { CLASSIC_SIDEBAR_ENTRY_LIMIT, ORIGINAL_SIDEBAR_ENTRY_LIMIT, useSideNavLayoutStore } from '../../stores/useSideNavLayoutStore';
+import { useSideNavLayoutStore } from '../../stores/useSideNavLayoutStore';
 import { useGlobalModal } from '../../hooks/useGlobalModal';
 import { getPlatformLabel, renderPlatformIcon } from '../../utils/platformMeta';
-import { useAntigravityRuntimeTarget } from '../../hooks/useAntigravityRuntimeTarget';
-import { setAntigravityRuntimeTargetFromPlatform } from '../../utils/antigravityRuntimeTarget';
+import { partitionSideNavEntries, resolveClassicPlatformSections } from '../../utils/sideNavPlatformEntries';
 import { useRemoteConfigStore } from '../../stores/useRemoteConfigStore';
+import { useApiKeyFunCampaign } from '../../hooks/useApiKeyFunCampaign';
+import './SideNavCampaign.css';
 
 interface SideNavProps {
+  classicCollapsed: boolean;
+  onToggleClassicCollapsed: () => void;
   page: Page;
   setPage: (page: Page) => void;
   onOpenPlatformLayout: () => void;
@@ -55,10 +60,12 @@ interface SideNavEntry {
   targetPlatformId: PlatformId | null;
   platformIds: PlatformId[];
   group: PlatformLayoutGroup | null;
+  childIcon?: ReturnType<typeof resolveGroupChildIcon>;
 }
 
 const PAGE_PLATFORM_MAP: Partial<Record<Page, PlatformId>> = {
   overview: 'antigravity',
+  'gemini-desktop': 'gemini_desktop',
   codex: 'codex',
   'codex-api-service': 'codex_api_service',
   claude: 'claude_manager',
@@ -72,18 +79,22 @@ const PAGE_PLATFORM_MAP: Partial<Record<Page, PlatformId>> = {
   codebuddy: 'codebuddy',
   'codebuddy-cn': 'codebuddy_cn',
   qoder: 'qoder',
+  'qoder-cn': 'qoder_cn',
   zcode: 'zcode',
+  t3code: 't3code',
   trae: 'trae',
   'trae-solo': 'trae_solo',
   'trae-cn': 'trae_cn',
   'trae-solo-cn': 'trae_solo_cn',
   workbuddy: 'workbuddy',
+  workbuddy_ai: 'workbuddy_ai',
+  minimaxcode: 'minimaxcode',
 };
 
 const APP_DISPLAY_NAME =
   import.meta.env.VITE_COCKPIT_TOOLS_PROFILE === 'dev' ? 'Cockpit Tools Dev' : 'Cockpit Tools';
 
-const CLASSIC_NAV_MIN_SCALE = 0.5;
+const CLASSIC_NAV_MIN_SCALE = 0.85;
 const CLASSIC_NAV_SCALE_EPSILON = 0.004;
 const CLASSIC_NAV_SCROLL_EPSILON = 4;
 
@@ -100,6 +111,19 @@ function renderEntryIcon(entry: SideNavEntry, size: number) {
     );
   }
 
+  if (entry.childIcon) {
+    const { iconKind, iconCustomDataUrl, iconPlatformId } = entry.childIcon;
+    return iconKind === 'custom' && iconCustomDataUrl ? (
+      <img
+        src={iconCustomDataUrl}
+        alt=""
+        className="side-nav-group-icon"
+        width={size}
+        height={size}
+      />
+    ) : renderPlatformIcon(iconPlatformId, size);
+  }
+
   if (entry.group && entry.group.iconKind === 'custom' && entry.group.iconCustomDataUrl) {
     return (
       <img
@@ -112,24 +136,26 @@ function renderEntryIcon(entry: SideNavEntry, size: number) {
   }
 
   if (entry.group) {
-    const iconPlatform = isAntigravitySuitePlatformIds(entry.group.platformIds)
-      ? entry.targetPlatformId
-      : entry.group.iconPlatformId ?? entry.targetPlatformId;
+    const iconPlatform = entry.group.iconPlatformId ?? entry.targetPlatformId;
     return iconPlatform ? renderPlatformIcon(iconPlatform, size) : null;
   }
 
   return entry.targetPlatformId ? renderPlatformIcon(entry.targetPlatformId, size) : null;
 }
 
-function isAntigravitySuitePlatformIds(platformIds: PlatformId[]): boolean {
-  return platformIds.includes('antigravity') && platformIds.includes('antigravity_ide');
-}
-
 function isAntigravitySuitePage(page: Page): boolean {
-  return page === 'overview' || page === 'instances' || page === 'wakeup' || page === 'verification';
+  return (
+    page === 'overview' ||
+    page === 'antigravity-usage' ||
+    page === 'instances' ||
+    page === 'wakeup' ||
+    page === 'verification'
+  );
 }
 
 export function SideNav({
+  classicCollapsed,
+  onToggleClassicCollapsed,
   page,
   setPage,
   onOpenPlatformLayout,
@@ -144,6 +170,7 @@ export function SideNav({
   onOpenLogViewer,
 }: SideNavProps) {
   const { t } = useTranslation();
+  const campaignActive = useApiKeyFunCampaign();
   const { showModal } = useGlobalModal();
   const [flyingRockets, setFlyingRockets] = useState<FlyingRocket[]>([]);
   const [showMore, setShowMore] = useState(false);
@@ -156,9 +183,8 @@ export function SideNav({
     maxHeight: 560,
   });
   const sideNavLayoutMode = useSideNavLayoutStore((state) => state.mode);
+  const classicPlatformSections = useSideNavLayoutStore((state) => state.classicPlatformSections);
   const setSideNavLayoutMode = useSideNavLayoutStore((state) => state.setMode);
-  const classicCollapsed = useSideNavLayoutStore((state) => state.classicCollapsed);
-  const toggleClassicCollapsed = useSideNavLayoutStore((state) => state.toggleClassicCollapsed);
   const hideClassicSwitchPrompt = useSideNavLayoutStore((state) => state.hideClassicSwitchPrompt);
   const setHideClassicSwitchPrompt = useSideNavLayoutStore((state) => state.setHideClassicSwitchPrompt);
   const isClassicLayout = sideNavLayoutMode === 'classic';
@@ -185,20 +211,9 @@ export function SideNav({
   } = usePlatformLayoutStore();
   const remoteHiddenPlatformIds = useRemoteConfigStore((state) => state.hiddenPlatformIds);
 
-  const antigravityRuntimeTarget = useAntigravityRuntimeTarget();
   const currentPlatformId = isAntigravitySuitePage(page)
-    ? antigravityRuntimeTarget
+    ? 'antigravity'
     : PAGE_PLATFORM_MAP[page] ?? null;
-  const currentEntryId = useMemo<SideNavEntryId | null>(
-    () => {
-      if (page === 'api-relay') {
-        return API_RELAY_LAYOUT_ENTRY_ID;
-      }
-      return currentPlatformId ? resolveEntryIdForPlatform(currentPlatformId, platformGroups) : null;
-    },
-    [currentPlatformId, page, platformGroups],
-  );
-
   const hiddenSet = useMemo(() => new Set(hiddenEntryIds), [hiddenEntryIds]);
   const sidebarSet = useMemo(() => new Set(sidebarEntryIds), [sidebarEntryIds]);
   const remoteHiddenPlatformSet = useMemo(
@@ -246,13 +261,9 @@ export function SideNav({
         }
 
         const resolvedTargetPlatformId = resolveEntryDefaultPlatformId(entryId, platformGroups);
-        const targetPlatformId =
-          isAntigravitySuitePlatformIds(group.platformIds)
-            && visiblePlatformIds.includes(antigravityRuntimeTarget)
-            ? antigravityRuntimeTarget
-            : resolvedTargetPlatformId && visiblePlatformIds.includes(resolvedTargetPlatformId)
-              ? resolvedTargetPlatformId
-              : visiblePlatformIds[0];
+        const targetPlatformId = resolvedTargetPlatformId && visiblePlatformIds.includes(resolvedTargetPlatformId)
+          ? resolvedTargetPlatformId
+          : visiblePlatformIds[0];
         if (!targetPlatformId) {
           return null;
         }
@@ -292,28 +303,49 @@ export function SideNav({
     platformGroups,
     hiddenSet,
     isPlatformAvailable,
-    antigravityRuntimeTarget,
     t,
   ]);
 
-  const sidebarVisibleEntries = useMemo(
-    () => orderedEntries.filter((entry) =>
-      entry.kind === 'api-relay' || sidebarSet.has(entry.id as PlatformLayoutEntryId),
-    ),
-    [orderedEntries, sidebarSet],
-  );
+  const orderedEntriesWithChildren = useMemo(() => orderedEntries.flatMap((entry) => {
+    const items = [entry];
+    const group = entry.group;
+    if (!group) return items;
 
-  const sidebarMenuEntries = useMemo(
-    () => (
-      isClassicLayout
-        ? sidebarVisibleEntries.slice(0, CLASSIC_SIDEBAR_ENTRY_LIMIT)
-        : sidebarVisibleEntries.slice(0, ORIGINAL_SIDEBAR_ENTRY_LIMIT)
-    ),
-    [isClassicLayout, sidebarVisibleEntries],
-  );
+    for (const platformId of entry.platformIds) {
+      const id = makePlatformEntryId(platformId);
+      if (!isClassicLayout && !sidebarSet.has(id)) continue;
+      items.push({
+        id,
+        kind: 'platform',
+        label: resolveGroupChildName(group, platformId, getPlatformLabel(platformId, t)),
+        hidden: entry.hidden,
+        targetPlatformId: platformId,
+        platformIds: [platformId],
+        group: null,
+        childIcon: resolveGroupChildIcon(group, platformId),
+      });
+    }
+    return items;
+  }), [orderedEntries, isClassicLayout, sidebarSet, t]);
+
+  const { sidebar: sidebarMenuEntries, more: classicMoreEntries } = useMemo(() => {
+    const legacy = partitionSideNavEntries(orderedEntriesWithChildren, sidebarSet, sideNavLayoutMode);
+    if (!isClassicLayout) return legacy;
+
+    const platformEntries = orderedEntriesWithChildren.filter((entry) => entry.kind === 'platform');
+    const byId = new Map<string, SideNavEntry>(platformEntries.map((entry) => [entry.id, entry]));
+    const sections = resolveClassicPlatformSections([...byId.keys()], sidebarSet, classicPlatformSections);
+    const resolve = (ids: string[]) => ids.flatMap((id) => {
+      const entry = byId.get(id);
+      return entry ? [entry] : [];
+    });
+    const sidebar = resolve(sections.sidebar);
+    const relayIndex = legacy.sidebar.findIndex((entry) => entry.kind === 'api-relay');
+    if (relayIndex >= 0) sidebar.splice(relayIndex, 0, legacy.sidebar[relayIndex]);
+    return { sidebar, more: resolve(sections.more) };
+  }, [orderedEntriesWithChildren, sidebarSet, sideNavLayoutMode, isClassicLayout, classicPlatformSections]);
 
   const navigateToPlatform = useCallback((platformId: PlatformId) => {
-    setAntigravityRuntimeTargetFromPlatform(platformId);
     setPage(PLATFORM_PAGE_MAP[platformId]);
   }, [setPage]);
 
@@ -338,6 +370,20 @@ export function SideNav({
     () => new Set(sidebarMenuEntries.map((entry) => entry.id)),
     [sidebarMenuEntries],
   );
+  let currentEntryId: SideNavEntryId | null = null;
+  if (page === 'api-relay') {
+    currentEntryId = API_RELAY_LAYOUT_ENTRY_ID;
+  } else if (currentPlatformId) {
+    const individualEntryId = makePlatformEntryId(currentPlatformId);
+    const groupEntryId = resolveEntryIdForPlatform(currentPlatformId, platformGroups);
+    const usesVisibleGroup = sidebarMenuEntries.some((entry) => entry.id === groupEntryId
+      && entry.targetPlatformId === currentPlatformId);
+    const useIndividualEntry = sidebarMenuEntryIdSet.has(individualEntryId)
+      || (isClassicLayout && !usesVisibleGroup && classicMoreEntries.some((entry) => entry.id === individualEntryId));
+    currentEntryId = useIndividualEntry
+      ? individualEntryId
+      : groupEntryId;
+  }
 
   const sidebarMenuPlatformIdSet = useMemo(
     () => new Set(
@@ -351,7 +397,7 @@ export function SideNav({
   const moreMenuEntries = useMemo<SideNavEntry[]>(
     () => {
       if (isClassicLayout) {
-        return orderedEntries.filter((entry) => !sidebarMenuEntryIdSet.has(entry.id));
+        return classicMoreEntries;
       }
 
       return orderedEntries
@@ -376,7 +422,7 @@ export function SideNav({
         })
         .filter((entry): entry is SideNavEntry => !!entry);
     },
-    [isClassicLayout, orderedEntries, sidebarMenuEntryIdSet, sidebarMenuPlatformIdSet],
+    [isClassicLayout, classicMoreEntries, orderedEntries, sidebarMenuEntryIdSet, sidebarMenuPlatformIdSet],
   );
 
   const isMoreActive = !!currentEntryId && !sidebarMenuEntryIdSet.has(currentEntryId);
@@ -691,7 +737,7 @@ export function SideNav({
   }, [showMore]);
 
   useEffect(() => {
-    if (!showMore || !isClassicLayout) return;
+    if (!showMore) return;
 
     const updatePopoverPosition = () => {
       const button = moreButtonRef.current;
@@ -719,6 +765,7 @@ export function SideNav({
     updatePopoverPosition();
     const rafId = window.requestAnimationFrame(updatePopoverPosition);
     window.addEventListener('resize', updatePopoverPosition);
+    window.addEventListener('scroll', updatePopoverPosition, true);
     const resizeObserver = typeof ResizeObserver !== 'undefined' && morePopoverRef.current
       ? new ResizeObserver(() => {
         updatePopoverPosition();
@@ -731,6 +778,7 @@ export function SideNav({
     return () => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', updatePopoverPosition);
+      window.removeEventListener('scroll', updatePopoverPosition, true);
       resizeObserver?.disconnect();
     };
   }, [showMore, isClassicLayout]);
@@ -756,16 +804,7 @@ export function SideNav({
     <div
       className={`side-nav-more-popover${isClassicLayout ? ' side-nav-more-popover-classic' : ''}`}
       ref={morePopoverRef}
-      style={
-        isClassicLayout
-          ? {
-              position: 'fixed',
-              top: `${morePopoverPosition.top}px`,
-              left: `${morePopoverPosition.left}px`,
-              maxHeight: `${morePopoverPosition.maxHeight}px`,
-            }
-          : undefined
-      }
+      style={{ position: 'fixed', top: `${morePopoverPosition.top}px`, left: `${morePopoverPosition.left}px`, maxHeight: `${morePopoverPosition.maxHeight}px`, transform: 'none' }}
     >
       <div className="side-nav-more-title">{t('nav.morePlatforms', '更多平台')}</div>
       <div className="side-nav-more-list">
@@ -789,6 +828,9 @@ export function SideNav({
                 >
                   <span className="side-nav-more-item-icon">{renderEntryIcon(entry, 16)}</span>
                   <span className="side-nav-more-item-label">{entry.label}</span>
+                  {entry.kind === 'api-relay' && campaignActive && (
+                    <span className="api-relay-campaign-badge">{t('apiKeyFun.campaign.badge')}</span>
+                  )}
                   {entry.hidden && (
                     <span className="side-nav-more-item-badge">
                       {t('platformLayout.hiddenBadge', '已隐藏')}
@@ -959,9 +1001,14 @@ export function SideNav({
               key={entry.id}
               className={`nav-item ${active ? 'active' : ''}`}
               onClick={() => navigateToEntry(entry)}
-              title={entry.label}
+              title={entry.kind === 'api-relay' && campaignActive ? `${entry.label} · ${t('apiKeyFun.campaign.title')}` : entry.label}
             >
               {renderEntryIcon(entry, isClassicLayout ? classicMainIconSize : 20)}
+              {entry.kind === 'api-relay' && campaignActive && (
+                <span className={`api-relay-campaign-badge ${showClassicLabels ? 'with-label' : 'icon-badge'}`}>
+                  {t('apiKeyFun.campaign.badge')}
+                </span>
+              )}
               {showClassicLabels ? (
                 <span className="nav-item-text">{entry.label}</span>
               ) : !isClassicLayout ? (
@@ -986,7 +1033,7 @@ export function SideNav({
         </button>
 
         {morePopoverContent && (
-          isClassicLayout && typeof document !== 'undefined'
+          typeof document !== 'undefined'
             ? createPortal(morePopoverContent, document.body)
             : morePopoverContent
         )}
@@ -997,6 +1044,14 @@ export function SideNav({
         <div className="nav-bottom-actions" ref={bottomActionsRef}>
 
 
+          <button
+            className={`nav-item ${page === 'proxy-management' ? 'active' : ''}`}
+            onClick={() => openProxyManagement()}
+            title={t('codex.proxy.management')}
+          >
+            <Globe2 size={classicMainIconSize} />
+            {showClassicLabels && <span className="nav-item-text">{t('codex.proxy.management')}</span>}
+          </button>
           <button
             className={`nav-item ${page === '2fa' && !shouldLockActiveOnMore ? 'active' : ''}`}
             onClick={() => setPage('2fa')}
@@ -1036,6 +1091,22 @@ export function SideNav({
         <>
           <div className="nav-footer">
             <button
+              className={`nav-item ${page === 'proxy-management' ? 'active' : ''}`}
+              onClick={() => openProxyManagement()}
+              title={t('codex.proxy.management')}
+            >
+              <Globe2 size={20} />
+              <span className="tooltip">{t('codex.proxy.management')}</span>
+            </button>
+            <button
+              className={`nav-item ${page === '2fa' && !shouldLockActiveOnMore ? 'active' : ''}`}
+              onClick={() => setPage('2fa')}
+              title={t('nav.2faManager', '2FA / MFA 管理')}
+            >
+              <ShieldCheck size={20} />
+              <span className="tooltip">{t('nav.2faManager', '2FA / MFA 管理')}</span>
+            </button>
+            <button
               className={`nav-item ${page === 'settings' && !shouldLockActiveOnMore ? 'active' : ''}`}
               onClick={() => setPage('settings')}
               title={t('nav.settings')}
@@ -1063,7 +1134,7 @@ export function SideNav({
         <button
           type="button"
           className={`side-nav-classic-handle${isClassicCollapsed ? ' side-nav-classic-handle-collapsed' : ''}`}
-          onClick={toggleClassicCollapsed}
+          onClick={onToggleClassicCollapsed}
           style={classicHandleStyle}
           title={
             classicCollapsed

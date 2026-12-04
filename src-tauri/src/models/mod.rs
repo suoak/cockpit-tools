@@ -6,11 +6,15 @@ pub mod codex_local_access;
 pub mod cursor;
 pub mod github_copilot;
 pub mod grok;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop;
 pub mod instance;
 pub mod kiro;
+pub mod minimax_code;
 pub mod qoder;
 pub mod quota;
 pub mod ssh_server;
+pub mod t3code;
 pub mod token;
 pub mod trae;
 pub mod windsurf;
@@ -20,8 +24,8 @@ pub mod zed;
 
 pub use account::{Account, AccountIndex, AccountSummary, QuotaErrorInfo};
 pub use instance::{
-    DefaultInstanceSettings, InstanceLaunchMode, InstanceProfile, InstanceProfileView,
-    InstanceStore,
+    CodexInstanceApiRoute, CodexInstanceModelRouting, DefaultInstanceSettings, InstanceLaunchMode,
+    InstanceProfile, InstanceProfileView, InstanceStore,
 };
 pub use quota::{CreditInfo, QuotaData};
 pub use token::TokenData;

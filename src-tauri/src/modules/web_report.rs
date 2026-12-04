@@ -4,6 +4,7 @@
 use crate::models::codebuddy::CodebuddyAccount;
 use serde::Serialize;
 use serde_json::Value;
+use std::net::Ipv4Addr;
 use std::sync::{OnceLock, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,7 +22,8 @@ const AUTH_REFRESH_STALE_THRESHOLD_SECONDS: i64 = 10 * 60;
 const NEXT_AUTH_REFRESH_TRIGGER_LABEL: &str =
     "Next AuthRefresh trigger time (only trigger if access to this page )";
 
-static ACTUAL_REPORT_PORT: OnceLock<RwLock<Option<u16>>> = OnceLock::new();
+static REPORT_SERVER: OnceLock<RwLock<Option<ReportServer>>> = OnceLock::new();
+static REPORT_SERVER_APPLY: AsyncMutex<()> = AsyncMutex::const_new(());
 static REPORT_REFRESH_STATE: OnceLock<RwLock<ReportRefreshState>> = OnceLock::new();
 static REPORT_REFRESH_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 
@@ -65,8 +67,14 @@ struct ServiceRefreshPolicy {
     interval_minutes: i32,
 }
 
-fn report_port_state() -> &'static RwLock<Option<u16>> {
-    ACTUAL_REPORT_PORT.get_or_init(|| RwLock::new(None))
+struct ReportServer {
+    preferred_port: u16,
+    actual_port: u16,
+    listener_task: tokio::task::JoinHandle<()>,
+}
+
+fn report_server_state() -> &'static RwLock<Option<ReportServer>> {
+    REPORT_SERVER.get_or_init(|| RwLock::new(None))
 }
 
 fn report_refresh_state() -> &'static RwLock<ReportRefreshState> {
@@ -77,14 +85,11 @@ fn report_refresh_lock() -> &'static AsyncMutex<()> {
     REPORT_REFRESH_LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
-fn set_actual_port(port: Option<u16>) {
-    if let Ok(mut guard) = report_port_state().write() {
-        *guard = port;
-    }
-}
-
 pub fn get_actual_port() -> Option<u16> {
-    report_port_state().read().ok().and_then(|guard| *guard)
+    report_server_state().read().ok().and_then(|guard| {
+        guard.as_ref().filter(|server| !server.listener_task.is_finished())
+            .map(|server| server.actual_port)
+    })
 }
 
 fn build_service_refresh_policies(cfg: &super::config::UserConfig) -> Vec<ServiceRefreshPolicy> {
@@ -130,6 +135,10 @@ fn build_service_refresh_policies(cfg: &super::config::UserConfig) -> Vec<Servic
             interval_minutes: cfg.qoder_auto_refresh_minutes,
         },
         ServiceRefreshPolicy {
+            key: "qoder_cn",
+            interval_minutes: cfg.qoder_cn_auto_refresh_minutes,
+        },
+        ServiceRefreshPolicy {
             key: "trae",
             interval_minutes: cfg.trae_auto_refresh_minutes,
         },
@@ -171,7 +180,9 @@ async fn run_refresh_for_service(policy: ServiceRefreshPolicy) -> Result<(), Str
                 .await
                 .map(|_| ())
         }
-        "codex" => super::codex_quota::refresh_all_quotas().await.map(|_| ()),
+        "codex" => super::codex_quota::refresh_all_quotas_for_background()
+            .await
+            .map(|_| ()),
         "ghcp" => super::github_copilot_account::refresh_all_tokens()
             .await
             .map(|_| ()),
@@ -193,6 +204,9 @@ async fn run_refresh_for_service(policy: ServiceRefreshPolicy) -> Result<(), Str
             .await
             .map(|_| ()),
         "qoder" => super::qoder_oauth::refresh_all_accounts_from_openapi()
+            .await
+            .map(|_| ()),
+        "qoder_cn" => super::qoder_oauth::refresh_all_cn_accounts_from_openapi()
             .await
             .map(|_| ()),
         "trae" => super::trae_account::refresh_tokens_for_platform(
@@ -354,75 +368,82 @@ fn format_data_collected_at_human(meta: &ReportMeta) -> String {
     format!("{} ({})", base, note)
 }
 
-pub async fn start_server() {
+pub async fn apply_server_config() -> Result<(), String> {
+    let _apply = REPORT_SERVER_APPLY.lock().await;
     let cfg = super::config::get_user_config();
-    if !cfg.report_enabled {
-        set_actual_port(None);
-        super::logger::log_info("[WebReport] 网页查询服务未启用，跳过启动");
-        return;
+    if cfg.report_enabled && cfg.report_token.trim().is_empty() {
+        configure_listener(report_server_state(), None).await?;
+        return Err(crate::modules::i18n::translate(
+            &cfg.language, "settings.network.reportTokenRequired", &[],
+        ));
     }
+    configure_listener(report_server_state(), cfg.report_enabled.then_some(cfg.report_port)).await
+}
 
-    let token = cfg.report_token.trim().to_string();
-    if token.is_empty() {
-        set_actual_port(None);
-        super::logger::log_warn("[WebReport] 配置了启用但 token 为空，网页查询服务未启动");
-        return;
-    }
-
-    let preferred_port = cfg.report_port;
-    let mut port = preferred_port;
-    let mut listener = None;
-
-    for attempt in 0..PORT_RANGE {
-        let addr = format!("0.0.0.0:{}", port);
-        match TcpListener::bind(&addr).await {
-            Ok(bound) => {
-                listener = Some(bound);
-                if attempt > 0 {
-                    super::logger::log_info(&format!(
-                        "[WebReport] 配置端口 {} 被占用，已切换至 {}",
-                        preferred_port, port
-                    ));
-                }
-                break;
-            }
-            Err(err) => {
-                if attempt < PORT_RANGE - 1 {
-                    port += 1;
-                } else {
-                    super::logger::log_error(&format!(
-                        "[WebReport] 无法绑定端口 ({}-{})，最后错误: {}",
-                        preferred_port,
-                        preferred_port + PORT_RANGE - 1,
-                        err
-                    ));
-                    set_actual_port(None);
-                    return;
-                }
-            }
-        }
-    }
-
-    let listener = match listener {
-        Some(v) => v,
-        None => {
-            set_actual_port(None);
-            return;
+async fn configure_listener(
+    state: &RwLock<Option<ReportServer>>,
+    preferred_port: Option<u16>,
+) -> Result<(), String> {
+    let Some(preferred_port) = preferred_port else {
+        let previous = state.write().unwrap_or_else(|err| err.into_inner()).take();
+        stop_listener(previous).await;
+        return Ok(());
+    };
+    let active_port = {
+        let guard = state.read().unwrap_or_else(|err| err.into_inner());
+        match guard.as_ref().filter(|server| !server.listener_task.is_finished()) {
+            Some(server) if server.preferred_port == preferred_port => return Ok(()),
+            Some(server) => Some(server.actual_port),
+            None => None,
         }
     };
-
-    set_actual_port(Some(port));
-    super::logger::log_info(&format!(
-        "[WebReport] 网页查询服务已启动: http://0.0.0.0:{}/report?token=***",
-        port
-    ));
-
-    while let Ok((stream, addr)) = listener.accept().await {
-        tokio::spawn(async move {
-            if let Err(err) = handle_connection(stream, port).await {
-                super::logger::log_warn(&format!("[WebReport] 请求处理失败 {}: {}", addr, err));
+    let last_port = preferred_port.saturating_add(PORT_RANGE - 1);
+    let mut bind_error = None;
+    for port in preferred_port..=last_port {
+        if active_port == Some(port) {
+            if let Some(server) = state
+                .write()
+                .unwrap_or_else(|err| err.into_inner())
+                .as_mut()
+                .filter(|server| !server.listener_task.is_finished())
+            {
+                server.preferred_port = preferred_port;
+                return Ok(());
+            }
+        }
+        let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                bind_error = Some(error);
+                continue;
+            }
+        };
+        let actual_port = listener.local_addr().map_err(|error| error.to_string())?.port();
+        let listener_task = tokio::spawn(async move {
+            while let Ok((stream, addr)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if let Err(error) = handle_connection(stream, actual_port).await {
+                        super::logger::log_warn(&format!("[WebReport] {addr}: {error}"));
+                    }
+                });
             }
         });
+        let previous = state.write().unwrap_or_else(|err| err.into_inner()).replace(ReportServer {
+            preferred_port,
+            actual_port,
+            listener_task,
+        });
+        stop_listener(previous).await;
+        super::logger::log_info(&format!("[WebReport] Listening on port {actual_port} (configured {preferred_port})"));
+        return Ok(());
+    }
+    Err(format!("{preferred_port}–{last_port}: {}", bind_error.unwrap()))
+}
+
+async fn stop_listener(server: Option<ReportServer>) {
+    if let Some(server) = server {
+        server.listener_task.abort();
+        let _ = server.listener_task.await;
     }
 }
 
@@ -463,11 +484,8 @@ async fn handle_connection(mut stream: TcpStream, port: u16) -> Result<(), Strin
         .find(|(key, _)| key == "token")
         .map(|(_, value)| value.into_owned())
         .unwrap_or_default();
-    let config_token = super::config::get_user_config()
-        .report_token
-        .trim()
-        .to_string();
-    if config_token.is_empty() || request_token != config_token {
+    let config = super::config::get_user_config();
+    if !report_token_matches(config.report_enabled, &config.report_token, &request_token) {
         write_response(
             &mut stream,
             "401 Unauthorized",
@@ -523,6 +541,11 @@ async fn handle_connection(mut stream: TcpStream, port: u16) -> Result<(), Strin
 
     write_response(&mut stream, "200 OK", content_type, &body).await?;
     Ok(())
+}
+
+fn report_token_matches(enabled: bool, configured_token: &str, request_token: &str) -> bool {
+    let configured_token = configured_token.trim();
+    enabled && !configured_token.is_empty() && request_token == configured_token
 }
 
 async fn write_response(
@@ -629,7 +652,8 @@ fn build_report_rows() -> Vec<ReportRow> {
         "CodeBuddy CN",
         super::codebuddy_cn_account::list_accounts(),
     );
-    append_qoder_rows(&mut rows);
+    append_qoder_rows(&mut rows, "Qoder", super::qoder_account::list_accounts());
+    append_qoder_rows(&mut rows, "Qoder CN", super::qoder_native::list_accounts());
     append_trae_rows(&mut rows);
     append_workbuddy_rows(&mut rows);
     append_zed_rows(&mut rows);
@@ -1248,10 +1272,22 @@ fn append_kiro_rows(rows: &mut Vec<ReportRow>) {
     }
 }
 
-fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
-    let accounts = super::qoder_account::list_accounts();
+fn append_qoder_rows(
+    rows: &mut Vec<ReportRow>,
+    service: &str,
+    accounts: Vec<crate::models::qoder::QoderAccount>,
+) {
     for account in accounts {
-        let account_name = account.email.clone();
+        let account_name = [
+            Some(account.email.as_str()),
+            account.display_name.as_deref(),
+            account.user_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or(account.id.as_str())
+        .to_string();
         let mut roots: Vec<&Value> = Vec::new();
         if let Some(raw) = account.auth_credit_usage_raw.as_ref() {
             roots.push(raw);
@@ -1267,6 +1303,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
         let mut pushed = 0usize;
         pushed += push_qoder_bucket_row(
             rows,
+            service,
             &account_name,
             &roots,
             &[&["userQuota"], &["user_quota"]],
@@ -1276,6 +1313,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
         );
         pushed += push_qoder_bucket_row(
             rows,
+            service,
             &account_name,
             &roots,
             &[&["addOnQuota"], &["addonQuota"], &["add_on_quota"]],
@@ -1292,7 +1330,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
                         .credits_usage_percent
                         .unwrap_or((used / total) * 100.0);
                     rows.push(make_row(
-                        "Qoder",
+                        service,
                         &account_name,
                         "Credits",
                         &format!(
@@ -1311,7 +1349,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
             }
 
             rows.push(make_row(
-                "Qoder",
+                service,
                 &account_name,
                 "Usage",
                 "-",
@@ -1329,6 +1367,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
 
 fn push_qoder_bucket_row(
     rows: &mut Vec<ReportRow>,
+    service: &str,
     account_name: &str,
     roots: &[&Value],
     bucket_paths: &[&[&str]],
@@ -1405,7 +1444,7 @@ fn push_qoder_bucket_row(
     }
 
     rows.push(make_row(
-        "Qoder",
+        service,
         account_name,
         metric,
         &used_text,
@@ -1868,7 +1907,7 @@ fn append_trae_rows(rows: &mut Vec<ReportRow>) {
     }
 }
 
-fn pick_preferred_trae_pack<'a>(usage_raw: Option<&'a Value>) -> Option<&'a Value> {
+pub(super) fn pick_preferred_trae_pack<'a>(usage_raw: Option<&'a Value>) -> Option<&'a Value> {
     let packs = get_nested_value(usage_raw?, &["user_entitlement_pack_list"])?.as_array()?;
     let priority = [6.0_f64, 4.0, 1.0, 9.0, 8.0, 0.0];
 
@@ -1893,7 +1932,7 @@ fn pick_preferred_trae_pack<'a>(usage_raw: Option<&'a Value>) -> Option<&'a Valu
     packs.first()
 }
 
-fn pick_trae_pack_reset(pack: &Value) -> Option<String> {
+pub(super) fn pick_trae_pack_reset(pack: &Value) -> Option<String> {
     let raw = pick_first_number(pack, &[&["entitlement_base_info", "end_time"]])?;
     if raw <= 0.0 {
         return None;
@@ -1951,7 +1990,7 @@ fn append_copilot_snapshot_rows(
     count
 }
 
-fn get_copilot_snapshot<'a>(snapshots: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn get_copilot_snapshot<'a>(snapshots: &'a Value, key: &str) -> Option<&'a Value> {
     if matches!(key, "premium_models" | "premium_interactions") {
         return get_nested_value(snapshots, &["premium_models"])
             .or_else(|| get_nested_value(snapshots, &["premium_interactions"]));
@@ -1989,7 +2028,7 @@ fn pick_copilot_reset_text(reset_unix: Option<i64>, reset_iso: Option<&str>) -> 
         .unwrap_or_else(|| "-".to_string())
 }
 
-fn extract_codebuddy_resources(account: &CodebuddyAccount) -> Vec<&serde_json::Map<String, Value>> {
+pub(super) fn extract_codebuddy_resources(account: &CodebuddyAccount) -> Vec<&serde_json::Map<String, Value>> {
     let mut out = Vec::new();
 
     if let Some(quota_raw) = account.quota_raw.as_ref() {
@@ -2025,7 +2064,7 @@ fn extract_codebuddy_resources(account: &CodebuddyAccount) -> Vec<&serde_json::M
     out
 }
 
-fn extract_workbuddy_resources(account: &WorkbuddyAccount) -> Vec<&serde_json::Map<String, Value>> {
+pub(super) fn extract_workbuddy_resources(account: &WorkbuddyAccount) -> Vec<&serde_json::Map<String, Value>> {
     let mut out = Vec::new();
 
     if let Some(quota_raw) = account.quota_raw.as_ref() {
@@ -2083,7 +2122,7 @@ fn parse_numeric_text(value: Option<&str>) -> Option<f64> {
     value.and_then(|raw| raw.trim().parse::<f64>().ok())
 }
 
-fn pick_number_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
+pub(super) fn pick_number_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
     for key in keys {
         if let Some(value) = item.get(*key).and_then(as_f64) {
             return Some(value);
@@ -2092,7 +2131,7 @@ fn pick_number_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> 
     None
 }
 
-fn pick_string_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+pub(super) fn pick_string_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(value) = item.get(*key).and_then(Value::as_str) {
             let trimmed = value.trim();
@@ -2104,7 +2143,7 @@ fn pick_string_in_item(item: &serde_json::Map<String, Value>, keys: &[&str]) -> 
     None
 }
 
-fn compute_cursor_used_percent_from_amount(raw_usage: &Value) -> Option<f64> {
+pub(super) fn compute_cursor_used_percent_from_amount(raw_usage: &Value) -> Option<f64> {
     let used = pick_first_number(
         raw_usage,
         &[
@@ -2131,7 +2170,7 @@ fn compute_cursor_used_percent_from_amount(raw_usage: &Value) -> Option<f64> {
     Some((used / limit) * 100.0)
 }
 
-fn pick_first_number(value: &Value, paths: &[&[&str]]) -> Option<f64> {
+pub(super) fn pick_first_number(value: &Value, paths: &[&[&str]]) -> Option<f64> {
     for path in paths {
         if let Some(parsed) = get_nested_value(value, path).and_then(as_f64) {
             return Some(parsed);
@@ -2140,7 +2179,7 @@ fn pick_first_number(value: &Value, paths: &[&[&str]]) -> Option<f64> {
     None
 }
 
-fn pick_first_string(value: &Value, paths: &[&[&str]]) -> Option<String> {
+pub(super) fn pick_first_string(value: &Value, paths: &[&[&str]]) -> Option<String> {
     for path in paths {
         if let Some(text) = get_nested_value(value, path).and_then(Value::as_str) {
             let trimmed = text.trim();

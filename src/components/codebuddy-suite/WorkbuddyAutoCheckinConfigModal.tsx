@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { LOCAL_HISTORY_TIMEOUT, useLocalHistory } from '../../hooks/useLocalHistory';
 import {
   X,
   Clock,
@@ -17,9 +18,9 @@ import {
 import { useEscClose } from '../../hooks/useEscClose';
 import {
   WorkbuddyAutoCheckinConfig,
-  WorkbuddyAutoCheckinLogRecord,
   parseTimeToMinutes,
-  getWorkbuddyAutoCheckinLogs,
+  getWorkbuddyAutoCheckinLogsAsync,
+  stageWorkbuddyAutoCheckinLegacyLogs,
   clearWorkbuddyAutoCheckinLogs,
   runWorkbuddyAutoCheckinCycleIfNeeded,
   WORKBUDDY_AUTO_CHECKIN_LOGS_CHANGED_EVENT,
@@ -27,9 +28,10 @@ import {
 
 interface WorkbuddyAutoCheckinConfigModalProps {
   config: WorkbuddyAutoCheckinConfig;
-  onSave: (newConfig: WorkbuddyAutoCheckinConfig) => void;
+  onSave: (newConfig: WorkbuddyAutoCheckinConfig) => Promise<void>;
   onClose: () => void;
 }
+
 export function WorkbuddyAutoCheckinConfigModal({
   config,
   onSave,
@@ -44,23 +46,14 @@ export function WorkbuddyAutoCheckinConfigModal({
   const [endTime, setEndTime] = useState(config.endTime || '12:00');
   const [error, setError] = useState<string | null>(null);
 
-  const [logs, setLogs] = useState<WorkbuddyAutoCheckinLogRecord[]>(() =>
-    getWorkbuddyAutoCheckinLogs(),
-  );
+  const {
+    records: logs, loading: logsLoading, error: logsError, migrationPending, refresh: refreshLogs, cleared: clearVisibleLogs,
+  } = useLocalHistory(getWorkbuddyAutoCheckinLogsAsync, WORKBUDDY_AUTO_CHECKIN_LOGS_CHANGED_EVENT, stageWorkbuddyAutoCheckinLegacyLogs);
+  const [saving, setSaving] = useState(false);
   const [manualTesting, setManualTesting] = useState(false);
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
 
-  useEffect(() => {
-    const handleLogsChange = () => {
-      setLogs(getWorkbuddyAutoCheckinLogs());
-    };
-    window.addEventListener(WORKBUDDY_AUTO_CHECKIN_LOGS_CHANGED_EVENT, handleLogsChange);
-    return () => {
-      window.removeEventListener(WORKBUDDY_AUTO_CHECKIN_LOGS_CHANGED_EVENT, handleLogsChange);
-    };
-  }, []);
-
-  const handleSave = () => {
+  const handleSave = async () => {
     const startMin = parseTimeToMinutes(startTime);
     const endMin = parseTimeToMinutes(endTime);
 
@@ -69,25 +62,66 @@ export function WorkbuddyAutoCheckinConfigModal({
       return;
     }
 
-    onSave({
-      ...config,
-      enabled,
-      startTime,
-      endTime,
-      accountSchedules: undefined,
-    });
-    onClose();
+    setSaving(true);
+    setError(null);
+    try {
+      await onSave({
+        ...config,
+        enabled,
+        startTime,
+        endTime,
+        accountSchedules: undefined,
+      });
+      onClose();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(
+        t('common.shared.checkin.saveFailed', '自动签到设置保存失败：{{message}}', { message }),
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleManualTest = async () => {
     setManualTesting(true);
+    setError(null);
     try {
-      await runWorkbuddyAutoCheckinCycleIfNeeded(true);
-      setLogs(getWorkbuddyAutoCheckinLogs());
+      const result = await runWorkbuddyAutoCheckinCycleIfNeeded(true);
+      refreshLogs();
+      if (result === 'retry') {
+        setError(
+          t(
+            'common.shared.checkin.manualTestPartialFailure',
+            '部分账号签到失败，请查看记录；后台稍后会自动重试。',
+          ),
+        );
+      } else if (result === 'waiting') {
+        setError(
+          t('common.shared.checkin.manualTestAlreadyRunning', '自动签到任务正在执行，请稍后查看记录。'),
+        );
+      }
     } catch (err) {
       console.warn('[WorkbuddyAutoCheckin] 手动测试自动签到异常:', err);
+      const message = err instanceof Error ? err.message : String(err);
+      setError(
+        t('common.shared.checkin.manualTestFailed', '测试执行失败：{{message}}', { message }),
+      );
     } finally {
       setManualTesting(false);
+    }
+  };
+
+  const handleClearLogs = async () => {
+    setError(null);
+    try {
+      await clearWorkbuddyAutoCheckinLogs();
+      clearVisibleLogs();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(
+        t('common.shared.checkin.clearLogsFailed', '清空签到记录失败：{{message}}', { message }),
+      );
     }
   };
 
@@ -106,10 +140,9 @@ export function WorkbuddyAutoCheckinConfigModal({
   };
 
   return (
-    <div className="modal-overlay auto-checkin-config-overlay" onClick={onClose}>
+    <div className="modal-overlay auto-checkin-config-overlay">
       <div
         className="modal-content auto-checkin-config-modal"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header auto-checkin-modal-header">
           <div className="auto-checkin-tabs-nav">
@@ -118,14 +151,14 @@ export function WorkbuddyAutoCheckinConfigModal({
               onClick={() => setActiveTab('settings')}
             >
               <Settings size={14} />
-              {t('workbuddy.checkin.tabSettings', '自动签到设置')}
+              {t('common.shared.checkin.tabSettings', '自动签到设置')}
             </button>
             <button
               className={`auto-checkin-tab-item ${activeTab === 'history' ? 'active' : ''}`}
               onClick={() => setActiveTab('history')}
             >
               <History size={14} />
-              {t('workbuddy.checkin.tabHistory', '自动签到记录')}
+              {t('common.shared.checkin.tabHistory', '自动签到记录')}
               {logs.length > 0 && <span className="tab-count-badge">{logs.length}</span>}
             </button>
           </div>
@@ -202,19 +235,13 @@ export function WorkbuddyAutoCheckinConfigModal({
                   )}
                 </p>
               </div>
-
-              {error && (
-                <div className="config-error-message">
-                  <AlertCircle size={14} /> {error}
-                </div>
-              )}
             </>
           ) : (
             <div className="auto-checkin-history-container">
               <div className="history-toolbar">
                 <span className="history-hint">
-                  {t(
-                    'workbuddy.checkin.historyRangeHint',
+                  {!logsLoading && !migrationPending && !logsError && t(
+                    'common.shared.checkin.historyRangeHint',
                     '仅保留近 30 天的自动签到记录（共 {{count}} 条）',
                     { count: logs.length },
                   )}
@@ -224,33 +251,51 @@ export function WorkbuddyAutoCheckinConfigModal({
                     className="btn btn-secondary btn-xs"
                     onClick={() => void handleManualTest()}
                     disabled={manualTesting}
-                    title={t('workbuddy.checkin.manualTest', '测试触发一次自动签到')}
+                    title={t('common.shared.checkin.manualTest', '测试触发一次自动签到')}
                   >
                     {manualTesting ? (
                       <Loader2 size={12} className="animate-spin" />
                     ) : (
                       <Play size={12} />
                     )}
-                    {t('workbuddy.checkin.manualTest', '测试执行')}
+                    {t('common.shared.checkin.manualTest', '测试执行')}
                   </button>
                   {logs.length > 0 && (
                     <button
                       className="btn btn-secondary btn-xs"
-                      onClick={() => clearWorkbuddyAutoCheckinLogs()}
-                      title={t('workbuddy.checkin.clearLogs', '清空记录')}
+                      onClick={() => void handleClearLogs()}
+                      title={t('common.shared.checkin.clearLogs', '清空记录')}
                     >
                       <Trash2 size={12} />
-                      {t('workbuddy.checkin.clearLogs', '清空')}
+                      {t('common.shared.checkin.clearLogs', '清空')}
                     </button>
                   )}
                 </div>
               </div>
 
-              {logs.length === 0 ? (
-                <div className="auto-checkin-empty-history">
-                  <Clock size={32} />
-                  <span>{t('workbuddy.checkin.noHistory', '暂无近 30 天的自动签到记录')}</span>
+              {migrationPending && <p className="section-hint" role="status">{t('common.historyRestoring')}</p>}
+              {logsError && (
+                <div className="history-toolbar" role="alert">
+                  <span>{t('common.shared.checkin.historyLoadFailed', '读取自动签到记录失败：{{message}}', {
+                    message: logsError === LOCAL_HISTORY_TIMEOUT ? t('common.dataQueryBusy') : logsError,
+                  })}</span>
+                  <button type="button" className="btn btn-secondary btn-xs" onClick={() => refreshLogs(true)}>
+                    {t('common.retry')}
+                  </button>
                 </div>
+              )}
+              {logsLoading && logs.length === 0 && !migrationPending ? (
+                <div className="auto-checkin-empty-history">
+                  <Loader2 size={32} className="animate-spin" />
+                  <span>{t('common.shared.checkin.historyLoading', '正在读取自动签到记录...')}</span>
+                </div>
+              ) : logs.length === 0 ? (
+                !migrationPending && !logsError && (
+                  <div className="auto-checkin-empty-history">
+                    <Clock size={32} />
+                    <span>{t('common.shared.checkin.noHistory', '暂无近 30 天的自动签到记录')}</span>
+                  </div>
+                )
               ) : (
                 <div className="auto-checkin-history-list">
                   {logs.map((log) => {
@@ -328,6 +373,11 @@ export function WorkbuddyAutoCheckinConfigModal({
               )}
             </div>
           )}
+          {error && (
+            <div className="config-error-message">
+              <AlertCircle size={14} /> {error}
+            </div>
+          )}
         </div>
 
         <div className="modal-footer">
@@ -336,7 +386,12 @@ export function WorkbuddyAutoCheckinConfigModal({
               <button className="btn btn-secondary" onClick={onClose}>
                 {t('common.cancel', '取消')}
               </button>
-              <button className="btn btn-primary" onClick={handleSave}>
+              <button
+                className="btn btn-primary"
+                onClick={() => void handleSave()}
+                disabled={saving}
+              >
+                {saving && <Loader2 size={14} className="animate-spin" />}
                 {t('common.save', '保存')}
               </button>
             </>
@@ -350,3 +405,4 @@ export function WorkbuddyAutoCheckinConfigModal({
     </div>
   );
 }
+

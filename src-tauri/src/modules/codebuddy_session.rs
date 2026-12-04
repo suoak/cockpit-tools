@@ -1,10 +1,10 @@
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::modules::logger;
+use crate::modules::{logger, workbuddy_workspace_rebind};
 
 // ---------------------------------------------------------------------------
 // Data models
@@ -15,6 +15,8 @@ use crate::modules::logger;
 pub enum CodebuddySessionPlatform {
     Cn,
     Intl,
+    /// WorkBuddy stores its SQLite session index in each configuration root.
+    Workbuddy,
 }
 
 /// A single session location — which instance it came from.
@@ -23,6 +25,8 @@ pub enum CodebuddySessionPlatform {
 pub struct CodebuddySessionLocation {
     pub instance_id: String,
     pub instance_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<bool>,
 }
 
 /// A deduplicated session record aggregated across multiple instances.
@@ -38,6 +42,12 @@ pub struct CodebuddySessionRecord {
     pub updated_at: Option<i64>,
     pub is_playground: bool,
     pub locations: Vec<CodebuddySessionLocation>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct CodebuddySessionOverview {
+    pub sessions: Vec<CodebuddySessionRecord>,
+    pub warnings: Vec<String>,
 }
 
 /// Filter parameters for listing active (non-deleted) sessions.
@@ -64,6 +74,7 @@ struct RawSession {
     updated_at: Option<i64>,
     is_deleted: bool,
     is_playground: bool,
+    workbuddy_local: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -79,6 +90,11 @@ fn get_default_user_data_dir(platform: &CodebuddySessionPlatform) -> Result<Path
         CodebuddySessionPlatform::Intl => {
             crate::modules::codebuddy_instance::get_default_codebuddy_user_data_dir()
         }
+        // WorkBuddy sessions live in a single `workbuddy.db` and are handled by
+        // `list_sessions` directly; it never reaches the per-instance directory scan.
+        CodebuddySessionPlatform::Workbuddy => {
+            Err("workbuddy sessions are not scanned per-instance".to_string())
+        }
     }
 }
 
@@ -91,6 +107,8 @@ fn load_instance_store(
             crate::modules::codebuddy_cn_instance::load_instance_store()
         }
         CodebuddySessionPlatform::Intl => crate::modules::codebuddy_instance::load_instance_store(),
+        // WorkBuddy uses a single shared database; no per-instance store exists.
+        CodebuddySessionPlatform::Workbuddy => Ok(crate::models::InstanceStore::new()),
     }
 }
 
@@ -120,6 +138,50 @@ fn collect_data_dirs(platform: &CodebuddySessionPlatform) -> Vec<(String, String
 /// Return the path to `codebuddy-sessions.vscdb` inside a user-data dir.
 fn sessions_db_path(user_data_dir: &Path) -> PathBuf {
     user_data_dir.join("codebuddy-sessions.vscdb")
+}
+
+/// Read the WorkBuddy `sessions` table in one configuration root.
+fn read_sessions_from_workbuddy_db(db_path: &Path) -> Result<Vec<RawSession>, String> {
+    if !db_path
+        .try_exists()
+        .map_err(|error| format!("Failed to locate the WorkBuddy session database: {error}"))?
+    {
+        return Ok(Vec::new());
+    }
+
+    let read = || -> rusqlite::Result<Vec<RawSession>> {
+        let conn =
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let columns = workbuddy_workspace_rebind::session_columns(&conn)?;
+        let has_transport = columns.contains("transport");
+        let transport = if has_transport { "transport" } else { "NULL" };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, cwd, user_id, title, status, created_at, updated_at, deleted_at, is_playground, {transport}
+             FROM sessions"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            let deleted_at: Option<i64> = row.get(7)?;
+            let transport: Option<String> = row.get(9)?;
+            Ok(RawSession {
+                conversation_id: row.get(0)?,
+                cwd: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                user_id: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                title: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                status: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+                // WorkBuddy stores active local sessions as NULL and active cloud sessions as -1.
+                is_deleted: deleted_at.is_some_and(|value| value != -1),
+                is_playground: row.get::<_, i64>(8).unwrap_or(0) != 0,
+                workbuddy_local: Some(
+                    deleted_at.is_none()
+                        && (!has_transport || transport.as_deref() == Some("local")),
+                ),
+            })
+        })?;
+        rows.collect()
+    };
+    read().map_err(|error| format!("Failed to read the WorkBuddy session database: {error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +289,7 @@ fn parse_raw_session(json_str: &str) -> Option<RawSession> {
         updated_at,
         is_deleted,
         is_playground,
+        workbuddy_local: None,
     })
 }
 
@@ -234,64 +297,159 @@ fn parse_raw_session(json_str: &str) -> Option<RawSession> {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// List active (non-deleted) sessions across all instances for the given platform,
-/// with optional keyword and status filtering.
+/// List active sessions from the default profile and configured instances.
 pub fn list_sessions(
     platform: &CodebuddySessionPlatform,
     filter: &CodebuddySessionFilter,
-) -> Result<Vec<CodebuddySessionRecord>, String> {
-    let data_dirs = collect_data_dirs(platform);
-    let mut aggregated: HashMap<String, CodebuddySessionRecord> = HashMap::new();
-
-    let keyword = filter
-        .keyword
-        .as_deref()
-        .map(|k| k.to_lowercase())
-        .unwrap_or_default();
-    let status_filter = filter.status.as_deref().unwrap_or("");
-
-    for (instance_id, instance_name, user_data_dir) in &data_dirs {
-        let db_path = sessions_db_path(user_data_dir);
-        let raw_sessions = read_sessions_from_db(&db_path);
-
-        for raw in raw_sessions {
-            // Always exclude deleted sessions.
-            if raw.is_deleted {
-                continue;
-            }
-
-            // Apply status filter
-            if !status_filter.is_empty() && raw.status != status_filter {
-                continue;
-            }
-
-            // Apply keyword filter (match against title and cwd)
-            if !keyword.is_empty() {
-                let title_lower = raw.title.to_lowercase();
-                let cwd_lower = raw.cwd.to_lowercase();
-                if !title_lower.contains(&keyword) && !cwd_lower.contains(&keyword) {
-                    continue;
+) -> Result<CodebuddySessionOverview, String> {
+    if let CodebuddySessionPlatform::Workbuddy = platform {
+        let default_root = crate::modules::workbuddy_instance::get_default_workbuddy_config_dir()?;
+        return Ok(
+            match crate::modules::workbuddy_instance::load_instance_store() {
+                Ok(store) => workbuddy_session_overview(&default_root, &store.instances, filter),
+                Err(error) => {
+                    let mut overview = workbuddy_session_overview(&default_root, &[], filter);
+                    overview
+                        .warnings
+                        .push(format!("Failed to read WorkBuddy instances: {error}"));
+                    overview
                 }
+            },
+        );
+    }
+
+    let sources =
+        collect_data_dirs(platform)
+            .into_iter()
+            .map(|(instance_id, instance_name, dir)| {
+                let location = CodebuddySessionLocation {
+                    instance_id,
+                    instance_name,
+                    local: None,
+                };
+                (location, read_sessions_from_db(&sessions_db_path(&dir)))
+            });
+    Ok(CodebuddySessionOverview {
+        sessions: aggregate_sessions(sources, filter),
+        warnings: Vec::new(),
+    })
+}
+
+pub fn rebind_workbuddy_workspace(
+    instance_id: &str,
+    old_cwd: &str,
+    new_cwd: &str,
+) -> Result<usize, String> {
+    use crate::modules::{process, workbuddy_instance};
+    let (root, runtime, last_pid) = if instance_id == "workbuddy" {
+        (
+            workbuddy_instance::get_default_workbuddy_config_dir()?,
+            None,
+            workbuddy_instance::load_default_settings()
+                .ok()
+                .and_then(|settings| settings.last_pid),
+        )
+    } else {
+        let store = workbuddy_instance::load_instance_store()?;
+        let profile = store
+            .instances
+            .iter()
+            .find(|profile| profile.id == instance_id)
+            .ok_or_else(|| "WorkBuddy instance no longer exists.".to_owned())?;
+        let (root, electron) =
+            workbuddy_instance::resolve_workbuddy_runtime_dirs(&profile.user_data_dir)?;
+        (root, Some(electron), profile.last_pid)
+    };
+    workbuddy_workspace_rebind::rebind_workspace(&root, old_cwd, Path::new(new_cwd), || {
+        if process::resolve_workbuddy_pid(last_pid, runtime.as_deref().and_then(Path::to_str))
+            .is_some()
+        {
+            Err("Quit the selected WorkBuddy instance before changing its workspace.".to_owned())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn workbuddy_session_overview(
+    default_root: &Path,
+    instances: &[crate::models::InstanceProfile],
+    filter: &CodebuddySessionFilter,
+) -> CodebuddySessionOverview {
+    let mut overview = CodebuddySessionOverview::default();
+    let mut seen = HashSet::new();
+    let mut sources = Vec::new();
+    let mut scan = |root: PathBuf, instance_id: String, instance_name: String| {
+        if seen.insert(root.clone()) {
+            let rows = read_sessions_from_workbuddy_db(&root.join("workbuddy.db"))
+                .map_err(|error| format!("{instance_name}: {error}"))?;
+            sources.push((
+                CodebuddySessionLocation {
+                    instance_id,
+                    instance_name,
+                    local: None,
+                },
+                rows,
+            ));
+        }
+        Ok::<(), String>(())
+    };
+    if let Err(error) = scan(
+        default_root.to_owned(),
+        "workbuddy".into(),
+        "WorkBuddy".into(),
+    ) {
+        overview.warnings.push(error);
+    }
+    for profile in instances {
+        let result = crate::modules::workbuddy_instance::resolve_workbuddy_runtime_dirs(
+            &profile.user_data_dir,
+        )
+        .map_err(|error| format!("{}: {error}", profile.name))
+        .and_then(|(root, _)| scan(root, profile.id.clone(), profile.name.clone()));
+        if let Err(error) = result {
+            overview.warnings.push(error);
+        }
+    }
+    overview.sessions = aggregate_sessions(sources, filter);
+    overview
+}
+
+fn aggregate_sessions(
+    sources: impl IntoIterator<Item = (CodebuddySessionLocation, Vec<RawSession>)>,
+    filter: &CodebuddySessionFilter,
+) -> Vec<CodebuddySessionRecord> {
+    let mut aggregated = HashMap::<(String, Option<String>), CodebuddySessionRecord>::new();
+    let keyword = filter.keyword.as_deref().unwrap_or_default().to_lowercase();
+    let status_filter = filter.status.as_deref().unwrap_or_default();
+
+    for (location, rows) in sources {
+        for raw in rows {
+            if raw.is_deleted || (!status_filter.is_empty() && raw.status != status_filter) {
+                continue;
+            }
+            if !keyword.is_empty()
+                && !raw.title.to_lowercase().contains(&keyword)
+                && !raw.cwd.to_lowercase().contains(&keyword)
+            {
+                continue;
             }
 
-            let conversation_id = raw.conversation_id.clone();
             let location = CodebuddySessionLocation {
-                instance_id: instance_id.clone(),
-                instance_name: instance_name.clone(),
+                local: raw.workbuddy_local,
+                ..location.clone()
             };
-
+            // Two instances can rebind the same conversation independently.
+            // Keep the separate workspaces visible after either one changes.
+            let workspace = raw.workbuddy_local.map(|_| raw.cwd.clone());
             aggregated
-                .entry(conversation_id.clone())
+                .entry((raw.conversation_id.clone(), workspace))
                 .and_modify(|existing| {
-                    if let Some(new_updated) = raw.updated_at {
-                        if existing.updated_at.map_or(true, |old| new_updated > old) {
-                            existing.updated_at = Some(new_updated);
-                        }
-                    }
+                    existing.updated_at = existing.updated_at.max(raw.updated_at);
                     if !existing
                         .locations
                         .iter()
-                        .any(|l| l.instance_id == *instance_id)
+                        .any(|item| item.instance_id == location.instance_id)
                     {
                         existing.locations.push(location.clone());
                     }
@@ -305,13 +463,12 @@ pub fn list_sessions(
                     created_at: raw.created_at,
                     updated_at: raw.updated_at,
                     is_playground: raw.is_playground,
-                    locations: vec![location],
+                    locations: vec![location.clone()],
                 });
         }
     }
 
-    let mut records: Vec<CodebuddySessionRecord> = aggregated.into_values().collect();
+    let mut records: Vec<_> = aggregated.into_values().collect();
     records.sort_by(|a, b| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)));
-
-    Ok(records)
+    records
 }

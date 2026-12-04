@@ -29,9 +29,20 @@ This project is a Cargo Workspace:
 
 ## 🧪 Testing
 
+Run the automated checks that cover the area you changed before submitting a PR:
+
+- **TypeScript regression tests:** `npm test`
+- **Release script tests:** `npm run test:release`
+- **TypeScript typecheck:** `npm run typecheck`
+- **Desktop Rust library:** `npm run test:rust -- <module-or-test-name>`
+- **Core Rust library:** `npm run test:rust:core`
+
+Add regression tests alongside feature changes and bug fixes when they cover a distinct behavior. The build matrix discovers TypeScript and release script tests and compiles the app for each supported platform.
+
+For manual development checks:
+
 - **GUI:** `npm run tauri dev`
 - **CLI:** `cargo run --package cockpit-cli -- <commands>`
-- **Core:** `cargo test --package cockpit-core`
 
 ## 📬 Submitting a Pull Request
 
@@ -75,9 +86,9 @@ Please be respectful and professional in all interactions. We follow the [Contri
 ### Release Process Summary
 
 1. Update version in `package.json` + CHANGELOG (Chinese & English)
-2. Run `npm run sync-version` → `npm run release:preflight`
+2. Run `npm run sync-version`. Use the standard checks in [the release guide](docs/release-process.md#7-发版顺序) unless explicitly requesting a fast release.
 3. Commit → Tag (e.g., `v0.22.20`) → Push branch and tag
-4. CI auto-builds macOS (universal) + Windows + Linux → Generates SHA256 → Updates Homebrew Cask
+4. The tag triggers the official build. The public Release and `latest.json` indicate that users can update; Homebrew Cask follows separately.
 
 ### Release Targets
 

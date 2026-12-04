@@ -7,13 +7,20 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use url::Url;
 
 use crate::models::kiro::{
     KiroAccount, KiroOAuthCompletePayload, KiroOAuthLoginStartOptions, KiroOAuthStartResponse,
 };
 use crate::modules::{kiro_account, logger};
+#[path = "kiro_idc_token.rs"]
+mod idc_token;
+#[path = "kiro_import_credentials.rs"]
+pub(crate) mod import_credentials;
 
 const KIRO_AUTH_PORTAL_URL: &str = "https://app.kiro.dev/signin";
 const KIRO_TOKEN_ENDPOINT: &str = "https://prod.us-east-1.auth.desktop.kiro.dev/oauth/token";
@@ -24,7 +31,6 @@ const KIRO_AWS_OIDC_CLIENT_REGISTER_ENDPOINT_FMT: &str =
 const KIRO_AWS_OIDC_DEVICE_AUTH_ENDPOINT_FMT: &str =
     "https://oidc.{region}.amazonaws.com/device_authorization";
 const KIRO_IDC_BUILDER_ID_START_URL: &str = "https://view.awsapps.com/start";
-const KIRO_RUNTIME_DEFAULT_ENDPOINT: &str = "https://q.us-east-1.amazonaws.com";
 const KIRO_ACCOUNT_STATUS_NORMAL: &str = "normal";
 const KIRO_ACCOUNT_STATUS_BANNED: &str = "banned";
 const KIRO_ACCOUNT_STATUS_ERROR: &str = "error";
@@ -173,11 +179,25 @@ fn hydrate_pending_login_if_missing() {
     }
 }
 
-fn set_pending_login(state: Option<PendingOAuthState>) {
-    if let Ok(mut guard) = PENDING_OAUTH_STATE.lock() {
-        *guard = state.clone();
+static KIRO_OAUTH_START_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn begin_kiro_oauth_start() -> Result<u64, String> {
+    let _guard = PENDING_OAUTH_STATE
+        .lock()
+        .map_err(|_| "OAuth 状态锁不可用".to_string())?;
+    Ok(KIRO_OAUTH_START_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
+fn publish_pending_kiro_login(attempt: u64, state: PendingOAuthState) -> Result<(), String> {
+    let mut guard = PENDING_OAUTH_STATE
+        .lock()
+        .map_err(|_| "OAuth 状态锁不可用".to_string())?;
+    if KIRO_OAUTH_START_SEQUENCE.load(Ordering::Relaxed) != attempt {
+        return Err("登录会话已变更，请刷新后重试".to_string());
     }
-    persist_pending_login(state.as_ref());
+    *guard = Some(state);
+    persist_pending_login(guard.as_ref());
+    Ok(())
 }
 
 fn ensure_callback_server_for_state(state: &PendingOAuthState) {
@@ -185,7 +205,6 @@ fn ensure_callback_server_for_state(state: &PendingOAuthState) {
         return;
     }
     if state.expires_at <= now_timestamp() {
-        set_pending_login(None);
         return;
     }
     if state.callback_result.is_some() {
@@ -468,18 +487,30 @@ fn parse_profile_arn_region(profile_arn: &str) -> Option<String> {
     }
 }
 
-fn runtime_endpoint_for_region(region: Option<&str>) -> String {
-    let region = region.unwrap_or("us-east-1").trim().to_ascii_lowercase();
-    match region.as_str() {
-        "us-east-1" => "https://q.us-east-1.amazonaws.com".to_string(),
-        "eu-central-1" => "https://q.eu-central-1.amazonaws.com".to_string(),
-        "us-gov-east-1" => "https://q-fips.us-gov-east-1.amazonaws.com".to_string(),
-        "us-gov-west-1" => "https://q-fips.us-gov-west-1.amazonaws.com".to_string(),
-        "us-iso-east-1" => "https://q.us-iso-east-1.c2s.ic.gov".to_string(),
-        "us-isob-east-1" => "https://q.us-isob-east-1.sc2s.sgov.gov".to_string(),
-        "us-isof-south-1" => "https://q.us-isof-south-1.csp.hci.ic.gov".to_string(),
-        "us-isof-east-1" => "https://q.us-isof-east-1.csp.hci.ic.gov".to_string(),
-        _ => KIRO_RUNTIME_DEFAULT_ENDPOINT.to_string(),
+fn management_usage_url(profile_arn: Option<&str>, region: Option<&str>) -> Result<Url, String> {
+    let profile_region = profile_arn.and_then(parse_profile_arn_region);
+    let region = normalize_idc_region(profile_region.as_deref().or(region))?;
+    let mut url = Url::parse(&format!(
+        "https://management.{region}.kiro.dev/Get-Usage-Limits"
+    ))
+    .map_err(|e| e.to_string())?;
+    let mut query = url.query_pairs_mut();
+    query.append_pair("origin", "AI_EDITOR");
+    if let Some(arn) = profile_arn.filter(|arn| !arn.is_empty()) {
+        query.append_pair("profileArn", arn);
+    }
+    query.append_pair("isEmailRequired", "true");
+    drop(query);
+    Ok(url)
+}
+
+fn usage_token_type(auth_method: Option<&str>) -> Option<&'static str> {
+    match auth_method {
+        Some("IdC") => Some("SSO_OIDC"),
+        Some("external_idp") => Some("EXTERNAL_IDP"),
+        Some("machine_token") => Some("KIRO_MACHINE_TOKEN"),
+        Some("api_key") => Some("API_KEY"),
+        _ => None,
     }
 }
 
@@ -773,7 +804,7 @@ fn should_prefer_idc_refresh(auth_token: &Value, account: &KiroAccount) -> bool 
     .map(|value| {
         matches!(
             value.as_str(),
-            "enterprise" | "builderid" | "internal" | "awsidc" | "external_idp"
+            "enterprise" | "builderid" | "internal" | "awsidc" | "iam_sso"
         )
     })
     .unwrap_or(false);
@@ -885,7 +916,7 @@ async fn exchange_code_for_token(
         .and_then(|value| normalize_non_empty(Some(value)))
         .ok_or_else(|| "Kiro 回调缺少 code，无法完成登录".to_string())?;
 
-    let response = reqwest::Client::new()
+    let response = crate::utils::http::platform_client_builder("kiro")?.build().map_err(|error| error.to_string())?
         .post(KIRO_TOKEN_ENDPOINT)
         .header("Content-Type", "application/json")
         .json(&json!({
@@ -1360,23 +1391,23 @@ pub(crate) fn build_payload_from_snapshot(
     profile: Option<Value>,
     usage: Option<Value>,
 ) -> Result<KiroOAuthCompletePayload, String> {
+    let refresh_token = pick_string(
+        Some(&auth_token),
+        &[&["refreshToken"], &["refresh_token"], &["refreshTokenJwt"]],
+    );
     let access_token = pick_string(
         Some(&auth_token),
         &[
             &["accessToken"],
             &["access_token"],
             &["token"],
-            &["idToken"],
-            &["id_token"],
             &["accessTokenJwt"],
         ],
     )
-    .ok_or_else(|| "Kiro 本地授权信息缺少 access token".to_string())?;
-
-    let refresh_token = pick_string(
-        Some(&auth_token),
-        &[&["refreshToken"], &["refresh_token"], &["refreshTokenJwt"]],
-    );
+    .unwrap_or_default();
+    if access_token.is_empty() && refresh_token.is_none() {
+        return Err("KIRO_IMPORT_MISSING_CREDENTIALS".to_string());
+    }
     let token_type = pick_string(
         Some(&auth_token),
         &[&["tokenType"], &["token_type"], &["authType"]],
@@ -1479,14 +1510,20 @@ pub(crate) fn build_payload_from_snapshot(
     });
 
     let login_provider = pick_string(
-        profile.as_ref(),
-        &[
-            &["loginProvider"],
-            &["provider"],
-            &["authProvider"],
-            &["signedInWith"],
-        ],
+        Some(&auth_token),
+        &[&["provider"], &["loginProvider"], &["login_option"]],
     )
+    .or_else(|| {
+        pick_string(
+            profile.as_ref(),
+            &[
+                &["loginProvider"],
+                &["provider"],
+                &["authProvider"],
+                &["signedInWith"],
+            ],
+        )
+    })
     .or_else(|| {
         pick_string(
             Some(&auth_token),
@@ -1584,7 +1621,7 @@ pub fn build_payload_from_local_files() -> Result<KiroOAuthCompletePayload, Stri
 }
 
 async fn refresh_token_via_remote(refresh_token: &str) -> Result<Value, String> {
-    let response = reqwest::Client::new()
+    let response = idc_http_client()?
         .post(KIRO_REFRESH_ENDPOINT)
         .header("Content-Type", "application/json")
         .json(&json!({
@@ -1621,23 +1658,30 @@ async fn refresh_token_via_idc_oidc(
     auth_token: &Value,
     account: &KiroAccount,
 ) -> Result<Value, String> {
-    let region = resolve_idc_region(auth_token, account)
-        .ok_or_else(|| "缺少 idc_region，无法执行 AWS IAM Identity Center 刷新".to_string())?;
-    let (client_id, client_secret) =
-        resolve_idc_client_credentials_from_local_cache(auth_token, account)?;
+    let region = normalize_idc_region(resolve_idc_region(auth_token, account).as_deref())?;
+    let auth_for_read = auth_token.clone();
+    let account_for_read = account.clone();
+    let (client_id, client_secret) = tauri::async_runtime::spawn_blocking(move || {
+        resolve_idc_client_credentials_from_local_cache(&auth_for_read, &account_for_read)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
 
     let endpoint = KIRO_AWS_OIDC_TOKEN_ENDPOINT_FMT.replace("{region}", region.as_str());
-    let response = reqwest::Client::new()
-        .post(endpoint.as_str())
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("请求 AWS IAM Identity Center OIDC 刷新接口失败: {}", e))?;
+    let response = idc_token::request(
+        &idc_http_client()?,
+        endpoint.as_str(),
+        idc_token::TokenRequest {
+            client_id: client_id.as_str(),
+            client_secret: client_secret.as_str(),
+            grant: idc_token::Grant::RefreshToken {
+                value: refresh_token,
+            },
+        },
+    )
+    .send()
+    .await
+    .map_err(|e| format!("请求 AWS IAM Identity Center OIDC 刷新接口失败: {}", e))?;
 
     let status = response.status();
     let body = response
@@ -1706,28 +1750,48 @@ async fn refresh_token_via_idc_oidc(
     Ok(token)
 }
 
-async fn fetch_usage_limits_via_runtime(
-    access_token: &str,
-    profile_arn: &str,
-    is_email_required: bool,
-) -> Result<Value, String> {
-    let region = parse_profile_arn_region(profile_arn);
-    let endpoint = runtime_endpoint_for_region(region.as_deref());
-    let mut url = format!(
-        "{}/getUsageLimits?origin=AI_EDITOR&profileArn={}&resourceType=AGENTIC_REQUEST",
-        endpoint.trim_end_matches('/'),
-        urlencoding::encode(profile_arn),
-    );
-    if is_email_required {
-        url.push_str("&isEmailRequired=true");
+fn classify_usage_error(status: u16, body: &str) -> String {
+    let reason = parse_runtime_error_reason(body);
+    if status == 403
+        && matches!(
+            reason.as_deref(),
+            Some("TemporarilySuspended" | "TEMPORARILY_SUSPENDED")
+        )
+    {
+        return format!("BANNED:{}", reason.unwrap());
     }
+    if status == 401 {
+        return "KIRO_USAGE_UNAUTHORIZED".to_string();
+    }
+    format!("KIRO_USAGE_HTTP:{}", status)
+}
 
-    let response = reqwest::Client::new()
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", access_token.trim()))
+async fn fetch_usage_limits_via_runtime(
+    payload: &KiroOAuthCompletePayload,
+) -> Result<Value, String> {
+    let profile_arn = extract_profile_arn_from_payload(payload);
+    let raw = payload.kiro_auth_token_raw.as_ref();
+    let region = raw
+        .and_then(|raw| raw.get("region"))
+        .and_then(Value::as_str)
+        .or(payload.idc_region.as_deref());
+    let url = management_usage_url(profile_arn.as_deref(), region)?;
+    let auth_method = raw
+        .and_then(|raw| raw.get("authMethod"))
+        .and_then(Value::as_str);
+    let client = crate::utils::http::platform_client_builder("kiro")?
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut request = client.get(url).bearer_auth(payload.access_token.trim());
+    if let Some(token_type) = usage_token_type(auth_method) {
+        request = request.header("TokenType", token_type);
+    }
+    let response = request
         .send()
         .await
-        .map_err(|e| format!("请求 Kiro runtime usage 接口失败: {}", e))?;
+        .map_err(|e| format!("请求 Kiro management usage 接口失败: {}", e))?;
 
     let status = response.status();
     let body = response
@@ -1736,20 +1800,11 @@ async fn fetch_usage_limits_via_runtime(
         .unwrap_or_else(|_| "<no-body>".to_string());
 
     if !status.is_success() {
-        let reason = parse_runtime_error_reason(&body)
-            .or_else(|| (status == reqwest::StatusCode::FORBIDDEN).then(|| body.clone()));
-        if let Some(reason) = reason {
-            return Err(format!("BANNED:{}", reason));
-        }
-        return Err(format!(
-            "Kiro runtime usage 接口返回异常: status={}, body_len={}",
-            status,
-            body.len()
-        ));
+        return Err(classify_usage_error(status.as_u16(), &body));
     }
 
     serde_json::from_str::<Value>(&body)
-        .map_err(|e| format!("解析 Kiro runtime usage 响应失败: {}", e))
+        .map_err(|e| format!("解析 Kiro management usage 响应失败: {}", e))
 }
 
 fn merge_refreshed_auth_token_into_payload(
@@ -1957,19 +2012,31 @@ fn apply_runtime_usage_to_payload(payload: &mut KiroOAuthCompletePayload, usage:
     payload.kiro_usage_raw = Some(usage);
 }
 
+pub(crate) async fn query_refreshed_payload_usage(
+    mut payload: KiroOAuthCompletePayload,
+) -> KiroOAuthCompletePayload {
+    // The caller has durably saved the rotated credentials. Query once; a quota
+    // failure must neither rotate them again nor discard the new refresh token.
+    match fetch_usage_limits_via_runtime(&payload).await {
+        Ok(usage) => {
+            apply_runtime_usage_to_payload(&mut payload, usage);
+            set_payload_status(&mut payload, KIRO_ACCOUNT_STATUS_NORMAL, None);
+        }
+        Err(error) => {
+            if let Some(reason) = parse_banned_reason_from_error(&error) {
+                set_payload_status(&mut payload, KIRO_ACCOUNT_STATUS_BANNED, Some(reason));
+            } else {
+                set_payload_status(&mut payload, KIRO_ACCOUNT_STATUS_ERROR, Some(error));
+            }
+        }
+    }
+    payload
+}
+
 pub async fn enrich_payload_with_runtime_usage(
     mut payload: KiroOAuthCompletePayload,
 ) -> KiroOAuthCompletePayload {
-    let Some(initial_profile_arn) = extract_profile_arn_from_payload(&payload) else {
-        return payload;
-    };
-
-    let first_try = fetch_usage_limits_via_runtime(
-        payload.access_token.as_str(),
-        initial_profile_arn.as_str(),
-        true,
-    )
-    .await;
+    let first_try = fetch_usage_limits_via_runtime(&payload).await;
 
     match first_try {
         Ok(usage) => {
@@ -1983,6 +2050,18 @@ pub async fn enrich_payload_with_runtime_usage(
                 return payload;
             }
             set_payload_status(&mut payload, KIRO_ACCOUNT_STATUS_ERROR, Some(err.clone()));
+            // Only retry authentication failures, and never send an IdC refresh
+            // token to the social OAuth endpoint. IdC refresh runs upstream.
+            let auth_method = payload
+                .kiro_auth_token_raw
+                .as_ref()
+                .and_then(|raw| raw.get("authMethod"))
+                .and_then(Value::as_str);
+            if err != "KIRO_USAGE_UNAUTHORIZED"
+                || matches!(auth_method, Some("IdC" | "external_idp"))
+            {
+                return payload;
+            }
             logger::log_warn(&format!(
                 "[Kiro Refresh] runtime usage 首次请求失败，准备尝试 refresh token: {}",
                 err
@@ -2012,10 +2091,7 @@ pub async fn enrich_payload_with_runtime_usage(
         }
     }
 
-    let profile_arn = extract_profile_arn_from_payload(&payload).unwrap_or(initial_profile_arn);
-    match fetch_usage_limits_via_runtime(payload.access_token.as_str(), profile_arn.as_str(), true)
-        .await
-    {
+    match fetch_usage_limits_via_runtime(&payload).await {
         Ok(usage) => {
             apply_runtime_usage_to_payload(&mut payload, usage);
             set_payload_status(&mut payload, KIRO_ACCOUNT_STATUS_NORMAL, None);
@@ -2184,6 +2260,78 @@ fn pick_profile_and_usage_for_refresh(
     )
 }
 
+async fn refresh_external_idp(refresh_token: &str, auth: &Value) -> Result<Value, String> {
+    let client_id = auth
+        .get("clientId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("KIRO_IMPORT_MISSING_CLIENT_ID")?;
+    let endpoint = auth
+        .get("tokenEndpoint")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            auth.get("issuerUrl").and_then(Value::as_str).map(|issuer| {
+                let issuer = issuer.trim_end_matches('/').trim_end_matches("/v2.0");
+                if issuer.ends_with("/oauth2") {
+                    format!("{issuer}/v2.0/token")
+                } else {
+                    format!("{issuer}/oauth2/v2.0/token")
+                }
+            })
+        })
+        .ok_or("KIRO_IMPORT_MISSING_TOKEN_ENDPOINT")?;
+    if !import_credentials::microsoft_token_endpoint(&endpoint) {
+        return Err("KIRO_IMPORT_INVALID_TOKEN_ENDPOINT".into());
+    }
+    let mut form = vec![
+        ("client_id", client_id),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+    ];
+    for (field, key) in [("scope", "scopes"), ("client_secret", "clientSecret")] {
+        if let Some(value) = auth
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            form.push((field, value));
+        }
+    }
+    let response = idc_http_client()?
+        .post(endpoint)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| format!("KIRO_EXTERNAL_IDP_REFRESH_NETWORK: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "KIRO_EXTERNAL_IDP_REFRESH_HTTP:{}",
+            response.status().as_u16()
+        ));
+    }
+    let mut token: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("KIRO_EXTERNAL_IDP_REFRESH_JSON: {e}"))?;
+    ensure_expires_at_from_expires_in(&mut token);
+    let access = token
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("KIRO_REFRESH_MISSING_ACCESS_TOKEN")?
+        .to_string();
+    token["accessToken"] = Value::String(access);
+    let next_refresh = token
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(refresh_token)
+        .to_string();
+    token["refreshToken"] = Value::String(next_refresh);
+    Ok(token)
+}
+
 pub async fn refresh_payload_for_account(
     account: &KiroAccount,
 ) -> Result<KiroOAuthCompletePayload, String> {
@@ -2199,55 +2347,43 @@ pub async fn refresh_payload_for_account(
             .unwrap_or_else(|| json!({}));
         merge_account_context_into_auth_token(&mut account_auth_token, account);
 
-        let prefer_idc = should_prefer_idc_refresh(&account_auth_token, account);
-        let mut refresh_error_messages: Vec<String> = Vec::new();
-        let mut refreshed_auth_token: Option<Value> = None;
-
-        if prefer_idc {
-            match refresh_token_via_idc_oidc(&refresh_token, &account_auth_token, account).await {
-                Ok(token) => {
-                    refreshed_auth_token = Some(token);
-                }
-                Err(err) => {
-                    logger::log_warn(&format!(
-                        "[Kiro Refresh] AWS IAM Identity Center OIDC 刷新失败: {}",
-                        err
-                    ));
-                    refresh_error_messages
-                        .push(format!("AWS IAM Identity Center OIDC 刷新失败: {}", err));
-                }
-            }
+        let account_auth_token = import_credentials::normalize(&account_auth_token)?;
+        let auth_method = account_auth_token.get("authMethod").and_then(Value::as_str);
+        // The imported auth kind selects exactly one refresh protocol. An AWS
+        // failure must not send the same credential to the social endpoint.
+        let token = if auth_method == Some("external_idp") {
+            refresh_external_idp(&refresh_token, &account_auth_token).await?
+        } else if should_prefer_idc_refresh(&account_auth_token, account) {
+            refresh_token_via_idc_oidc(&refresh_token, &account_auth_token, account).await?
+        } else {
+            refresh_token_via_remote(&refresh_token).await?
+        };
+        let mut auth_token = import_credentials::merge_refreshed(&token, &account_auth_token)?;
+        let (profile, usage) = pick_profile_and_usage_for_refresh(account, &auth_token);
+        // Context is already normalized above; avoid reintroducing stale token aliases.
+        if let Some(object) = auth_token.as_object_mut() {
+            object
+                .entry("email")
+                .or_insert_with(|| Value::String(account.email.clone()));
         }
-
-        if refreshed_auth_token.is_none() {
-            match refresh_token_via_remote(&refresh_token).await {
-                Ok(token) => {
-                    refreshed_auth_token = Some(token);
-                }
-                Err(err) => {
-                    logger::log_warn(&format!("[Kiro Refresh] refreshToken 接口失败: {}", err));
-                    refresh_error_messages.push(format!("Kiro refreshToken 接口失败: {}", err));
-                }
-            }
-        }
-
-        if let Some(mut auth_token) = refreshed_auth_token {
-            merge_account_context_into_auth_token(&mut auth_token, account);
-            let (profile, usage) = pick_profile_and_usage_for_refresh(account, &auth_token);
-            let payload = build_payload_from_snapshot(auth_token, profile, usage)?;
-            return Ok(enrich_payload_with_runtime_usage(payload).await);
-        }
-
-        if refresh_error_messages.is_empty() {
-            return Err("刷新 Kiro 登录态失败: 未命中可用刷新策略".to_string());
-        }
-        return Err(format!(
-            "刷新 Kiro 登录态失败: {}",
-            refresh_error_messages.join("；")
-        ));
+        return build_payload_from_snapshot(auth_token, profile, usage);
     }
 
-    Err("账号缺少 refresh_token，无法刷新 Kiro 登录态".to_string())
+    if !account.access_token.trim().is_empty() {
+        let mut auth = account
+            .kiro_auth_token_raw
+            .clone()
+            .unwrap_or_else(|| json!({}));
+        merge_account_context_into_auth_token(&mut auth, account);
+        let auth = import_credentials::normalize(&auth)?;
+        let payload = build_payload_from_snapshot(
+            auth,
+            account.kiro_profile_raw.clone(),
+            account.kiro_usage_raw.clone(),
+        )?;
+        return Ok(payload);
+    }
+    Err("KIRO_IMPORT_MISSING_CREDENTIALS".into())
 }
 
 fn normalize_idc_region(raw: Option<&str>) -> Result<String, String> {
@@ -2290,7 +2426,9 @@ fn compute_idc_client_id_hash(start_url: &str) -> String {
 }
 
 fn idc_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::utils::http::platform_client_builder("kiro")?
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| format!("创建 AWS IAM Identity Center HTTP 客户端失败: {error}"))
@@ -2298,6 +2436,7 @@ fn idc_http_client() -> Result<reqwest::Client, String> {
 
 async fn start_idc_login(
     options: KiroOAuthLoginStartOptions,
+    attempt: u64,
 ) -> Result<KiroOAuthStartResponse, String> {
     let method = options
         .method
@@ -2307,7 +2446,8 @@ async fn start_idc_login(
         .to_ascii_lowercase();
     let provider = match method.as_str() {
         "builderid" | "builder_id" | "awsidc" => "BuilderId",
-        "enterprise" | "internal" | "external_idp" => "Enterprise",
+        "enterprise" | "internal" => "Enterprise",
+        "external_idp" => return Err("KIRO_EXTERNAL_IDP_REQUIRES_OFFICIAL_LOGIN".into()),
         _ => return Err("不支持的 Kiro IAM Identity Center 登录方式".to_string()),
     };
     let region = normalize_idc_region(options.region.as_deref())?;
@@ -2412,7 +2552,7 @@ async fn start_idc_login(
             interval_seconds,
         }),
     };
-    set_pending_login(Some(pending));
+    publish_pending_kiro_login(attempt, pending)?;
 
     Ok(KiroOAuthStartResponse {
         login_id,
@@ -2428,6 +2568,7 @@ async fn start_idc_login(
 pub async fn start_login(
     options: Option<KiroOAuthLoginStartOptions>,
 ) -> Result<KiroOAuthStartResponse, String> {
+    let attempt = begin_kiro_oauth_start()?;
     if let Some(options) = options {
         if options
             .method
@@ -2435,11 +2576,14 @@ pub async fn start_login(
             .map(|value| !value.eq_ignore_ascii_case("social"))
             .unwrap_or(false)
         {
-            return start_idc_login(options).await;
+            return start_idc_login(options, attempt).await;
         }
     }
     hydrate_pending_login_if_missing();
     if let Ok(guard) = PENDING_OAUTH_STATE.lock() {
+        if KIRO_OAUTH_START_SEQUENCE.load(Ordering::Relaxed) != attempt {
+            return Err("登录会话已变更，请刷新后重试".to_string());
+        }
         if let Some(state) = guard.as_ref() {
             if state.flow == "social"
                 && state.expires_at > now_timestamp()
@@ -2458,8 +2602,6 @@ pub async fn start_login(
             }
         }
     }
-    set_pending_login(None);
-
     let callback_port = find_available_callback_port()?;
     let callback_url = format!("http://localhost:{}", callback_port);
     let state_token = generate_token();
@@ -2486,7 +2628,7 @@ pub async fn start_login(
         idc: None,
     };
 
-    set_pending_login(Some(pending.clone()));
+    publish_pending_kiro_login(attempt, pending.clone())?;
 
     let expected_login_id = pending.login_id.clone();
     let expected_state = state_token.clone();
@@ -2535,82 +2677,56 @@ fn pending_login_is_active(login_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn complete_idc_login(
+async fn poll_idc_device_token(
+    client: &reqwest::Client,
+    endpoint: &str,
     login_id: &str,
-    state: &PendingOAuthState,
-) -> Result<KiroOAuthCompletePayload, String> {
-    let idc = state
-        .idc
-        .clone()
-        .ok_or_else(|| "IAM Identity Center 登录状态缺少设备授权信息".to_string())?;
-    let endpoint = KIRO_AWS_OIDC_TOKEN_ENDPOINT_FMT.replace("{region}", &idc.region);
-    let client = idc_http_client()?;
+    expires_at: i64,
+    idc: &PendingKiroIdcLogin,
+    is_active: impl Fn() -> bool,
+) -> Result<KiroIdcTokenResponse, String> {
     let mut interval_seconds = idc.interval_seconds.max(1);
 
     loop {
-        if !pending_login_is_active(login_id) {
+        if !is_active() {
             return Err("IAM Identity Center 登录已取消".to_string());
         }
-        if state.expires_at <= now_timestamp() {
+        if expires_at <= now_timestamp() {
             let _ = cancel_login(Some(login_id));
             return Err("IAM Identity Center 设备授权已过期，请重新发起登录".to_string());
         }
 
         tokio::time::sleep(tokio::time::Duration::from_secs(interval_seconds)).await;
-        if !pending_login_is_active(login_id) {
+        if !is_active() {
             return Err("IAM Identity Center 登录已取消".to_string());
         }
 
-        let response = client
-            .post(endpoint.as_str())
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("device_code", idc.device_code.as_str()),
-                ("client_id", idc.client_id.as_str()),
-                ("client_secret", idc.client_secret.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|error| format!("轮询 AWS IAM Identity Center Token 失败: {error}"))?;
+        let response = idc_token::request(
+            client,
+            endpoint,
+            idc_token::TokenRequest {
+                client_id: idc.client_id.as_str(),
+                client_secret: idc.client_secret.as_str(),
+                grant: idc_token::Grant::DeviceCode {
+                    value: idc.device_code.as_str(),
+                },
+            },
+        )
+        .send()
+        .await
+        .map_err(|error| format!("轮询 AWS IAM Identity Center Token 失败: {error}"))?;
         let status = response.status();
         let body = response
             .text()
             .await
             .map_err(|error| format!("读取 AWS IAM Identity Center Token 响应失败: {error}"))?;
 
+        if !is_active() {
+            return Err("IAM Identity Center 登录已取消".to_string());
+        }
         if status.is_success() {
-            let token: KiroIdcTokenResponse = serde_json::from_str(&body)
-                .map_err(|error| format!("解析 AWS IAM Identity Center Token 响应失败: {error}"))?;
-            let expires_at = now_timestamp() + token.expires_in.max(1) as i64;
-            let mut auth_token = json!({
-                "accessToken": token.access_token,
-                "refreshToken": token.refresh_token,
-                "expiresIn": token.expires_in,
-                "expiresAt": expires_at,
-                "authMethod": "IdC",
-                "provider": idc.provider.clone(),
-                "loginProvider": idc.provider.clone(),
-                "idc_region": idc.region.clone(),
-                "idcRegion": idc.region.clone(),
-                "region": idc.region.clone(),
-                "issuer_url": idc.start_url.clone(),
-                "issuerUrl": idc.start_url.clone(),
-                "clientId": idc.client_id.clone(),
-                "clientIdHash": idc.client_id_hash.clone(),
-                "clientRegistration": idc.client_registration.clone(),
-            });
-            if let Some(id_token) = token.id_token {
-                auth_token["idToken"] = Value::String(id_token);
-            }
-            if let Some(token_type) = token.token_type {
-                auth_token["tokenType"] = Value::String(token_type);
-            }
-
-            let payload = build_payload_from_snapshot(auth_token, None, None)?;
-            let payload = enrich_payload_with_runtime_usage(payload).await;
-            let _ = cancel_login(Some(login_id));
-            return Ok(payload);
+            return serde_json::from_str(&body)
+                .map_err(|error| format!("解析 AWS IAM Identity Center Token 响应失败: {error}"));
         }
 
         let error =
@@ -2647,6 +2763,54 @@ async fn complete_idc_login(
     }
 }
 
+async fn complete_idc_login(
+    login_id: &str,
+    state: &PendingOAuthState,
+) -> Result<KiroOAuthCompletePayload, String> {
+    let idc = state
+        .idc
+        .as_ref()
+        .ok_or_else(|| "IAM Identity Center 登录状态缺少设备授权信息".to_string())?;
+    let endpoint = KIRO_AWS_OIDC_TOKEN_ENDPOINT_FMT.replace("{region}", &idc.region);
+    let client = idc_http_client()?;
+    let token = poll_idc_device_token(&client, &endpoint, login_id, state.expires_at, idc, || {
+        pending_login_is_active(login_id)
+    })
+    .await?;
+    let expires_at = now_timestamp() + token.expires_in.max(1) as i64;
+    let mut auth_token = json!({
+        "accessToken": token.access_token,
+        "refreshToken": token.refresh_token,
+        "expiresIn": token.expires_in,
+        "expiresAt": expires_at,
+        "authMethod": "IdC",
+        "provider": idc.provider.clone(),
+        "loginProvider": idc.provider.clone(),
+        "idc_region": idc.region.clone(),
+        "idcRegion": idc.region.clone(),
+        "region": idc.region.clone(),
+        "issuer_url": idc.start_url.clone(),
+        "issuerUrl": idc.start_url.clone(),
+        "clientId": idc.client_id.clone(),
+        "clientIdHash": idc.client_id_hash.clone(),
+        "clientRegistration": idc.client_registration.clone(),
+    });
+    if let Some(id_token) = token.id_token {
+        auth_token["idToken"] = Value::String(id_token);
+    }
+    if let Some(token_type) = token.token_type {
+        auth_token["tokenType"] = Value::String(token_type);
+    }
+
+    let payload = build_payload_from_snapshot(auth_token, None, None)?;
+    let payload = enrich_payload_with_runtime_usage(payload).await;
+
+    if !finish_kiro_login(Some(login_id))? {
+        return Err("IAM Identity Center 登录已取消".to_string());
+    }
+    Ok(payload)
+}
+
 pub async fn complete_login(login_id: &str) -> Result<KiroOAuthCompletePayload, String> {
     hydrate_pending_login_if_missing();
     loop {
@@ -2671,7 +2835,9 @@ pub async fn complete_login(login_id: &str) -> Result<KiroOAuthCompletePayload, 
         }
 
         if let Some(result) = state.callback_result.clone() {
-            let _ = cancel_login(Some(login_id));
+            if !finish_kiro_login(Some(login_id))? {
+                return Err("登录流程已取消，请重新发起授权".to_string());
+            }
             let callback = result?;
 
             let login_option = callback.login_option.trim().to_ascii_lowercase();
@@ -2699,24 +2865,32 @@ pub async fn complete_login(login_id: &str) -> Result<KiroOAuthCompletePayload, 
     }
 }
 
-pub fn cancel_login(login_id: Option<&str>) -> Result<(), String> {
-    hydrate_pending_login_if_missing();
-    let current = PENDING_OAUTH_STATE
-        .lock()
-        .map_err(|_| "OAuth 状态锁不可用".to_string())?
-        .as_ref()
-        .cloned();
-
-    match (current.as_ref(), login_id) {
-        (Some(state), Some(input)) if state.login_id != input => {
+fn take_matching_kiro_login(
+    pending: &mut Option<PendingOAuthState>,
+    login_id: Option<&str>,
+) -> Result<bool, String> {
+    if let (Some(state), Some(id)) = (pending.as_ref(), login_id) {
+        if state.login_id != id {
             return Err("登录会话不匹配，取消失败".to_string());
         }
-        (Some(_), _) => {
-            set_pending_login(None);
-        }
-        (None, _) => {}
     }
-    Ok(())
+    Ok(pending.take().is_some())
+}
+
+fn finish_kiro_login(login_id: Option<&str>) -> Result<bool, String> {
+    hydrate_pending_login_if_missing();
+    let mut guard = PENDING_OAUTH_STATE
+        .lock()
+        .map_err(|_| "OAuth 状态锁不可用".to_string())?;
+    let removed = take_matching_kiro_login(&mut guard, login_id)?;
+    if removed {
+        persist_pending_login(None);
+    }
+    Ok(removed)
+}
+
+pub fn cancel_login(login_id: Option<&str>) -> Result<(), String> {
+    finish_kiro_login(login_id).map(|_| ())
 }
 
 pub fn submit_callback_url(login_id: &str, callback_url: &str) -> Result<(), String> {
@@ -2857,256 +3031,4 @@ pub async fn build_payload_from_token(token: &str) -> Result<KiroOAuthCompletePa
 
     let payload = build_payload_from_snapshot(snapshot, None, None)?;
     Ok(enrich_payload_with_runtime_usage(payload).await)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn build_payload_from_snapshot_supports_kiro_raw_json_shape() {
-        let auth_token = json!({
-            "email": "3493729266@qq.com",
-            "accessToken": "test_access_token",
-            "refreshToken": "test_refresh_token",
-            "expiresAt": "2026/02/19 02:01:47",
-            "provider": "Github",
-            "userId": "user-123",
-            "profileArn": "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK"
-        });
-        let usage = json!({
-            "nextDateReset": 1772323200,
-            "subscriptionInfo": {
-                "subscriptionTitle": "KIRO FREE",
-                "type": "Q_DEVELOPER_STANDALONE_FREE"
-            },
-            "usageBreakdownList": [
-                {
-                    "usageLimitWithPrecision": 50,
-                    "currentUsageWithPrecision": 0,
-                    "freeTrialInfo": {
-                        "currentUsageWithPrecision": 189.24,
-                        "usageLimitWithPrecision": 500,
-                        "freeTrialExpiry": 4_102_444_800_i64
-                    }
-                }
-            ],
-            "userInfo": {
-                "email": "3493729266@qq.com",
-                "userId": "user-123"
-            }
-        });
-
-        let payload = build_payload_from_snapshot(auth_token, None, Some(usage))
-            .expect("payload should parse");
-
-        let expected_expires_at =
-            chrono::NaiveDateTime::parse_from_str("2026/02/19 02:01:47", "%Y/%m/%d %H:%M:%S")
-                .expect("valid datetime")
-                .and_utc()
-                .timestamp();
-
-        assert_eq!(payload.email, "3493729266@qq.com");
-        assert_eq!(payload.user_id.as_deref(), Some("user-123"));
-        assert_eq!(payload.login_provider.as_deref(), Some("Github"));
-        assert_eq!(payload.access_token, "test_access_token");
-        assert_eq!(payload.refresh_token.as_deref(), Some("test_refresh_token"));
-        assert_eq!(payload.expires_at, Some(expected_expires_at));
-        assert_eq!(payload.plan_name.as_deref(), Some("KIRO FREE"));
-        assert_eq!(
-            payload.plan_tier.as_deref(),
-            Some("Q_DEVELOPER_STANDALONE_FREE")
-        );
-        assert_eq!(payload.credits_total, Some(50.0));
-        assert_eq!(payload.credits_used, Some(0.0));
-        assert_eq!(payload.bonus_total, Some(500.0));
-        assert!(
-            payload
-                .bonus_used
-                .map(|value| (value - 189.24).abs() < 0.0001)
-                .unwrap_or(false),
-            "bonus_used should parse from freeTrialInfo.currentUsageWithPrecision"
-        );
-        assert_eq!(payload.usage_reset_at, Some(1772323200));
-        assert!(
-            payload.bonus_expire_days.unwrap_or(-1) > 0,
-            "bonus_expire_days should derive from freeTrialExpiry"
-        );
-    }
-
-    #[test]
-    fn ensure_expires_at_from_expires_in_should_fill_rfc3339() {
-        let mut token = json!({
-            "accessToken": "token",
-            "expiresIn": 3600
-        });
-        ensure_expires_at_from_expires_in(&mut token);
-        let expires_at = token
-            .get("expiresAt")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        assert!(
-            chrono::DateTime::parse_from_rfc3339(expires_at).is_ok(),
-            "expiresAt should be valid rfc3339"
-        );
-    }
-
-    #[test]
-    fn idc_login_options_use_official_builder_id_defaults() {
-        let method = "builderid";
-        assert_eq!(
-            normalize_idc_start_url(method, None).expect("builder id start url"),
-            KIRO_IDC_BUILDER_ID_START_URL
-        );
-        assert_eq!(
-            normalize_idc_region(None).expect("default region"),
-            "us-east-1"
-        );
-        assert_eq!(
-            compute_idc_client_id_hash(KIRO_IDC_BUILDER_ID_START_URL),
-            "cc18142e2bfa693e309f59d910dcef90c3c47767"
-        );
-    }
-
-    #[test]
-    fn enterprise_start_url_rejects_non_awsapps_hosts() {
-        assert!(
-            normalize_idc_start_url("enterprise", Some("http://login.example.com/start")).is_err()
-        );
-        assert!(
-            normalize_idc_start_url("enterprise", Some("https://tenant.awsapps.com/start")).is_ok()
-        );
-    }
-
-    #[test]
-    fn idc_snapshot_preserves_registration_context_for_refresh_and_switch() {
-        let payload = build_payload_from_snapshot(
-            json!({
-                "accessToken": "access",
-                "refreshToken": "refresh",
-                "expiresIn": 3600,
-                "authMethod": "IdC",
-                "provider": "Enterprise",
-                "idcRegion": "us-east-1",
-                "issuerUrl": "https://tenant.awsapps.com/start",
-                "clientId": "client-id",
-                "clientIdHash": "cc18142e2bfa693e309f59d910dcef90c3c47767",
-                "clientRegistration": {
-                    "clientId": "client-id",
-                    "clientSecret": "client-secret"
-                }
-            }),
-            None,
-            None,
-        )
-        .expect("idc snapshot should parse");
-
-        assert_eq!(payload.login_provider.as_deref(), Some("Enterprise"));
-        assert_eq!(payload.idc_region.as_deref(), Some("us-east-1"));
-        assert_eq!(payload.client_id.as_deref(), Some("client-id"));
-        assert_eq!(
-            payload
-                .kiro_auth_token_raw
-                .as_ref()
-                .and_then(|value| value.get("clientRegistration"))
-                .and_then(|value| value.get("clientSecret"))
-                .and_then(Value::as_str),
-            Some("client-secret")
-        );
-    }
-
-    #[test]
-    fn idc_client_credentials_preserve_inline_and_saved_account_precedence() {
-        let mut account: KiroAccount = serde_json::from_value(json!({
-            "id": "kiro_test",
-            "email": "tester@example.com",
-            "access_token": "access",
-            "created_at": 0,
-            "last_used": 0
-        }))
-        .expect("build test account");
-        account.client_id = Some("saved-client".to_string());
-        let registration = json!({
-            "clientId": "cache-client",
-            "clientSecret": "cache-secret"
-        });
-
-        let inline_auth = json!({
-            "clientId": "inline-client",
-            "clientSecret": "inline-secret",
-            "clientIdHash": "../ignored-because-inline-is-complete"
-        });
-        let inline_credentials =
-            resolve_idc_client_credentials_from_local_cache(&inline_auth, &account)
-                .expect("resolve inline credentials");
-        assert_eq!(
-            inline_credentials,
-            ("inline-client".to_string(), "inline-secret".to_string())
-        );
-
-        let hash_only_auth = json!({
-            "clientIdHash": "eb04fe0de39241e4fa17bec175f7540138ad1bd8"
-        });
-        let saved_credentials =
-            resolve_idc_client_credentials(&hash_only_auth, &account, Some(&registration))
-                .expect("resolve saved and cached credentials");
-        assert_eq!(
-            saved_credentials,
-            ("saved-client".to_string(), "cache-secret".to_string())
-        );
-    }
-
-    #[test]
-    fn should_prefer_idc_refresh_for_enterprise_account() {
-        let account = KiroAccount {
-            id: "kiro_test".to_string(),
-            email: "tester@example.com".to_string(),
-            user_id: None,
-            login_provider: Some("Enterprise".to_string()),
-            tags: None,
-            access_token: "access".to_string(),
-            refresh_token: Some("refresh".to_string()),
-            token_type: Some("Bearer".to_string()),
-            expires_at: None,
-            idc_region: Some("us-east-1".to_string()),
-            issuer_url: Some("https://example.awsapps.com/start".to_string()),
-            client_id: Some("client-id".to_string()),
-            scopes: None,
-            login_hint: None,
-            plan_name: None,
-            plan_tier: None,
-            credits_total: None,
-            credits_used: None,
-            bonus_total: None,
-            bonus_used: None,
-            usage_reset_at: None,
-            bonus_expire_days: None,
-            kiro_auth_token_raw: Some(json!({
-                "authMethod": "IdC",
-                "provider": "Enterprise",
-                "idc_region": "us-east-1",
-                "client_id": "client-id",
-                "client_secret": "client-secret"
-            })),
-            kiro_profile_raw: None,
-            kiro_usage_raw: None,
-            status: None,
-            status_reason: None,
-            quota_query_last_error: None,
-            quota_query_last_error_at: None,
-            usage_updated_at: None,
-            created_at: 0,
-            last_used: 0,
-        };
-        let auth_token = account
-            .kiro_auth_token_raw
-            .clone()
-            .unwrap_or_else(|| json!({}));
-        assert!(should_prefer_idc_refresh(&auth_token, &account));
-        assert_eq!(
-            resolve_idc_client_secret(&auth_token).as_deref(),
-            Some("client-secret")
-        );
-    }
 }

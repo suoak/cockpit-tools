@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useDropdownPanelPlacement } from '../hooks/useDropdownPanelPlacement';
+import { useEscCloseTopmost } from '../hooks/useEscClose';
 import './AccountFilterDropdown.css';
 
 export interface SingleSelectFilterOption {
   value: string;
   label: string;
+  badge?: ReactNode;
 }
 
 interface SingleSelectFilterDropdownProps {
@@ -28,6 +30,11 @@ export function SingleSelectFilterDropdown({
 }: SingleSelectFilterDropdownProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  useEscCloseTopmost(open, () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  }, rootRef);
   const { panelPlacement, panelRef, scrollContainerStyle } = useDropdownPanelPlacement(
     rootRef,
     open,
@@ -65,6 +72,7 @@ export function SingleSelectFilterDropdown({
   return (
     <div className="tag-filter single-filter account-filter-surface" ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
         className={`tag-filter-btn single-filter-btn ${open ? 'active' : ''}`}
         onClick={() => {
@@ -79,6 +87,7 @@ export function SingleSelectFilterDropdown({
         <span className="single-filter-label" title={selectedOption?.label ?? placeholder ?? ''}>
           {selectedOption?.label ?? placeholder ?? ''}
         </span>
+        {selectedOption?.badge}
       </button>
       {open && (
         <div
@@ -95,10 +104,14 @@ export function SingleSelectFilterDropdown({
                   className={`tag-filter-option single-filter-option ${active ? 'selected' : ''}`}
                   onClick={() => {
                     onChange(option.value);
+                    if (panelRef.current?.contains(document.activeElement)) {
+                      triggerRef.current?.focus();
+                    }
                     setOpen(false);
                   }}
                 >
                   <span className="tag-filter-name">{option.label}</span>
+                  {option.badge}
                 </button>
               );
             })}

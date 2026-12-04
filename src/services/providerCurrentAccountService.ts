@@ -4,18 +4,20 @@ export type ProviderCurrentPlatform =
   | 'windsurf'
   | 'kiro'
   | 'cursor'
-  | 'gemini'
   | 'claude_desktop_account'
   | 'claude_code_account'
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
+  | 'qoder_cn'
   | 'trae'
   | 'trae_solo'
   | 'trae_cn'
   | 'trae_solo_cn'
   | 'workbuddy'
+  | 'workbuddy_ai'
   | 'github_copilot'
+  | 'minimaxcode'
   | 'zed';
 
 export async function getProviderCurrentAccountId(

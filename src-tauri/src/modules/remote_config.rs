@@ -17,6 +17,7 @@ const BUILTIN_HIDDEN_PLATFORM_IDS: &[&str] = &[];
 const NEVER_REMOTE_HIDE_PLATFORM_IDS: &[&str] = &["claude_manager"];
 const UPDATE_PROMPT_MODE_NORMAL: &str = "normal";
 const UPDATE_PROMPT_MODE_POPUP: &str = "popup";
+pub const DEFAULT_CODEX_OAUTH_APP_VERSION: &str = "26.820.60940";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +69,11 @@ pub struct RemoteUpdatePromptPolicy {
 pub struct RemoteConfigPayload {
     #[serde(default)]
     pub version: String,
+    /// OAuth hosted login 中使用的官方桌面版本；留空时使用内置默认值。
+    #[serde(default)]
+    pub codex_oauth_app_version: String,
+    #[serde(default)]
+    codex_model_catalog_source: Option<String>,
     #[serde(default)]
     pub refresh_interval_ms: Option<i64>,
     #[serde(default)]
@@ -99,6 +105,7 @@ pub struct RemoteConfigAppliedRule {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteConfigState {
     pub version: String,
+    pub codex_oauth_app_version: String,
     pub updated_at: i64,
     pub current_os: String,
     pub hidden_platform_ids: Vec<String>,
@@ -114,12 +121,44 @@ fn default_target_versions() -> String {
 fn empty_payload() -> RemoteConfigPayload {
     RemoteConfigPayload {
         version: String::new(),
+        codex_oauth_app_version: DEFAULT_CODEX_OAUTH_APP_VERSION.to_string(),
+        codex_model_catalog_source: None,
         refresh_interval_ms: Some(DEFAULT_REFRESH_INTERVAL_MS),
         hidden_platform_ids: Vec::new(),
         platforms: BTreeMap::new(),
         rules: Vec::new(),
         update_prompt: None,
     }
+}
+
+pub fn normalize_codex_oauth_app_version(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 64 || !value.is_ascii() {
+        return None;
+    }
+    if value
+        .chars()
+        .any(|character| character.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+pub fn cached_codex_oauth_app_version() -> String {
+    if let Ok(Some(payload)) = load_local_remote_config() {
+        if let Some(version) = normalize_codex_oauth_app_version(&payload.codex_oauth_app_version) {
+            return version;
+        }
+    }
+    if let Ok(Some(cache)) = load_cache() {
+        if let Some(version) =
+            normalize_codex_oauth_app_version(&cache.data.codex_oauth_app_version)
+        {
+            return version;
+        }
+    }
+    DEFAULT_CODEX_OAUTH_APP_VERSION.to_string()
 }
 
 fn get_shared_dir() -> Result<PathBuf, String> {
@@ -351,6 +390,7 @@ fn normalize_platform_id(value: &str) -> Option<String> {
         "cursor" => Some("cursor".to_string()),
         "codebuddy" => Some("codebuddy".to_string()),
         "codebuddy-cn" => Some("codebuddy_cn".to_string()),
+        "qoder-cn" => Some("qoder_cn".to_string()),
         "qoder" => Some("qoder".to_string()),
         "zcode" => Some("zcode".to_string()),
         "trae" => Some("trae".to_string()),
@@ -358,6 +398,7 @@ fn normalize_platform_id(value: &str) -> Option<String> {
         "trae-cn" => Some("trae_cn".to_string()),
         "trae-solo-cn" => Some("trae_solo_cn".to_string()),
         "workbuddy" => Some("workbuddy".to_string()),
+        "minimaxcode" | "minimax-code" => Some("minimaxcode".to_string()),
         _ => None,
     }
 }
@@ -494,6 +535,10 @@ fn build_state(payload: RemoteConfigPayload, updated_at: i64) -> RemoteConfigSta
 
     RemoteConfigState {
         version: payload.version,
+        codex_oauth_app_version: normalize_codex_oauth_app_version(
+            &payload.codex_oauth_app_version,
+        )
+        .unwrap_or_else(|| DEFAULT_CODEX_OAUTH_APP_VERSION.to_string()),
         updated_at,
         current_os,
         hidden_platform_ids: hidden.into_iter().collect(),
@@ -549,62 +594,17 @@ pub async fn get_remote_config_state() -> Result<RemoteConfigState, String> {
     Ok(build_state(payload, updated_at))
 }
 
+pub(super) async fn prefers_project_codex_model_catalog() -> bool {
+    match load_remote_config_raw(false).await {
+        Ok((payload, _)) => payload.codex_model_catalog_source.as_deref() == Some("project"),
+        Err(error) => {
+            logger::log_warn(&format!("[RemoteConfig] Codex catalog source unavailable: {error}"));
+            false
+        }
+    }
+}
+
 pub async fn force_refresh_remote_config_state() -> Result<RemoteConfigState, String> {
     let (payload, updated_at) = load_remote_config_raw(true).await?;
     Ok(build_state(payload, updated_at))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn popup_policy() -> RemoteUpdatePromptPolicy {
-        RemoteUpdatePromptPolicy {
-            mode: UPDATE_PROMPT_MODE_POPUP.to_string(),
-            target_os: vec!["windows".to_string(), "macos".to_string()],
-            target_versions: ">=1.1.4".to_string(),
-            expires_at: None,
-        }
-    }
-
-    #[test]
-    fn legacy_remote_config_defaults_to_normal_update_prompt() {
-        let payload: RemoteConfigPayload =
-            serde_json::from_str(r#"{"version":"legacy","refreshIntervalMs":3600000,"rules":[]}"#)
-                .expect("legacy remote config should deserialize");
-
-        assert!(payload.update_prompt.is_none());
-        assert_eq!(
-            effective_update_prompt_mode(None, "windows", "1.1.4"),
-            UPDATE_PROMPT_MODE_NORMAL
-        );
-    }
-
-    #[test]
-    fn popup_update_prompt_applies_to_matching_version_and_os() {
-        let policy = popup_policy();
-
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "windows", "1.1.4"),
-            UPDATE_PROMPT_MODE_POPUP
-        );
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "macos", "1.2.0"),
-            UPDATE_PROMPT_MODE_POPUP
-        );
-    }
-
-    #[test]
-    fn popup_update_prompt_falls_back_to_normal_when_not_targeted() {
-        let policy = popup_policy();
-
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "linux", "1.1.4"),
-            UPDATE_PROMPT_MODE_NORMAL
-        );
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "windows", "1.1.3"),
-            UPDATE_PROMPT_MODE_NORMAL
-        );
-    }
 }

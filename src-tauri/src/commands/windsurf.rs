@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 
-use crate::models::windsurf::{WindsurfAccount, WindsurfOAuthStartResponse};
+use crate::models::windsurf::WindsurfAccount;
 use crate::modules::{logger, windsurf_account, windsurf_oauth};
 
 #[derive(Debug, Deserialize)]
@@ -28,20 +28,6 @@ pub struct WindsurfPasswordBatchResult {
     pub failures: Vec<WindsurfPasswordCredentialFailure>,
 }
 
-async fn refresh_windsurf_account_after_login(account: WindsurfAccount) -> WindsurfAccount {
-    let account_id = account.id.clone();
-    match windsurf_account::refresh_account_token(&account_id).await {
-        Ok(refreshed) => refreshed,
-        Err(e) => {
-            logger::log_warn(&format!(
-                "[Windsurf OAuth] 登录后自动刷新失败: account_id={}, error={}",
-                account_id, e
-            ));
-            account
-        }
-    }
-}
-
 async fn add_windsurf_account_from_password(
     email: &str,
     password: &str,
@@ -51,8 +37,10 @@ async fn add_windsurf_account_from_password(
 }
 
 #[tauri::command]
-pub fn list_windsurf_accounts() -> Result<Vec<WindsurfAccount>, String> {
-    windsurf_account::list_accounts_checked()
+pub async fn list_windsurf_accounts() -> Result<Vec<WindsurfAccount>, String> {
+    tauri::async_runtime::spawn_blocking(windsurf_account::list_accounts_checked)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -165,46 +153,16 @@ pub async fn refresh_all_windsurf_tokens(app: AppHandle) -> Result<i32, String> 
 }
 
 #[tauri::command]
-pub async fn windsurf_oauth_login_start() -> Result<WindsurfOAuthStartResponse, String> {
-    logger::log_info("Windsurf OAuth start 命令触发");
-    windsurf_oauth::start_login().await
-}
-
-#[tauri::command]
-pub async fn windsurf_oauth_login_complete(
+pub async fn add_windsurf_account_with_devin_code(
     app: AppHandle,
-    login_id: String,
-) -> Result<WindsurfAccount, String> {
-    logger::log_info(&format!(
-        "Windsurf OAuth complete 命令触发: login_id={}",
-        login_id
-    ));
-    let payload = windsurf_oauth::complete_login(&login_id).await?;
-    let account = windsurf_account::upsert_account(payload)?;
-    let account = refresh_windsurf_account_after_login(account).await;
-    logger::log_info(&format!(
-        "Windsurf OAuth complete 成功: account_id={}, login={}",
-        account.id, account.github_login
-    ));
-    let _ = crate::modules::tray::update_tray_menu(&app);
-    Ok(account)
-}
-
-#[tauri::command]
-pub fn windsurf_oauth_login_cancel(login_id: Option<String>) -> Result<(), String> {
-    logger::log_info(&format!(
-        "Windsurf OAuth cancel 命令触发: login_id={}",
-        login_id.as_deref().unwrap_or("<none>")
-    ));
-    windsurf_oauth::cancel_login(login_id.as_deref())
-}
-
-#[tauri::command]
-pub fn windsurf_oauth_submit_callback_url(
-    login_id: String,
-    callback_url: String,
+    code: String,
 ) -> Result<(), String> {
-    windsurf_oauth::submit_callback_url(login_id.as_str(), callback_url.as_str())
+    let payload = windsurf_oauth::build_payload_from_devin_code(&code).await?;
+    tauri::async_runtime::spawn_blocking(move || windsurf_account::upsert_account(payload))
+        .await
+        .map_err(|error| error.to_string())??;
+    let _ = crate::modules::tray::update_tray_menu(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -333,6 +291,14 @@ pub async fn inject_windsurf_to_vscode(
     app: AppHandle,
     account_id: String,
 ) -> Result<String, String> {
+    switch_windsurf(app, account_id, false).await
+}
+
+pub(crate) async fn switch_windsurf(
+    app: AppHandle,
+    account_id: String,
+    require_binding: bool,
+) -> Result<String, String> {
     let started_at = Instant::now();
     logger::log_info(&format!(
         "[Windsurf Switch] 开始切换账号: account_id={}",
@@ -351,12 +317,11 @@ pub async fn inject_windsurf_to_vscode(
         None,
         Some(false),
     ) {
+        if require_binding {
+            return Err(e);
+        }
         logger::log_warn(&format!("更新 Windsurf 默认实例绑定账号失败: {}", e));
     }
-    crate::modules::provider_current_state::set_current_account_id(
-        "windsurf",
-        Some(account_id.as_str()),
-    )?;
 
     let launch_warning = match crate::commands::windsurf_instance::windsurf_start_instance(
         "__default__".to_string(),
@@ -379,6 +344,12 @@ pub async fn inject_windsurf_to_vscode(
             }
         }
     };
+
+
+    crate::modules::provider_current_state::set_current_account_id(
+        "windsurf",
+        Some(account_id.as_str()),
+    )?;
 
     if let Some(err) = launch_warning {
         let _ = crate::modules::tray::update_tray_menu(&app);

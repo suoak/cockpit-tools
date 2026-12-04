@@ -72,12 +72,15 @@ const IMPORT_TARGET_PAGES: ReadonlySet<Page> = new Set<Page>([
   'codebuddy',
   'codebuddy-cn',
   'qoder',
+  'qoder-cn',
   'zcode',
+  't3code',
   'trae',
   'trae-solo',
   'trae-cn',
   'trae-solo-cn',
   'workbuddy',
+  'minimaxcode',
   'zed',
 ]);
 
@@ -99,7 +102,11 @@ const PROVIDER_ALIAS_MAP: Record<string, PlatformId> = {
   codebuddy_cn: 'codebuddy_cn',
   codebuddycn: 'codebuddy_cn',
   qoder: 'qoder',
+  qoder_cn: 'qoder_cn',
+  qodercn: 'qoder_cn',
   zcode: 'zcode',
+  t3code: 't3code',
+  t3: 't3code',
   trae: 'trae',
   trae_solo: 'trae_solo',
   traesolo: 'trae_solo',
@@ -108,6 +115,7 @@ const PROVIDER_ALIAS_MAP: Record<string, PlatformId> = {
   trae_solo_cn: 'trae_solo_cn',
   traesolocn: 'trae_solo_cn',
   workbuddy: 'workbuddy',
+  minimaxcode: 'minimaxcode',
 };
 
 let pendingExternalProviderImport: ExternalProviderImportPayload | null = null;

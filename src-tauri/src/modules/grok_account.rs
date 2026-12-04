@@ -1,11 +1,10 @@
 use crate::models::grok::{
-    GrokAccount, GrokAccountIndex, GrokAccountView, GrokAuthMode, GrokOAuthCompletePayload,
-    GrokProductUsage, GrokQuota,
+    GrokAccount, GrokAccountIndex, GrokAccountView, GrokAuthMode, GrokOAuthCompletePayload, GrokQuota,
 };
-use crate::modules::{account, atomic_write, config, grok_oauth, logger, provider_current_state};
+use crate::modules::{account, config, grok_oauth, i18n, logger, provider_current_state};
 use chrono::{DateTime, Utc};
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -14,6 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use toml_edit::{table, value, Document};
 use uuid::Uuid;
+
+#[path = "grok_account_quota.rs"]
+mod quota;
+use quota::{quota_from_payload, user_payload, user_subscription};
 
 const INDEX_FILE: &str = "grok_accounts.json";
 const ACCOUNTS_DIR: &str = "grok_accounts";
@@ -26,7 +29,6 @@ const BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=cre
 const CLI_USER_URL: &str = "https://cli-chat-proxy.grok.com/v1/user?include=subscription";
 const SUBSCRIPTIONS_URL: &str = "https://grok.com/rest/subscriptions";
 const TASK_USAGE_URL: &str = "https://grok.com/rest/tasks/usage";
-const FALLBACK_GROK_CLIENT_VERSION: &str = "0.2.93";
 /// billing / user / task_usage 传输层瞬时失败（SSL EOF、断连、超时）重试次数
 const TRANSPORT_MAX_ATTEMPTS: usize = 3;
 const FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -298,41 +300,16 @@ fn load_index() -> Result<GrokAccountIndex, String> {
 }
 
 fn load_index_from_paths(path: &Path, details_dir: &Path) -> Result<GrokAccountIndex, String> {
-    if !path.exists() {
-        return Ok(GrokAccountIndex::default());
-    }
-    let content =
-        fs::read_to_string(&path).map_err(|error| format!("读取 Grok 账号索引失败: {}", error))?;
-    if content.trim().is_empty() {
-        return Ok(GrokAccountIndex::default());
-    }
-    match atomic_write::parse_json_with_auto_restore(&path, &content) {
-        Ok(index) => {
-            set_mode(path, 0o600)?;
-            Ok(index)
-        }
-        Err(error) => {
-            logger::log_warn(&format!(
-                "[Grok Account] 索引损坏，按账号详情重建: path={}, error={}",
-                path.display(),
-                error
-            ));
-            let _ = atomic_write::quarantine_file(&path, "invalid-json");
-            let index = rebuild_index_from_details_at(details_dir)?;
-            save_index_at(path, &index)?;
-            Ok(index)
-        }
+    use crate::modules::antigravity_account_index_store::IndexRead;
+    match crate::modules::provider_account_index::load(path, crate::modules::provider_index_maintenance::schedule)? {
+        IndexRead::Active(index) => Ok(index),
+        IndexRead::Legacy(index) if !index.accounts.is_empty() => Ok(index),
+        _ => rebuild_index_from_details_at(details_dir),
     }
 }
 
 fn save_index(index: &GrokAccountIndex) -> Result<(), String> {
-    save_index_at(&index_path()?, index)
-}
-
-fn save_index_at(path: &Path, index: &GrokAccountIndex) -> Result<(), String> {
-    let content = serde_json::to_string_pretty(index)
-        .map_err(|error| format!("序列化 Grok 账号索引失败: {}", error))?;
-    write_secret_atomic(path, &content)
+    crate::modules::provider_account_index::save(&index_path()?, index)
 }
 
 pub fn load_account(account_id: &str) -> Option<GrokAccount> {
@@ -461,35 +438,21 @@ fn save_account_locked(account: &GrokAccount) -> Result<(), String> {
 
 pub fn list_accounts_checked() -> Result<Vec<GrokAccountView>, String> {
     let index = load_index()?;
+    let root = data_dir()?;
     let mut accounts = Vec::new();
-    let mut repaired = false;
+    let started = Instant::now();
     for summary in index.accounts {
-        if let Some(account) = load_account(&summary.id) {
-            // A previous local test run could persist its fixed fixture into the real
-            // data directory. Remove only the complete fixture fingerprint, never by
-            // email alone, so a real account cannot be mistaken for test data.
-            if is_known_test_fixture(&account) {
-                match remove_account(&account.id) {
-                    Ok(()) => {
-                        repaired = true;
-                        logger::log_warn(
-                            "[Grok Account] 已清理历史测试夹具账号: account_id=account-1",
-                        );
-                        continue;
-                    }
-                    Err(error) => logger::log_warn(&format!(
-                        "[Grok Account] 清理历史测试夹具账号失败: account_id={}, error={}",
-                        account.id, error
-                    )),
-                }
-            }
-            accounts.push(GrokAccountView::from(&account));
-        } else {
-            repaired = true;
+        if started.elapsed() > Duration::from_secs(10) {
+            return Err("读取 Grok 账号超时，请重试；原数据未修改".to_string());
         }
-    }
-    if repaired {
-        rebuild_index()?;
+        let id = normalize_id(&summary.id)?;
+        let path = root.join(ACCOUNTS_DIR).join(format!("{}.json", id));
+        let account = read_account_for_index(&path, &root)?;
+        // Historical fixtures are filtered only. Listing is not authorized to
+        // delete profiles, unbind instances or rewrite the user's account index.
+        if !is_known_test_fixture(&account) {
+            accounts.push(GrokAccountView::from(&account));
+        }
     }
     accounts.sort_by(|left, right| right.created_at.cmp(&left.created_at));
     Ok(accounts)
@@ -507,31 +470,62 @@ fn is_known_test_fixture(account: &GrokAccount) -> bool {
         && account.last_used == 1
 }
 
-fn rebuild_index() -> Result<(), String> {
-    let index = rebuild_index_from_details()?;
-    save_index(&index)
-}
-
-fn rebuild_index_from_details() -> Result<GrokAccountIndex, String> {
-    rebuild_index_from_details_at(&accounts_dir()?)
+fn read_account_for_index(path: &Path, root: &Path) -> Result<GrokAccount, String> {
+    let key = root.join("secure-account-storage.key");
+    let read = |source: &Path| {
+        crate::modules::secure_account_storage::read_account_file_readonly::<GrokAccount>(
+            source, &key,
+        )
+    };
+    let account = read(path).or_else(|error| {
+        read(&path.with_extension("json.bak")).map_err(|_| {
+            format!(
+                "读取 Grok 账号失败({}): {}；原数据未修改",
+                path.display(),
+                error
+            )
+        })
+    })?;
+    if path.file_stem().and_then(|value| value.to_str()) != Some(account.id.as_str()) {
+        return Err(format!(
+            "Grok 账号详情 ID 与文件名不一致: {}",
+            path.display()
+        ));
+    }
+    Ok(account)
 }
 
 fn rebuild_index_from_details_at(details_dir: &Path) -> Result<GrokAccountIndex, String> {
-    ensure_secret_dir(details_dir)?;
-    let mut index = GrokAccountIndex::default();
-    for entry in
-        fs::read_dir(details_dir).map_err(|error| format!("扫描 Grok 账号目录失败: {}", error))?
-    {
+    let mut index = GrokAccountIndex {
+        version: "1.0".into(),
+        accounts: Vec::new(),
+        storage_revision: Default::default(),
+    };
+    let entries = match fs::read_dir(details_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(index),
+        Err(error) => return Err(format!("扫描 Grok 账号目录失败: {}", error)),
+    };
+    let root = details_dir.parent().ok_or("无法定位 Grok 数据目录")?;
+    let started = Instant::now();
+    for entry in entries {
+        if started.elapsed() > Duration::from_secs(10) {
+            return Err("恢复 Grok 账号索引超时，请重试；原数据未修改".into());
+        }
         let entry = entry.map_err(|error| format!("读取 Grok 账号目录项失败: {}", error))?;
-        if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(content) = fs::read_to_string(entry.path()) {
-            if let Ok(account) = serde_json::from_str::<GrokAccount>(&content) {
-                index.accounts.push(account.summary());
-            }
+        // Shared decryption, no automatic writes/rotation. Any unreadable
+        // account aborts recovery instead of silently dropping part of the pool.
+        let account = read_account_for_index(&path, root)?;
+        if !is_known_test_fixture(&account) {
+            index.accounts.push(account.summary());
         }
+        std::thread::yield_now();
     }
+    index.accounts.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(index)
 }
 
@@ -568,9 +562,17 @@ fn official_auth_object(account: &GrokAccount) -> Value {
         "profile_image_asset_id",
         account.profile_image_asset_id.as_deref(),
     );
+    let retention = account
+        .coding_data_retention_opt_out
+        .or_else(|| {
+            object
+                .get("coding_data_retention_opt_out")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true);
     object.insert(
         "coding_data_retention_opt_out".to_string(),
-        Value::Bool(account.coding_data_retention_opt_out.unwrap_or(false)),
+        Value::Bool(retention),
     );
     object.insert(
         "oidc_issuer".to_string(),
@@ -838,6 +840,7 @@ fn write_api_key_profile_config(account: &GrokAccount, profile_dir: &Path) -> Re
         return Ok(());
     };
     let config_path = profile_dir.join(CONFIG_FILE);
+    let _lock = acquire_secret_lock(&config_path)?;
     let mut document = if config_path.exists() {
         fs::read_to_string(&config_path)
             .map_err(|error| format!("读取 Grok CLI 配置失败: {}", error))?
@@ -846,30 +849,28 @@ fn write_api_key_profile_config(account: &GrokAccount, profile_dir: &Path) -> Re
     } else {
         Document::new()
     };
-    if !document
-        .as_table()
-        .get("models")
-        .is_some_and(toml_edit::Item::is_table)
-    {
-        document["models"] = table();
+    for section in ["models", "model"] {
+        if !document
+            .as_table()
+            .get(section)
+            .is_some_and(toml_edit::Item::is_table_like)
+        {
+            document[section] = table();
+        }
     }
     document["models"]["default"] = value(COCKPIT_API_MODEL_PROFILE);
-    if !document
-        .as_table()
-        .get("model")
-        .is_some_and(toml_edit::Item::is_table)
-    {
-        document["model"] = table();
-    }
-    document["model"][COCKPIT_API_MODEL_PROFILE] = table();
-    let model_config = &mut document["model"][COCKPIT_API_MODEL_PROFILE];
+    let mut model_config = table();
     model_config["model"] = value(model);
     model_config["base_url"] = value(base_url);
     model_config["name"] = value(model);
     // Keep the secret out of config.toml. The launcher injects XAI_API_KEY only
     // into the selected account process, and Grok resolves it through env_key.
     model_config["env_key"] = value("XAI_API_KEY");
-    write_secret_atomic(&config_path, &document.to_string())
+    document["model"]
+        .as_table_like_mut()
+        .expect("Grok model table was initialized")
+        .insert(COCKPIT_API_MODEL_PROFILE, model_config);
+    write_secret_atomic_locked(&config_path, &document.to_string())
 }
 
 fn write_account_to_official_auth_path(
@@ -1697,223 +1698,6 @@ pub fn update_working_dir(
     Ok(GrokAccountView::from(&account))
 }
 
-fn number(value: Option<&Value>) -> Option<f64> {
-    match value {
-        Some(Value::Number(value)) => value.as_f64(),
-        Some(Value::String(value)) => value.parse().ok(),
-        Some(Value::Object(value)) => value.get("val").and_then(|item| number(Some(item))),
-        _ => None,
-    }
-}
-
-fn raw_string(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .and_then(|value| normalize_text(Some(value)))
-}
-
-fn active_subscription(value: &Value) -> Option<&Value> {
-    value
-        .get("subscriptions")
-        .and_then(Value::as_array)
-        .and_then(|items| {
-            items
-                .iter()
-                .find(|item| {
-                    matches!(
-                        item.get("status").and_then(Value::as_str),
-                        Some("SUBSCRIPTION_STATUS_ACTIVE" | "SubscriptionStatusActive")
-                    )
-                })
-                .or_else(|| items.first())
-        })
-}
-
-fn user_payload(value: &Value) -> &Value {
-    value
-        .get("user")
-        .filter(|item| item.is_object())
-        .unwrap_or(value)
-}
-
-fn user_subscription(value: &Value) -> Option<&Value> {
-    let user = user_payload(value);
-    user.get("subscription")
-        .filter(|item| item.is_object())
-        .or_else(|| active_subscription(user))
-}
-
-fn nested_number(value: &Value, key: &str) -> Option<f64> {
-    match value {
-        Value::Object(object) => object
-            .get(key)
-            .and_then(|item| number(Some(item)))
-            .or_else(|| object.values().find_map(|item| nested_number(item, key))),
-        Value::Array(items) => items.iter().find_map(|item| nested_number(item, key)),
-        _ => None,
-    }
-}
-
-fn credit_bag_amounts(value: &Value) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
-    if let Some(items) = value.as_array() {
-        return items.iter().find_map(credit_bag_amounts);
-    }
-    let object = value.as_object()?;
-    let total = number(
-        object
-            .get("total")
-            .or_else(|| object.get("limit"))
-            .or_else(|| object.get("cap"))
-            .or_else(|| object.get("allocation"))
-            .or_else(|| object.get("amount")),
-    );
-    let used = number(
-        object
-            .get("used")
-            .or_else(|| object.get("spent"))
-            .or_else(|| object.get("consumed"))
-            .or_else(|| object.get("usage")),
-    );
-    let remaining = number(
-        object
-            .get("remaining")
-            .or_else(|| object.get("balance"))
-            .or_else(|| object.get("left")),
-    );
-    if total.is_none() && used.is_none() && remaining.is_none() {
-        return object
-            .get("bags")
-            .or_else(|| object.get("items"))
-            .and_then(credit_bag_amounts);
-    }
-    let resolved_used = used.or_else(|| match (total, remaining) {
-        (Some(total), Some(remaining)) => Some((total - remaining).max(0.0)),
-        _ => None,
-    });
-    let resolved_remaining = remaining.or_else(|| match (total, resolved_used) {
-        (Some(total), Some(used)) => Some((total - used).max(0.0)),
-        _ => None,
-    });
-    Some((resolved_used, total, resolved_remaining))
-}
-
-fn credit_bag_usage_percent(value: &Value) -> Option<f64> {
-    let (used, total, _) = credit_bag_amounts(value)?;
-    if let Some(total) = total.filter(|value| value.is_finite() && *value > 0.0) {
-        let used = used.filter(|value| value.is_finite())?;
-        return Some(((used.max(0.0) / total) * 100.0).clamp(0.0, 100.0));
-    }
-    None
-}
-
-fn credit_usage_sources<'a>(billing: &'a Value, config: &'a Value) -> [Option<&'a Value>; 8] {
-    [
-        billing.get("credits"),
-        billing.get("creditBalance"),
-        billing.get("usage"),
-        config.get("credits"),
-        config.get("includedCredits"),
-        config.get("subscriptionCredits"),
-        config.get("weeklyCredits"),
-        config.get("sharedPool"),
-    ]
-}
-
-fn credit_usage_percent(billing: &Value, config: &Value) -> Option<f64> {
-    credit_usage_sources(billing, config)
-        .into_iter()
-        .flatten()
-        .find_map(credit_bag_usage_percent)
-}
-
-fn credit_usage_amounts(billing: &Value, config: &Value) -> (Option<f64>, Option<f64>) {
-    credit_usage_sources(billing, config)
-        .into_iter()
-        .flatten()
-        .find_map(|value| {
-            let (used, total, _) = credit_bag_amounts(value)?;
-            if used.is_some() || total.is_some() {
-                Some((used, total))
-            } else {
-                None
-            }
-        })
-        .unwrap_or((None, None))
-}
-
-fn product_usage_from_value(item: &Value) -> Option<GrokProductUsage> {
-    let product = raw_string(item.get("product"))
-        .or_else(|| raw_string(item.get("name")))
-        .or_else(|| raw_string(item.get("productName")))?;
-    let (used, total, remaining) = credit_bag_amounts(item).unwrap_or((None, None, None));
-    let usage_percent = number(item.get("usagePercent"))
-        .or_else(|| number(item.get("usedPercent")))
-        .or_else(|| match (used, total) {
-            (Some(used), Some(total)) if total > 0.0 => {
-                Some(((used.max(0.0) / total) * 100.0).clamp(0.0, 100.0))
-            }
-            _ => None,
-        });
-    Some(GrokProductUsage {
-        product,
-        usage_percent,
-        used,
-        total,
-        remaining,
-    })
-}
-
-fn quota_from_payload(
-    billing: &Value,
-    subscriptions: Option<&Value>,
-    cli_user: Option<&Value>,
-    task_usage: Option<&Value>,
-) -> GrokQuota {
-    let config = billing.get("config").unwrap_or(billing);
-    let period = config.get("currentPeriod").unwrap_or(&Value::Null);
-    let subscription = cli_user
-        .and_then(user_subscription)
-        .or_else(|| subscriptions.and_then(active_subscription))
-        .or_else(|| active_subscription(config));
-    let subscription_tier = raw_string(config.get("subscription_tier"))
-        .or_else(|| raw_string(config.get("subscriptionTier")))
-        .or_else(|| subscription.and_then(|item| raw_string(item.get("tier"))))
-        .or_else(|| {
-            cli_user.and_then(|value| {
-                let user = user_payload(value);
-                raw_string(user.get("subscriptionTier"))
-                    .or_else(|| raw_string(user.get("subscription_tier")))
-            })
-        });
-    let products = config
-        .get("productUsage")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(product_usage_from_value).collect())
-        .unwrap_or_default();
-    let (weekly_used, weekly_total) = credit_usage_amounts(billing, config);
-    GrokQuota {
-        period_type: raw_string(period.get("type")),
-        period_start: raw_string(period.get("start"))
-            .or_else(|| raw_string(config.get("billingPeriodStart"))),
-        period_end: raw_string(period.get("end"))
-            .or_else(|| raw_string(config.get("billingPeriodEnd"))),
-        weekly_limit_percent: number(config.get("creditUsagePercent"))
-            .or_else(|| credit_usage_percent(billing, config)),
-        weekly_used,
-        weekly_total,
-        on_demand_used: number(config.get("onDemandUsed")),
-        on_demand_cap: number(config.get("onDemandCap")),
-        prepaid_balance: number(config.get("prepaidBalance")),
-        frequent_usage: task_usage.and_then(|value| nested_number(value, "frequentUsage")),
-        frequent_limit: task_usage.and_then(|value| nested_number(value, "frequentLimit")),
-        occasional_usage: task_usage.and_then(|value| nested_number(value, "occasionalUsage")),
-        occasional_limit: task_usage.and_then(|value| nested_number(value, "occasionalLimit")),
-        subscription_tier,
-        subscription_status: subscription.and_then(|item| raw_string(item.get("status"))),
-        products,
-    }
-}
-
 fn cli_proxy_get(
     client: &reqwest::Client,
     url: &str,
@@ -1982,7 +1766,7 @@ async fn cli_user_for(
 }
 
 async fn subscriptions_for(account: &GrokAccount, client_version: &str) -> Option<Value> {
-    let client = reqwest::Client::builder()
+    let client = crate::utils::http::account_proxy_builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -2012,7 +1796,7 @@ async fn subscriptions_for(account: &GrokAccount, client_version: &str) -> Optio
 }
 
 async fn task_usage_for(account: &GrokAccount) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::utils::http::account_proxy_builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -2338,18 +2122,55 @@ fn adopt_live_tokens_from_account_home(account: &mut GrokAccount) -> Result<bool
     adopt_best_live_credentials(account)
 }
 
-async fn refresh_credentials(account: &mut GrokAccount, force: bool) -> Result<(), String> {
+async fn refresh_credentials_for_injection(account: &mut GrokAccount) -> Result<(), String> {
+    refresh_credentials_with_exchange(
+        account,
+        false,
+        ACCESS_REFRESH_LEAD_SECS,
+        |token, endpoint, client_id| {
+            Box::pin(grok_oauth::refresh_token(token, endpoint, client_id))
+        },
+    )
+    .await
+}
+
+type GrokTokenExchange =
+    for<'a> fn(
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+    )
+        -> futures::future::BoxFuture<'a, Result<grok_oauth::GrokTokenResponse, String>>;
+
+type GrokQuotaQuery =
+    for<'a> fn(&'a mut GrokAccount) -> futures::future::BoxFuture<'a, Result<(), String>>;
+
+fn persist_refreshed_credentials(
+    account: &GrokAccount,
+    previous_access_token: &str,
+) -> Result<(), String> {
+    // There must be no await between receiving a rotating token and this durable checkpoint.
+    // Quota requests are optional and may be cancelled independently; retain their existing cache.
+    save_refreshed_account(account, previous_access_token)?;
+    crate::modules::codex_local_access::sync_grok_upstream_auth_files_in_background(
+        account.id.clone(),
+    );
+    Ok(())
+}
+
+async fn refresh_credentials_with_exchange(
+    account: &mut GrokAccount,
+    force: bool,
+    refresh_lead: i64,
+    exchange: GrokTokenExchange,
+) -> Result<(), String> {
     // 先在多源中找同账号「最新可用」凭据（官方 CLI / 受管 home / 库可能已轮换 RT）
     let _ = adopt_best_live_credentials(account);
     let now = now_ts();
-    // 已有仍可用的 access：查额度/注入优先直接用，避免与官方抢刷 RT
-    if !force && access_still_usable(account.expires_at, now) {
-        return Ok(());
-    }
     let should_refresh = force
         || account
             .expires_at
-            .map(|expires_at| expires_at <= now + ACCESS_REFRESH_LEAD_SECS)
+            .map(|expires_at| expires_at <= now + refresh_lead)
             .unwrap_or(true);
     if !should_refresh {
         return Ok(());
@@ -2358,48 +2179,72 @@ async fn refresh_credentials(account: &mut GrokAccount, force: bool) -> Result<(
         .refresh_token
         .clone()
         .ok_or_else(|| "Grok refresh_token 为空，请重新授权".to_string())?;
-    match grok_oauth::refresh_token(
+    let mut result = exchange(
         &refresh_token,
         account.token_endpoint.as_deref(),
         account.oidc_client_id.as_deref(),
     )
-    .await
-    {
+    .await;
+    let may_have_rotated = result.as_ref().is_err_and(|error| {
+        let normalized = error.to_ascii_lowercase();
+        normalized.contains("invalid_grant") || normalized.contains("401")
+    });
+    if may_have_rotated && adopt_best_live_credentials(account).unwrap_or(false) {
+        if !force && access_still_usable(account.expires_at, now_ts()) {
+            return Ok(());
+        }
+        if let Some(rotated) = account
+            .refresh_token
+            .as_ref()
+            .filter(|token| *token != &refresh_token)
+        {
+            result = exchange(
+                rotated,
+                account.token_endpoint.as_deref(),
+                account.oidc_client_id.as_deref(),
+            )
+            .await;
+        }
+    }
+
+    match result {
         Ok(token) => {
             apply_refreshed_token(account, token);
             Ok(())
         }
-        Err(error) => {
-            // invalid_grant：其它源可能已轮换 RT，再收割一次同账号最新凭据后重试
-            let normalized = error.to_ascii_lowercase();
-            if normalized.contains("invalid_grant") || normalized.contains("401") {
-                let previous_rt = refresh_token.clone();
-                if adopt_best_live_credentials(account).unwrap_or(false) {
-                    if let Some(rotated) = account.refresh_token.clone() {
-                        if rotated != previous_rt {
-                            // 若新 adopt 的 access 已可用，不必再 refresh
-                            if !force && access_still_usable(account.expires_at, now_ts()) {
-                                return Ok(());
-                            }
-                            let token = grok_oauth::refresh_token(
-                                &rotated,
-                                account.token_endpoint.as_deref(),
-                                account.oidc_client_id.as_deref(),
-                            )
-                            .await?;
-                            apply_refreshed_token(account, token);
-                            return Ok(());
-                        }
-                    }
-                    // RT 未变但 access 已更新且可用
-                    if !force && access_still_usable(account.expires_at, now_ts()) {
-                        return Ok(());
-                    }
-                }
-            }
-            Err(error)
+        Err(error) if !force && can_reuse_grok_access_token(account, &error, now_ts()) => {
+            logger::log_warn(&format!(
+                "[Grok Account] 提前续期暂时失败，继续使用仍有效的 access_token: account_id={}, error={}",
+                account.id, error
+            ));
+            Ok(())
         }
+        Err(error) => Err(error),
     }
+}
+
+fn can_reuse_grok_access_token(account: &GrokAccount, error: &str, now: i64) -> bool {
+    account.status.as_deref() != Some("reauth_required")
+        && !account.access_token.trim().is_empty()
+        && account.expires_at.is_some_and(|expiry| expiry > now + 30)
+        && is_transient_grok_refresh_error(error)
+}
+
+fn is_transient_grok_refresh_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if let Some(code) = lower.strip_prefix("刷新 grok token 失败: ") {
+        let code = code.split_whitespace().next().unwrap_or_default();
+        return matches!(
+            code,
+            "temporarily_unavailable" | "server_error" | "slow_down"
+        ) || code
+            .parse()
+            .ok()
+            .is_some_and(super::oauth::is_transient_http_status);
+    }
+    lower.starts_with("刷新 grok token 失败（")
+        || (lower.starts_with("读取 grok token 刷新响应失败:")
+            && super::oauth::is_transient_network_message(&lower))
 }
 
 fn apply_refreshed_token(account: &mut GrokAccount, token: grok_oauth::GrokTokenResponse) {
@@ -2425,15 +2270,18 @@ fn apply_refreshed_token(account: &mut GrokAccount, token: grok_oauth::GrokToken
     account.auth_raw = Some(official_auth_object(account));
 }
 
+pub(crate) fn quota_client_version(detected_version: Option<String>) -> String {
+    crate::modules::grok_client_version::resolve(detected_version.as_deref())
+}
+
 async fn query_quota(account: &mut GrokAccount) -> Result<(), String> {
-    let client_version = crate::commands::grok::detect_grok_client_version()
-        .await
-        .unwrap_or_else(|| FALLBACK_GROK_CLIENT_VERSION.to_string());
-    let client = reqwest::Client::builder()
+    let client_version = quota_client_version(None);
+    let client = crate::utils::http::account_proxy_builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| format!("创建 Grok 配额客户端失败: {}", error))?;
+    crate::modules::grok_client_version::refresh_in_background(client.clone());
     // billing 是主数据源：补上与 task_usage 相同的传输重试，降低 SSL EOF 等偶发失败
     let access_token = account.access_token.clone();
     let client_version_for_billing = client_version.clone();
@@ -2466,26 +2314,69 @@ async fn query_quota(account: &mut GrokAccount) -> Result<(), String> {
         subscriptions_for(account, &client_version).await
     };
     let task_usage_result = task_usage_for(account).await;
+    apply_quota_response(account, billing, subscriptions, cli_user, task_usage_result)
+}
+
+fn has_included_billing_usage(quota: &GrokQuota) -> bool {
+    quota.weekly_limit_percent.is_some()
+        || quota.is_unified_billing_user != Some(true)
+            && quota.products.iter().any(|product| {
+                product.usage_percent.is_some()
+                    || product.used.zip(product.remaining).is_some_and(|(used, remaining)| {
+                        used + remaining > 0.0
+                    })
+            })
+}
+
+fn apply_quota_response(
+    account: &mut GrokAccount,
+    billing: Value,
+    subscriptions: Option<Value>,
+    cli_user: Option<Value>,
+    task_usage_result: Result<Value, String>,
+) -> Result<(), String> {
     let quota = quota_from_payload(
         &billing,
         subscriptions.as_ref(),
         cli_user.as_ref(),
         task_usage_result.as_ref().ok(),
     );
-    let has_usage_quota = quota.weekly_limit_percent.is_some()
-        || quota
-            .products
-            .iter()
-            .any(|item| item.usage_percent.is_some())
+    let has_billing_usage = has_included_billing_usage(&quota);
+    let missing_previous_billing_usage = account.quota.as_ref().is_some_and(|previous| {
+        let tier_changed = previous.subscription_tier.as_deref()
+            .or(account.plan_type.as_deref())
+            .zip(quota.subscription_tier.as_deref())
+            .is_some_and(|(old, new)| !old.eq_ignore_ascii_case(new));
+        let billing_mode_changed = quota.is_unified_billing_user
+            .is_some_and(|new| new != previous.is_unified_billing_user.unwrap_or(false));
+        has_included_billing_usage(previous) && !tier_changed && !billing_mode_changed
+    });
+    // A partial reply can contain on-demand billing or task counters while
+    // omitting the included pool and products. Keep the last complete sample
+    // until billing returns usable usage or confirms the account changed plans.
+    if missing_previous_billing_usage && !has_billing_usage {
+        return Err(task_usage_result.err().unwrap_or_else(|| {
+            i18n::translate(&config::get_user_config().language, "grok.emptyBillingQuota", &[])
+        }));
+    }
+    let has_usage_quota = has_billing_usage
         || quota.on_demand_cap.is_some_and(|value| value > 0.0)
         || quota.prepaid_balance.is_some_and(|value| value > 0.0)
         || quota.frequent_limit.is_some_and(|value| value > 0.0)
         || quota.occasional_limit.is_some_and(|value| value > 0.0);
-    account.plan_type = quota.subscription_tier.clone();
+    let task_usage = match task_usage_result {
+        Err(error) if !has_usage_quota => return Err(error),
+        result => result.ok(),
+    };
+    // Supplemental subscription lookups can fail while billing succeeds.
+    // Preserve the last known tier until the server supplies a replacement.
+    if quota.subscription_tier.is_some() {
+        account.plan_type = quota.subscription_tier.clone();
+    }
     account.quota = Some(quota);
     account.billing_raw = Some(billing);
     account.subscription_raw = subscriptions;
-    account.task_usage_raw = task_usage_result.as_ref().ok().cloned();
+    account.task_usage_raw = task_usage;
     if let Some(user) = cli_user {
         if let Some(has_access) = user_payload(&user)
             .get("hasGrokCodeAccess")
@@ -2501,11 +2392,6 @@ async fn query_quota(account: &mut GrokAccount) -> Result<(), String> {
     account.quota_query_last_error_at = None;
     account.status = None;
     account.status_reason = None;
-    if !has_usage_quota {
-        if let Err(error) = task_usage_result {
-            return Err(error);
-        }
-    }
     Ok(())
 }
 
@@ -2516,6 +2402,15 @@ fn save_refreshed_account(
     {
         let _guard = ACCOUNT_LOCK.lock().map_err(|_| "获取 Grok 账号锁失败")?;
         let _store_guard = acquire_store_lock()?;
+        // Deletion uses these same locks. A quota/refresh request that started earlier must
+        // never recreate a removed source account and reactivate its sidecar credential.
+        let path = account_path(&account.id)?;
+        if !path
+            .try_exists()
+            .map_err(|error| format!("检查 Grok 账号文件失败: {}", error))?
+        {
+            return Err(format!("Grok 账号已删除，取消刷新保存: {}", account.id));
+        }
         save_account_locked(account)?;
     }
 
@@ -2568,6 +2463,18 @@ fn refresh_error_status(error: &str) -> &'static str {
     }
 }
 
+fn persist_refresh_failure(
+    account: &mut GrokAccount,
+    previous_access_token: &str,
+    error: &str,
+) -> Result<(), String> {
+    if !is_transient_grok_refresh_error(error) {
+        account.status = Some(refresh_error_status(error).to_string());
+        account.status_reason = Some(error.to_string());
+    }
+    save_refreshed_account(account, previous_access_token)
+}
+
 const MAX_QUOTA_AUTH_RETRIES: usize = 1;
 
 fn should_retry_quota_after_unauthorized(
@@ -2587,6 +2494,25 @@ fn should_retry_quota_after_unauthorized(
 async fn refresh_account_inner(
     account_id: &str,
     force_credentials: bool,
+) -> Result<GrokAccountView, String> {
+    crate::modules::platform_account_proxy::with_route("grok", account_id, async {
+        refresh_account_inner_with_io(
+            account_id,
+            force_credentials,
+            |token, endpoint, client_id| {
+                Box::pin(grok_oauth::refresh_token(token, endpoint, client_id))
+            },
+            |account| Box::pin(query_quota(account)),
+        )
+        .await
+    }).await
+}
+
+async fn refresh_account_inner_with_io(
+    account_id: &str,
+    force_credentials: bool,
+    exchange: GrokTokenExchange,
+    query: GrokQuotaQuery,
 ) -> Result<GrokAccountView, String> {
     let token_lock = token_lock_for(account_id)?;
     let _token_guard = token_lock.lock().await;
@@ -2609,15 +2535,17 @@ async fn refresh_account_inner(
         save_account_locked(&account)?;
         return Ok(GrokAccountView::from(&account));
     }
-    let previous_access_token = account.access_token.clone();
-    if let Err(error) = refresh_credentials(&mut account, force_credentials).await {
-        account.status = Some(refresh_error_status(&error).to_string());
-        account.status_reason = Some(error.clone());
-        save_refreshed_account(&account, &previous_access_token)?;
+    let mut previous_access_token = account.access_token.clone();
+    if let Err(error) =
+        refresh_credentials_with_exchange(&mut account, force_credentials, ACCESS_USABLE_LEAD_SECS, exchange).await
+    {
+        persist_refresh_failure(&mut account, &previous_access_token, &error)?;
         return Err(error);
     }
+    persist_refreshed_credentials(&account, &previous_access_token)?;
+    previous_access_token = account.access_token.clone();
 
-    let mut quota_result = query_quota(&mut account).await;
+    let mut quota_result = query(&mut account).await;
     let mut quota_auth_retries = 0;
     while should_retry_quota_after_unauthorized(
         force_credentials,
@@ -2625,12 +2553,14 @@ async fn refresh_account_inner(
         &quota_result,
     ) {
         quota_auth_retries += 1;
-        match refresh_credentials(&mut account, true).await {
-            Ok(()) => quota_result = query_quota(&mut account).await,
+        match refresh_credentials_with_exchange(&mut account, true, ACCESS_USABLE_LEAD_SECS, exchange).await {
+            Ok(()) => {
+                persist_refreshed_credentials(&account, &previous_access_token)?;
+                previous_access_token = account.access_token.clone();
+                quota_result = query(&mut account).await;
+            }
             Err(error) => {
-                account.status = Some(refresh_error_status(&error).to_string());
-                account.status_reason = Some(error.clone());
-                save_refreshed_account(&account, &previous_access_token)?;
+                persist_refresh_failure(&mut account, &previous_access_token, &error)?;
                 return Err(error);
             }
         }
@@ -2663,10 +2593,8 @@ pub async fn prepare_account_for_injection(account_id: &str) -> Result<GrokAccou
         return Ok(account);
     }
     let previous_access_token = account.access_token.clone();
-    if let Err(error) = refresh_credentials(&mut account, false).await {
-        account.status = Some(refresh_error_status(&error).to_string());
-        account.status_reason = Some(error.clone());
-        save_refreshed_account(&account, &previous_access_token)?;
+    if let Err(error) = refresh_credentials_for_injection(&mut account).await {
+        persist_refresh_failure(&mut account, &previous_access_token, &error)?;
         return Err(error);
     }
     save_refreshed_account(&account, &previous_access_token)?;
@@ -2738,19 +2666,20 @@ pub fn current_account_id() -> Result<Option<String>, String> {
 }
 
 pub fn accounts_index_path_string() -> Result<String, String> {
-    Ok(index_path()?.to_string_lossy().to_string())
+    Ok(crate::modules::provider_account_index::storage_path::<GrokAccountIndex>(&index_path()?)?
+        .to_string_lossy().into_owned())
 }
 
 fn remaining_percent_from_used_total(used: f64, total: f64) -> Option<i32> {
     if !used.is_finite() || !total.is_finite() || total <= 0.0 {
         return None;
     }
-    let remaining = ((total - used).max(0.0) / total * 100.0).clamp(0.0, 100.0);
-    Some(remaining.round() as i32)
+    Some(remaining_percent_from_used_pct(used / total * 100.0))
 }
 
 fn remaining_percent_from_used_pct(used_percent: f64) -> i32 {
-    (100.0 - used_percent.clamp(0.0, 100.0)).round() as i32
+    // Match the official CLI: 99.99% used still has 1% displayed allowance.
+    (100.0 - used_percent.clamp(0.0, 100.0).floor()) as i32
 }
 
 /// 与账号页/概览可见桶对齐：周额度 + productUsage + 任务/按量。
@@ -2769,6 +2698,9 @@ fn quota_remaining_metrics(account: &GrokAccountView) -> Vec<(String, i32)> {
         if let Some(remaining) = remaining_percent_from_used_total(used, total) {
             metrics.push(("weekly".to_string(), remaining));
         }
+    }
+    if quota.is_unified_billing_user == Some(true) {
+        return metrics;
     }
     for product in &quota.products {
         let remaining = match (product.used, product.total) {
@@ -2797,9 +2729,11 @@ fn quota_remaining_metrics(account: &GrokAccountView) -> Vec<(String, i32)> {
             metrics.push(("occasional".to_string(), remaining));
         }
     }
-    if let (Some(used), Some(cap)) = (quota.on_demand_used, quota.on_demand_cap) {
-        if let Some(remaining) = remaining_percent_from_used_total(used, cap) {
-            metrics.push(("on-demand".to_string(), remaining));
+    if quota.on_demand_enabled != Some(false) {
+        if let (Some(used), Some(cap)) = (quota.on_demand_used, quota.on_demand_cap) {
+            if let Some(remaining) = remaining_percent_from_used_total(used, cap) {
+                metrics.push(("on-demand".to_string(), remaining));
+            }
         }
     }
     metrics
@@ -2893,943 +2827,4 @@ pub fn run_quota_alert_if_needed() -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        access_still_usable, account_from_auth_object, accounts_match_for_upsert,
-        acquire_secret_lock, apply_refreshed_token, auth_entry_matches_account,
-        auth_registry_entry, auth_registry_for, default_grok_home, ensure_secret_dir,
-        find_matching_auth_entry_in_registry, list_accounts_checked, load_account,
-        load_account_from_path, load_index_from_paths, parse_auth_registry,
-        pick_best_live_credential, quota_from_payload, quota_remaining_metrics, remove_account,
-        remove_matching_auth_scope, resolve_account_id_from_registry, save_account_locked,
-        should_retry_quota_after_unauthorized, string_field, validate_api_provider_config,
-        write_account_to_auth_path_if_token_matches, write_account_to_official_auth_path,
-        write_account_to_profile, GrokCredSource, LiveCredentialCandidate,
-    };
-    use crate::models::grok::{
-        GrokAccount, GrokAccountView, GrokAuthMode, GrokProductUsage, GrokQuota,
-    };
-    use serde_json::{json, Value};
-    use std::path::PathBuf;
-
-    fn sample_account() -> GrokAccount {
-        GrokAccount {
-            id: "account-1".to_string(),
-            email: "person@example.com".to_string(),
-            auth_mode: GrokAuthMode::Oauth,
-            tags: None,
-            first_name: None,
-            last_name: None,
-            user_id: Some("user-1".to_string()),
-            principal_id: Some("principal-1".to_string()),
-            principal_type: Some("user".to_string()),
-            team_id: None,
-            profile_image_asset_id: None,
-            coding_data_retention_opt_out: Some(false),
-            access_token: "secret-access".to_string(),
-            api_key: None,
-            api_base_url: None,
-            api_model: None,
-            refresh_token: Some("secret-refresh".to_string()),
-            id_token: None,
-            token_type: Some("Bearer".to_string()),
-            expires_at: Some(1_900_000_000),
-            expires_at_raw: None,
-            oidc_issuer: None,
-            oidc_client_id: None,
-            token_endpoint: None,
-            plan_type: None,
-            quota: None,
-            auth_raw: None,
-            billing_raw: None,
-            subscription_raw: None,
-            user_raw: None,
-            task_usage_raw: None,
-            has_grok_code_access: None,
-            status: None,
-            status_reason: None,
-            quota_query_last_error: None,
-            quota_query_last_error_at: None,
-            usage_updated_at: None,
-            working_dir: None,
-            created_at: 1,
-            last_used: 1,
-        }
-    }
-
-    #[test]
-    fn third_party_api_profile_uses_custom_model_without_persisting_key_in_config() {
-        let temp = TestDir::new();
-        let mut account = sample_account();
-        account.auth_mode = GrokAuthMode::ApiKey;
-        account.access_token.clear();
-        account.refresh_token = None;
-        account.api_key = Some("third-party-secret".to_string());
-        account.api_base_url = Some("https://relay.example.com/v1".to_string());
-        account.api_model = Some("grok-compatible".to_string());
-
-        write_account_to_profile(&account, &temp.0).expect("write third-party profile");
-
-        let config =
-            std::fs::read_to_string(temp.0.join("config.toml")).expect("read generated config");
-        assert!(config.contains("default = \"cockpit-api\""));
-        assert!(config.contains("model = \"grok-compatible\""));
-        assert!(config.contains("base_url = \"https://relay.example.com/v1\""));
-        assert!(config.contains("env_key = \"XAI_API_KEY\""));
-        assert!(!config.contains("third-party-secret"));
-        assert_eq!(
-            std::fs::read_to_string(temp.0.join("auth.json")).expect("read empty auth"),
-            "{}"
-        );
-    }
-
-    #[test]
-    fn third_party_api_requires_valid_base_url_and_model_pair() {
-        assert!(
-            validate_api_provider_config(Some("https://relay.example.com/v1/"), Some("model"))
-                .is_ok()
-        );
-        assert!(validate_api_provider_config(Some("https://relay.example.com/v1"), None).is_err());
-        assert!(validate_api_provider_config(None, Some("model")).is_err());
-        assert!(
-            validate_api_provider_config(Some("ftp://relay.example.com/v1"), Some("model"))
-                .is_err()
-        );
-        assert!(validate_api_provider_config(
-            Some("https://user@relay.example.com/v1"),
-            Some("model")
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn official_registry_preserves_unrelated_scopes() {
-        let existing = json!({"custom-scope":{"key":"keep"}});
-        let registry = auth_registry_for(&sample_account(), Some(existing));
-        assert_eq!(registry["custom-scope"]["key"], "keep");
-        assert_eq!(
-            registry[crate::modules::grok_oauth::AUTH_REGISTRY_KEY]["key"],
-            "secret-access"
-        );
-    }
-
-    #[test]
-    fn registry_uses_and_imports_account_oauth_client_id() {
-        let mut account = sample_account();
-        account.oidc_issuer = Some("https://auth.x.ai".to_string());
-        account.oidc_client_id = Some("future-client-id".to_string());
-        let registry = auth_registry_for(&account, None);
-        let registry_key = "https://auth.x.ai::future-client-id";
-
-        assert_eq!(registry[registry_key]["key"], "secret-access");
-        let imported = parse_auth_registry(&registry).expect("parse dynamic registry key");
-        assert_eq!(imported.oidc_issuer.as_deref(), Some("https://auth.x.ai"));
-        assert_eq!(imported.oidc_client_id.as_deref(), Some("future-client-id"));
-    }
-
-    #[test]
-    fn official_auth_round_trip_preserves_unknown_fields() {
-        let raw = json!({
-            "key": "original-access",
-            "email": "person@example.com",
-            "auth_mode": "oidc",
-            "refresh_token": "original-refresh",
-            "expires_at": "2030-03-17T17:46:40.123456Z",
-            "future_field": {"nested": [1, 2, 3]}
-        });
-        let account = account_from_auth_object(&raw).expect("parse official auth object");
-        let registry = auth_registry_for(&account, None);
-        let official = &registry[crate::modules::grok_oauth::AUTH_REGISTRY_KEY];
-
-        assert_eq!(official["key"], "original-access");
-        assert_eq!(official["refresh_token"], "original-refresh");
-        assert_eq!(official["expires_at"], "2030-03-17T17:46:40.123456Z");
-        assert_eq!(official["future_field"], json!({"nested": [1, 2, 3]}));
-    }
-
-    #[test]
-    fn official_sync_preserves_unrelated_registry_scopes() {
-        let temp = TestDir::new();
-        let auth_path = temp.0.join("auth.json");
-        std::fs::write(
-            &auth_path,
-            serde_json::to_string_pretty(&json!({
-                "custom-scope": {"key": "keep", "future": true}
-            }))
-            .expect("serialize seed registry"),
-        )
-        .expect("write seed registry");
-
-        assert!(
-            write_account_to_official_auth_path(&sample_account(), &auth_path)
-                .expect("sync official auth")
-        );
-        let persisted: Value =
-            serde_json::from_str(&std::fs::read_to_string(&auth_path).expect("read official auth"))
-                .expect("parse official auth");
-        assert_eq!(persisted["custom-scope"]["key"], "keep");
-        assert_eq!(persisted["custom-scope"]["future"], true);
-        assert_eq!(
-            persisted[crate::modules::grok_oauth::AUTH_REGISTRY_KEY]["key"],
-            "secret-access"
-        );
-    }
-
-    #[test]
-    fn api_key_official_sync_does_not_modify_existing_oauth_auth() {
-        let temp = TestDir::new();
-        let auth_path = temp.0.join("auth.json");
-        let original = serde_json::to_string_pretty(&auth_registry_for(&sample_account(), None))
-            .expect("serialize original auth");
-        std::fs::write(&auth_path, &original).expect("write original auth");
-
-        let mut api_key_account = sample_account();
-        api_key_account.auth_mode = GrokAuthMode::ApiKey;
-        api_key_account.access_token.clear();
-        api_key_account.api_key = Some("xai-test-key".to_string());
-        api_key_account.refresh_token = None;
-
-        assert!(
-            !write_account_to_official_auth_path(&api_key_account, &auth_path)
-                .expect("select api key account")
-        );
-        assert_eq!(
-            std::fs::read_to_string(&auth_path).expect("read preserved auth"),
-            original
-        );
-    }
-
-    #[test]
-    fn deleting_auth_scope_scrubs_main_and_backup_without_removing_other_scopes() {
-        let temp = TestDir::new();
-        let auth_path = temp.0.join("auth.json");
-        let backup_path = auth_path.with_extension("json.bak");
-        let account = sample_account();
-        let registry = auth_registry_for(&account, Some(json!({"custom-scope":{"key":"keep"}})));
-        let content = serde_json::to_string_pretty(&registry).expect("serialize registry");
-        std::fs::write(&auth_path, &content).expect("write auth registry");
-        std::fs::write(&backup_path, &content).expect("write auth backup");
-
-        assert!(
-            remove_matching_auth_scope(&auth_path, &account, true).expect("remove main auth scope")
-        );
-        assert!(remove_matching_auth_scope(&backup_path, &account, false)
-            .expect("remove backup auth scope"));
-
-        for path in [&auth_path, &backup_path] {
-            let persisted: serde_json::Value = serde_json::from_str(
-                &std::fs::read_to_string(path).expect("read scrubbed registry"),
-            )
-            .expect("parse scrubbed registry");
-            assert!(persisted
-                .get(crate::modules::grok_oauth::AUTH_REGISTRY_KEY)
-                .is_none());
-            assert_eq!(persisted["custom-scope"]["key"], "keep");
-        }
-    }
-
-    #[test]
-    fn external_login_change_is_reconciled_and_stale_refresh_does_not_overwrite_it() {
-        let temp = TestDir::new();
-        let auth_path = temp.0.join("auth.json");
-        let account_a = sample_account();
-        let mut account_b = sample_account();
-        account_b.id = "account-2".to_string();
-        account_b.email = "other@example.com".to_string();
-        account_b.user_id = Some("user-2".to_string());
-        account_b.principal_id = Some("principal-2".to_string());
-        account_b.access_token = "external-b-access".to_string();
-        account_b.refresh_token = Some("external-b-refresh".to_string());
-        let external_registry = auth_registry_for(&account_b, None);
-        std::fs::write(
-            &auth_path,
-            serde_json::to_string_pretty(&external_registry).expect("serialize external registry"),
-        )
-        .expect("write external registry");
-
-        assert_eq!(
-            resolve_account_id_from_registry(&[account_a.clone(), account_b], &external_registry),
-            Some("account-2".to_string())
-        );
-
-        let mut refreshed_a = account_a;
-        refreshed_a.access_token = "refreshed-a-access".to_string();
-        let updated =
-            write_account_to_auth_path_if_token_matches(&refreshed_a, &auth_path, "secret-access")
-                .expect("compare and swap default auth");
-        assert!(!updated);
-        let persisted: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&auth_path).expect("read external registry after refresh"),
-        )
-        .expect("parse external registry after refresh");
-        assert_eq!(
-            persisted[crate::modules::grok_oauth::AUTH_REGISTRY_KEY]["key"],
-            "external-b-access"
-        );
-    }
-
-    #[test]
-    fn external_principal_does_not_fall_back_to_a_same_email_account() {
-        let account_a = sample_account();
-        let mut external_account = sample_account();
-        external_account.id = "external-account".to_string();
-        external_account.principal_id = Some("external-principal".to_string());
-        external_account.user_id = Some("external-user".to_string());
-        external_account.access_token = "external-access".to_string();
-        let external_registry = auth_registry_for(&external_account, None);
-
-        assert_eq!(
-            resolve_account_id_from_registry(&[account_a], &external_registry),
-            None
-        );
-    }
-
-    #[test]
-    fn upsert_does_not_fall_back_to_email_when_strong_identity_conflicts() {
-        let existing = sample_account();
-        let mut different_principal = sample_account();
-        different_principal.principal_id = Some("principal-2".to_string());
-        assert!(!accounts_match_for_upsert(&different_principal, &existing));
-
-        let mut different_user = sample_account();
-        different_user.user_id = Some("user-2".to_string());
-        assert!(!accounts_match_for_upsert(&different_user, &existing));
-    }
-
-    #[test]
-    fn auth_cleanup_does_not_fall_back_to_email_when_strong_identity_conflicts() {
-        let temp = TestDir::new();
-        let auth_path = temp.0.join("auth.json");
-        let account = sample_account();
-        let mut external_account = sample_account();
-        external_account.access_token = "external-access".to_string();
-        external_account.principal_id = Some("principal-2".to_string());
-        external_account.user_id = Some("user-2".to_string());
-        let registry = auth_registry_for(&external_account, None);
-        std::fs::write(
-            &auth_path,
-            serde_json::to_string_pretty(&registry).expect("serialize external registry"),
-        )
-        .expect("write external registry");
-
-        assert!(!remove_matching_auth_scope(&auth_path, &account, true)
-            .expect("compare external auth scope"));
-        let persisted: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&auth_path).expect("read preserved external registry"),
-        )
-        .expect("parse preserved external registry");
-        assert_eq!(
-            persisted[crate::modules::grok_oauth::AUTH_REGISTRY_KEY]["key"],
-            "external-access"
-        );
-    }
-
-    #[test]
-    fn current_account_token_refresh_updates_default_auth_with_matching_previous_token() {
-        let temp = TestDir::new();
-        let auth_path = temp.0.join("auth.json");
-        let account = sample_account();
-        let registry = auth_registry_for(&account, Some(json!({"custom-scope":{"key":"keep"}})));
-        std::fs::write(
-            &auth_path,
-            serde_json::to_string_pretty(&registry).expect("serialize current registry"),
-        )
-        .expect("write current registry");
-
-        let mut refreshed = account;
-        refreshed.access_token = "refreshed-access".to_string();
-        let updated =
-            write_account_to_auth_path_if_token_matches(&refreshed, &auth_path, "secret-access")
-                .expect("compare and swap current auth");
-        assert!(updated);
-        let persisted: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&auth_path).expect("read refreshed registry"),
-        )
-        .expect("parse refreshed registry");
-        assert_eq!(
-            persisted[crate::modules::grok_oauth::AUTH_REGISTRY_KEY]["key"],
-            "refreshed-access"
-        );
-        assert_eq!(persisted["custom-scope"]["key"], "keep");
-    }
-
-    #[test]
-    fn redacted_export_cannot_be_imported_as_an_empty_token_account() {
-        let redacted =
-            serde_json::to_value(crate::models::grok::GrokAccountView::from(&sample_account()))
-                .expect("serialize redacted account");
-        let error = parse_auth_registry(&redacted).expect_err("redacted export must be rejected");
-        assert!(
-            error.contains("缺少登录凭据") || error.contains("未识别"),
-            "unexpected error: {error}"
-        );
-        let import_error = super::import_from_json(
-            &serde_json::to_string(&vec![redacted]).expect("serialize redacted list"),
-        )
-        .expect_err("redacted list must be rejected");
-        assert!(
-            import_error.contains("缺少登录凭据"),
-            "unexpected import error: {import_error}"
-        );
-    }
-
-    #[test]
-    fn full_export_json_can_be_reimported() {
-        let account = sample_account();
-        let exported = serde_json::to_string_pretty(&vec![&account]).expect("serialize export");
-        let value: Value = serde_json::from_str(&exported).expect("parse export");
-        let accounts: Vec<GrokAccount> =
-            serde_json::from_value(value.clone()).expect("deserialize export as GrokAccount list");
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0].access_token, account.access_token);
-        assert_eq!(accounts[0].refresh_token, account.refresh_token);
-        super::validate_importable_account(&accounts[0])
-            .expect("export credentials must be importable");
-        // 导出数组应被识别为 Cockpit 完整导出格式
-        assert!(
-            matches!(
-                super::try_import_cockpit_export(&value),
-                Some(Err(_)) | Some(Ok(_))
-            ),
-            "export array should match cockpit export parser"
-        );
-        let via_registry = parse_auth_registry(&serde_json::to_value(&account).expect("to value"))
-            .expect("full account object should parse");
-        assert_eq!(via_registry.access_token, account.access_token);
-    }
-
-    #[test]
-    fn refreshed_token_rotates_only_when_server_returns_replacement() {
-        let mut account = sample_account();
-        account.auth_raw = Some(json!({"future_field": "keep"}));
-        apply_refreshed_token(
-            &mut account,
-            crate::modules::grok_oauth::GrokTokenResponse {
-                access_token: "access-2".to_string(),
-                refresh_token: Some("refresh-2".to_string()),
-                id_token: Some("id-2".to_string()),
-                token_type: Some("Bearer".to_string()),
-                expires_in: None,
-            },
-        );
-        assert_eq!(account.access_token, "access-2");
-        assert_eq!(account.refresh_token.as_deref(), Some("refresh-2"));
-        assert_eq!(account.auth_raw.as_ref().unwrap()["future_field"], "keep");
-
-        apply_refreshed_token(
-            &mut account,
-            crate::modules::grok_oauth::GrokTokenResponse {
-                access_token: "access-3".to_string(),
-                refresh_token: None,
-                id_token: None,
-                token_type: None,
-                expires_in: None,
-            },
-        );
-        assert_eq!(account.access_token, "access-3");
-        assert_eq!(account.refresh_token.as_deref(), Some("refresh-2"));
-    }
-
-    #[test]
-    fn quota_401_retry_policy_allows_only_one_retry() {
-        let unauthorized = Err("查询 Grok 配额返回 401".to_string());
-        assert!(should_retry_quota_after_unauthorized(
-            false,
-            0,
-            &unauthorized
-        ));
-        assert!(!should_retry_quota_after_unauthorized(
-            false,
-            1,
-            &unauthorized
-        ));
-        assert!(!should_retry_quota_after_unauthorized(
-            true,
-            0,
-            &unauthorized
-        ));
-        assert!(!should_retry_quota_after_unauthorized(
-            false,
-            0,
-            &Err("查询 Grok 配额返回 500".to_string())
-        ));
-    }
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "cockpit-grok-account-test-{}",
-                uuid::Uuid::new_v4()
-            ));
-            std::fs::create_dir_all(&path).expect("create test directory");
-            Self(path)
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[cfg(unix)]
-    struct EnvironmentGuard {
-        previous_data_dir: Option<std::ffi::OsString>,
-        previous_home: Option<std::ffi::OsString>,
-    }
-
-    #[cfg(unix)]
-    impl EnvironmentGuard {
-        fn new(root: &std::path::Path) -> Self {
-            let data_dir = root.join("data");
-            let home_dir = root.join("home");
-            std::fs::create_dir_all(&data_dir).expect("create test data directory");
-            std::fs::create_dir_all(&home_dir).expect("create test home directory");
-            let previous_data_dir = std::env::var_os("COCKPIT_TOOLS_DATA_DIR");
-            let previous_home = std::env::var_os("HOME");
-            std::env::set_var("COCKPIT_TOOLS_DATA_DIR", data_dir);
-            std::env::set_var("HOME", home_dir);
-            Self {
-                previous_data_dir,
-                previous_home,
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for EnvironmentGuard {
-        fn drop(&mut self) {
-            match self.previous_data_dir.as_ref() {
-                Some(value) => std::env::set_var("COCKPIT_TOOLS_DATA_DIR", value),
-                None => std::env::remove_var("COCKPIT_TOOLS_DATA_DIR"),
-            }
-            match self.previous_home.as_ref() {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn removing_account_deletes_managed_profile_without_touching_unrelated_default_home() {
-        let _env_lock = crate::modules::test_support::env_lock()
-            .lock()
-            .expect("lock test environment");
-        let temp = TestDir::new();
-        let _environment = EnvironmentGuard::new(&temp.0);
-        let account = sample_account();
-        save_account_locked(&account).expect("save account fixture");
-        let profile = super::managed_profile_dir(&account.id).expect("profile dir");
-        assert!(profile.join("auth.json").exists());
-        // 官方默认 home 若另有无关文件，删除账号不应要求清理它
-        let default_home = default_grok_home().expect("resolve test Grok home");
-        ensure_secret_dir(&default_home).expect("create default home");
-        std::fs::write(default_home.join("auth.json"), "{}").expect("seed unrelated default auth");
-
-        remove_account(&account.id).expect("remove account");
-
-        assert!(super::load_account(&account.id).is_none());
-        assert!(!profile.exists());
-        assert!(default_home.join("auth.json").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn removing_bound_account_auto_unbinds_instances() {
-        use crate::models::{
-            codex::CodexAppSpeed, DefaultInstanceSettings, InstanceLaunchMode, InstanceProfile,
-            InstanceStore,
-        };
-
-        let _env_lock = crate::modules::test_support::env_lock()
-            .lock()
-            .expect("lock test environment");
-        let temp = TestDir::new();
-        let _environment = EnvironmentGuard::new(&temp.0);
-        let account = sample_account();
-        save_account_locked(&account).expect("save account fixture");
-
-        let store = InstanceStore {
-            instances: vec![InstanceProfile {
-                id: "inst-333".to_string(),
-                name: "333".to_string(),
-                user_data_dir: temp.0.join("inst-333").to_string_lossy().to_string(),
-                working_dir: None,
-                extra_args: String::new(),
-                bind_account_id: Some(account.id.clone()),
-                launch_mode: InstanceLaunchMode::Cli,
-                app_speed: CodexAppSpeed::Standard,
-                created_at: 1,
-                last_launched_at: None,
-                last_pid: None,
-            }],
-            default_settings: DefaultInstanceSettings {
-                bind_account_id: Some(account.id.clone()),
-                follow_local_account: false,
-                ..DefaultInstanceSettings::default()
-            },
-        };
-        crate::modules::grok_instance::save_instance_store(&store).expect("save instance store");
-
-        remove_account(&account.id).expect("remove bound account should auto-unbind");
-
-        assert!(super::load_account(&account.id).is_none());
-        let next = crate::modules::grok_instance::load_instance_store().expect("reload store");
-        assert!(next.default_settings.bind_account_id.is_none());
-        assert!(next.default_settings.follow_local_account);
-        assert_eq!(next.instances.len(), 1);
-        assert!(next.instances[0].bind_account_id.is_none());
-        assert_eq!(next.instances[0].name, "333");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_secret_directory_and_reclaimed_lock_are_private() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = TestDir::new();
-        let secrets = temp.0.join("credentials");
-        std::fs::create_dir_all(&secrets).expect("create permissive secret directory");
-        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o777))
-            .expect("set initial secret permissions");
-        ensure_secret_dir(&secrets).expect("secure credentials directory");
-        assert_eq!(
-            std::fs::metadata(&secrets)
-                .expect("read credentials metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-
-        let target = secrets.join("auth.json");
-        let lock_path = secrets.join("auth.json.cockpit.lock");
-        std::fs::write(&lock_path, "0\n").expect("write stale lock");
-        let lock = acquire_secret_lock(&target).expect("reclaim stale lock");
-        assert_eq!(
-            std::fs::metadata(&lock_path)
-                .expect("read lock metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            std::fs::read_to_string(&lock_path)
-                .expect("read replacement lock")
-                .trim(),
-            std::process::id().to_string()
-        );
-        drop(lock);
-        assert!(!lock_path.exists());
-    }
-
-    #[test]
-    fn pick_best_prefers_newer_usable_official_over_stale_store() {
-        let now = 1_700_000_000_i64;
-        let store = LiveCredentialCandidate {
-            source: GrokCredSource::Store,
-            access_token: "store-access".into(),
-            refresh_token: Some("store-rt".into()),
-            expires_at: Some(now + 30), // 即将过期，视为不可直接用
-            expires_at_raw: None,
-            observed_at: now - 1000,
-            entry: None,
-            path: None,
-        };
-        let official = LiveCredentialCandidate {
-            source: GrokCredSource::OfficialHome,
-            access_token: "official-access".into(),
-            refresh_token: Some("official-rt".into()),
-            expires_at: Some(now + 3600),
-            expires_at_raw: None,
-            observed_at: now - 10,
-            entry: None,
-            path: None,
-        };
-        let managed = LiveCredentialCandidate {
-            source: GrokCredSource::ManagedHome,
-            access_token: "managed-access".into(),
-            refresh_token: Some("managed-rt".into()),
-            expires_at: Some(now + 1800),
-            expires_at_raw: None,
-            observed_at: now - 100,
-            entry: None,
-            path: None,
-        };
-        let candidates = vec![store, managed, official];
-        let best = pick_best_live_credential(&candidates, now).expect("best");
-        assert_eq!(best.access_token, "official-access");
-        assert_eq!(best.source, GrokCredSource::OfficialHome);
-        assert!(access_still_usable(best.expires_at, now));
-    }
-
-    #[test]
-    fn find_matching_auth_entry_requires_same_account_identity() {
-        let account = sample_account();
-        // 两个合法 xAI registry 键：只能命中 principal/user/email 一致的那条
-        let registry = json!({
-            "https://auth.x.ai::client-a": {
-                "email": "other@example.com",
-                "principal_id": "other-principal",
-                "user_id": "other-user",
-                "key": "other-access",
-                "refresh_token": "other-rt",
-                "expires_at": "2099-01-01T00:00:00Z"
-            },
-            "https://auth.x.ai::client-b": {
-                "email": "person@example.com",
-                "principal_id": "principal-1",
-                "user_id": "user-1",
-                "key": "same-access",
-                "refresh_token": "same-rt",
-                "expires_at": "2099-01-01T00:00:00Z"
-            }
-        });
-        let entry = find_matching_auth_entry_in_registry(&registry, &account)
-            .expect("should match same principal/user");
-        assert_eq!(string_field(entry, "key").as_deref(), Some("same-access"));
-        assert_ne!(string_field(entry, "key").as_deref(), Some("other-access"));
-
-        let stranger = GrokAccount {
-            email: "nobody@example.com".into(),
-            principal_id: Some("nope".into()),
-            user_id: Some("nope".into()),
-            access_token: "unrelated".into(),
-            ..sample_account()
-        };
-        assert!(
-            find_matching_auth_entry_in_registry(&registry, &stranger).is_none(),
-            "must not adopt another account's credentials"
-        );
-    }
-
-    #[test]
-    fn corrupted_index_is_quarantined_and_rebuilt_from_account_details() {
-        let temp = TestDir::new();
-        let details = temp.0.join("grok_accounts");
-        std::fs::create_dir_all(&details).expect("create account details directory");
-        let account = sample_account();
-        std::fs::write(
-            details.join("account-1.json"),
-            serde_json::to_string_pretty(&account).expect("serialize account detail"),
-        )
-        .expect("write account detail");
-        let index_path = temp.0.join("grok_accounts.json");
-        std::fs::write(&index_path, "{invalid-json").expect("write corrupted index");
-
-        let index = load_index_from_paths(&index_path, &details)
-            .expect("rebuild index from valid account details");
-        assert_eq!(index.accounts.len(), 1);
-        assert_eq!(index.accounts[0].id, "account-1");
-        let persisted: crate::models::grok::GrokAccountIndex = serde_json::from_str(
-            &std::fs::read_to_string(&index_path).expect("read rebuilt index"),
-        )
-        .expect("rebuilt index should be valid JSON");
-        assert_eq!(persisted.accounts.len(), 1);
-        assert!(std::fs::read_dir(&temp.0)
-            .expect("scan quarantine files")
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .any(|name| name.starts_with("grok_accounts.json.invalid-json.")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn corrupted_account_detail_restores_private_backup() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = TestDir::new();
-        let path = temp.0.join("account-1.json");
-        let backup = temp.0.join("account-1.json.bak");
-        std::fs::write(&path, "{invalid-json").expect("write corrupted account");
-        std::fs::write(
-            &backup,
-            serde_json::to_string_pretty(&sample_account()).expect("serialize account backup"),
-        )
-        .expect("write account backup");
-
-        let restored = load_account_from_path(&path, "account-1").expect("restore account backup");
-        assert_eq!(restored.id, "account-1");
-        assert_eq!(
-            std::fs::metadata(&path)
-                .expect("read restored account metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        let reloaded = load_account_from_path(&path, "account-1").expect("reload restored account");
-        assert_eq!(reloaded.id, "account-1");
-        assert_eq!(reloaded.access_token, restored.access_token);
-    }
-
-    #[test]
-    fn parses_billing_summary_without_translating_tier() {
-        let billing = json!({
-            "config": {
-                "currentPeriod": {"type":"weekly", "start":"a", "end":"b"},
-                "creditUsagePercent": 42.5,
-                "subscription_tier": "SUBSCRIPTION_TIER_SUPERGROK",
-                "productUsage": [{"product":"coding", "usagePercent":12.0}]
-            }
-        });
-        let quota = quota_from_payload(&billing, None, None, None);
-        assert_eq!(
-            quota.subscription_tier.as_deref(),
-            Some("SUBSCRIPTION_TIER_SUPERGROK")
-        );
-        assert_eq!(quota.weekly_limit_percent, Some(42.5));
-        assert_eq!(quota.products[0].product, "coding");
-    }
-
-    #[test]
-    fn parses_credit_bag_without_treating_zero_cap_as_exhausted() {
-        let billing = json!({
-            "config": {
-                "onDemandCap": {"val": 0},
-                "weeklyCredits": {
-                    "total": {"val": 100},
-                    "remaining": {"val": 75}
-                }
-            }
-        });
-        let quota = quota_from_payload(&billing, None, None, None);
-        assert_eq!(quota.weekly_limit_percent, Some(25.0));
-        assert_eq!(quota.weekly_used, Some(25.0));
-        assert_eq!(quota.weekly_total, Some(100.0));
-        assert_eq!(quota.on_demand_cap, Some(0.0));
-    }
-
-    #[test]
-    fn parses_product_usage_absolute_amounts() {
-        let billing = json!({
-            "config": {
-                "productUsage": [{
-                    "product": "GrokBuild",
-                    "usagePercent": 40.0,
-                    "used": 40,
-                    "total": 100,
-                    "remaining": 60
-                }]
-            }
-        });
-        let quota = quota_from_payload(&billing, None, None, None);
-        assert_eq!(quota.products[0].product, "GrokBuild");
-        assert_eq!(quota.products[0].usage_percent, Some(40.0));
-        assert_eq!(quota.products[0].used, Some(40.0));
-        assert_eq!(quota.products[0].total, Some(100.0));
-        assert_eq!(quota.products[0].remaining, Some(60.0));
-    }
-
-    #[test]
-    fn uses_raw_subscription_from_cli_user() {
-        let billing = json!({"config": {}});
-        let cli_user = json!({
-            "hasGrokCodeAccess": true,
-            "subscription": {
-                "tier": "SUBSCRIPTION_TIER_SUPERGROK_HEAVY",
-                "status": "SUBSCRIPTION_STATUS_ACTIVE"
-            }
-        });
-        let quota = quota_from_payload(&billing, None, Some(&cli_user), None);
-        assert_eq!(
-            quota.subscription_tier.as_deref(),
-            Some("SUBSCRIPTION_TIER_SUPERGROK_HEAVY")
-        );
-        assert_eq!(
-            quota.subscription_status.as_deref(),
-            Some("SUBSCRIPTION_STATUS_ACTIVE")
-        );
-    }
-
-    #[test]
-    fn parses_task_usage_limits() {
-        let billing = json!({"config": {}});
-        let task_usage = json!({
-            "frequentUsage": 2,
-            "frequentLimit": 10,
-            "occasionalUsage": 3,
-            "occasionalLimit": 30
-        });
-        let quota = quota_from_payload(&billing, None, None, Some(&task_usage));
-        assert_eq!(quota.frequent_usage, Some(2.0));
-        assert_eq!(quota.frequent_limit, Some(10.0));
-        assert_eq!(quota.occasional_usage, Some(3.0));
-        assert_eq!(quota.occasional_limit, Some(30.0));
-    }
-
-    #[test]
-    fn remaining_metrics_include_weekly_and_products() {
-        let mut account = sample_account();
-        account.quota = Some(GrokQuota {
-            weekly_limit_percent: Some(40.0),
-            products: vec![GrokProductUsage {
-                product: "GrokBuild".to_string(),
-                usage_percent: Some(25.0),
-                used: None,
-                total: None,
-                remaining: None,
-            }],
-            ..Default::default()
-        });
-        let view = GrokAccountView::from(&account);
-        let metrics = quota_remaining_metrics(&view);
-        assert!(metrics
-            .iter()
-            .any(|(name, remaining)| { name == "weekly" && *remaining == 60 }));
-        assert!(metrics
-            .iter()
-            .any(|(name, remaining)| { name == "GrokBuild" && *remaining == 75 }));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn known_test_fixture_is_not_returned_from_account_list() {
-        let _env_lock = crate::modules::test_support::env_lock()
-            .lock()
-            .expect("lock test environment");
-        let temp = TestDir::new();
-        let _environment = EnvironmentGuard::new(&temp.0);
-        save_account_locked(&sample_account()).expect("save account fixture");
-
-        let listed = list_accounts_checked().expect("list accounts");
-
-        assert!(listed.is_empty());
-        assert!(load_account("account-1").is_none());
-    }
-
-    #[test]
-    fn adopts_rotated_tokens_from_default_auth_when_identity_matches() {
-        let mut account = sample_account();
-        account.access_token = "old-access".to_string();
-        account.refresh_token = Some("old-refresh".to_string());
-        let registry = json!({
-            "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
-                "key": "new-access",
-                "refresh_token": "new-refresh",
-                "email": "person@example.com",
-                "user_id": "user-1",
-                "principal_id": "principal-1",
-                "expires_at": "2030-01-01T00:00:00Z"
-            }
-        });
-        // 身份匹配 + 字段读取：刷新前吸收 CLI 已轮换凭据的前置条件
-        let entry = auth_registry_entry(&registry).expect("entry");
-        assert!(auth_entry_matches_account(
-            &Value::Object(entry.clone()),
-            &account
-        ));
-        assert_eq!(string_field(entry, "key").as_deref(), Some("new-access"));
-        assert_eq!(
-            string_field(entry, "refresh_token").as_deref(),
-            Some("new-refresh")
-        );
-    }
 }
