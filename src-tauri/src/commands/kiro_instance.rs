@@ -39,6 +39,7 @@ fn inject_bound_account_for_instance_start(
     modules::kiro_instance::inject_account_to_profile(Path::new(user_data_dir), bind_id)?;
 
     modules::logger::log_info(&format!("Kiro 账号注入完成: {}", account.email));
+    modules::kiro_account::touch_last_used(bind_id)?;
     Ok(())
 }
 
@@ -165,22 +166,6 @@ pub async fn kiro_update_instance(
         });
     }
 
-    let wants_bind = bind_account_id
-        .as_ref()
-        .and_then(|next| next.as_ref())
-        .is_some();
-    if wants_bind {
-        let store = modules::kiro_instance::load_instance_store()?;
-        if let Some(target) = store.instances.iter().find(|item| item.id == instance_id) {
-            if !is_profile_initialized(&target.user_data_dir) {
-                return Err(
-                    "INSTANCE_NOT_INITIALIZED:请先启动一次实例创建数据后，再进行账号绑定"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
     let instance =
         modules::kiro_instance::update_instance(modules::kiro_instance::UpdateInstanceParams {
             working_dir: None,
@@ -235,10 +220,13 @@ pub async fn kiro_start_instance(instance_id: String) -> Result<InstanceProfileV
         )?;
 
         let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
-        let pid = modules::kiro_instance::start_kiro_default_with_args_with_new_window(
+        let pid = modules::platform_account_proxy::launch(
+            "kiro", default_settings.bind_account_id.as_deref(),
+            || modules::kiro_instance::start_kiro_default_with_args_with_new_window(
             &extra_args,
             true,
-        )?;
+        ),
+        ).await?;
         let _ = modules::kiro_instance::update_default_pid(Some(pid))?;
 
         let running = modules::kiro_instance::resolve_kiro_pid(Some(pid), None).is_some();
@@ -280,11 +268,14 @@ pub async fn kiro_start_instance(instance_id: String) -> Result<InstanceProfileV
     )?;
 
     let extra_args = modules::process::parse_extra_args(&instance.extra_args);
-    let pid = modules::kiro_instance::start_kiro_with_args_with_new_window(
+    let pid = modules::platform_account_proxy::launch(
+        "kiro", instance.bind_account_id.as_deref(),
+        || modules::kiro_instance::start_kiro_with_args_with_new_window(
         &instance.user_data_dir,
         &extra_args,
         true,
-    )?;
+    ),
+    ).await?;
     let updated = modules::kiro_instance::update_instance_after_start(&instance.id, pid)?;
 
     let running =

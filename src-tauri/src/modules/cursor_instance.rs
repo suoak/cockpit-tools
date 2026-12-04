@@ -81,27 +81,7 @@ pub fn get_default_cursor_user_data_dir() -> Result<PathBuf, String> {
 }
 
 pub fn get_default_instances_root_dir() -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/cursor"));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let appdata =
-            std::env::var("APPDATA").map_err(|_| "无法获取 APPDATA 环境变量".to_string())?;
-        return Ok(PathBuf::from(appdata).join(".antigravity_cockpit\\instances\\cursor"));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/cursor"));
-    }
-
-    #[allow(unreachable_code)]
-    Err("Cursor 应用多开仅支持 macOS、Windows 和 Linux".to_string())
+    crate::modules::data_paths::managed_instances_root_dir("cursor")
 }
 
 pub fn get_instance_defaults() -> Result<InstanceDefaults, String> {
@@ -114,6 +94,9 @@ pub fn get_instance_defaults() -> Result<InstanceDefaults, String> {
 }
 
 pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, String> {
+    let directory_preexisted = std::path::Path::new(params.user_data_dir.trim()).exists();
+    let creation_mode = params.init_mode.clone().unwrap_or_else(|| "copy".to_string());
+    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let _lock = CURSOR_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
@@ -197,13 +180,8 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         user_data_dir,
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
-        bind_account_id: if create_empty {
-            None
-        } else if use_existing_dir {
-            params.bind_account_id
-        } else {
-            params.bind_account_id
-        },
+        bind_account_id: params.bind_account_id,
+        model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
         app_speed: crate::models::codex::CodexAppSpeed::Standard,
         created_at: Utc::now().timestamp_millis(),
@@ -211,6 +189,9 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         last_pid: None,
     };
 
+    crate::modules::instance_directory_ownership::record_creation(
+        std::path::Path::new(&instance.user_data_dir), &instance.id, &creation_mode, directory_preexisted,
+    )?;
     store.instances.push(instance.clone());
     save_instance_store(&store)?;
     Ok(instance)
@@ -256,6 +237,7 @@ pub fn update_instance(params: UpdateInstanceParams) -> Result<InstanceProfile, 
 }
 
 pub fn delete_instance(instance_id: &str) -> Result<(), String> {
+    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let _lock = CURSOR_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
@@ -548,7 +530,7 @@ fn format_command_preview(command: &Command) -> String {
     modules::process::summarize_text_for_process_log(&preview, 600)
 }
 
-fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<u32> {
     let preview = format_command_preview(cmd);
     if command_trace_enabled() {
         modules::logger::log_info(&format!("[CmdTrace][Cursor] EXEC {}", preview));
@@ -571,7 +553,7 @@ fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<std::process::
             )),
         }
     }
-    result
+    result.map(modules::process::background_child_pid)
 }
 
 fn collect_running_process_exe_by_pid() -> HashMap<u32, String> {
@@ -965,7 +947,7 @@ fn resolve_macos_exec_path(path_str: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn resolve_macos_exec_path(path_str: &str) -> Option<PathBuf> {
     let path = PathBuf::from(path_str);
     if path.exists() {
@@ -973,6 +955,34 @@ fn resolve_macos_exec_path(path_str: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_cursor_launch_path(path: &Path, explicitly_configured: bool) -> Option<PathBuf> {
+    if !path_looks_like_cursor(path) || !path.is_file() {
+        return None;
+    }
+    let is_gui = |candidate: &Path| {
+        candidate.is_file() && modules::process::windows_executable_has_gui_subsystem(candidate)
+    };
+    let extension = path.extension()?;
+    if extension.eq_ignore_ascii_case("exe") {
+        return is_gui(path).then(|| path.to_path_buf());
+    }
+    // The installed PATH launcher lives under resources/app/bin.
+    let mut root = path;
+    for segment in ["cursor.cmd", "bin", "app", "resources"] {
+        if !root.file_name().is_some_and(|name| name.eq_ignore_ascii_case(segment)) {
+            return (explicitly_configured
+                && (extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")))
+            .then(|| path.to_path_buf());
+        }
+        root = root.parent()?;
+    }
+    ["Cursor.exe", "Electron.exe"]
+        .into_iter()
+        .map(|name| root.join(name))
+        .find(|candidate| is_gui(candidate))
 }
 
 fn detect_cursor_exec_path() -> Option<PathBuf> {
@@ -1019,6 +1029,11 @@ fn detect_cursor_exec_path() -> Option<PathBuf> {
             );
             if let Some(process) = system.process(sysinfo::Pid::from(pid as usize)) {
                 if let Some(path) = process.exe() {
+                    #[cfg(target_os = "windows")]
+                    if let Some(gui) = resolve_windows_cursor_launch_path(path, false) {
+                        return Some(gui);
+                    }
+                    #[cfg(not(target_os = "windows"))]
                     return Some(path.to_path_buf());
                 }
             }
@@ -1041,8 +1056,8 @@ fn detect_cursor_exec_path() -> Option<PathBuf> {
                 );
             }
             for candidate in candidates {
-                if candidate.exists() {
-                    return Some(candidate);
+                if let Some(gui) = resolve_windows_cursor_launch_path(&candidate, false) {
+                    return Some(gui);
                 }
             }
             if let Some(path) = modules::process::detect_windows_exec_path_by_signatures(
@@ -1052,7 +1067,9 @@ fn detect_cursor_exec_path() -> Option<PathBuf> {
                 &["cursor"],
                 &["cursor"],
             ) {
-                return Some(path);
+                if let Some(gui) = resolve_windows_cursor_launch_path(&path, false) {
+                    return Some(gui);
+                }
             }
         }
 
@@ -1116,6 +1133,11 @@ pub fn detect_and_save_cursor_launch_path(force: bool) -> Option<String> {
 fn resolve_cursor_launch_path() -> Result<PathBuf, String> {
     let config = modules::config::get_user_config();
     if let Some(custom) = normalize_custom_path(&config.cursor_app_path) {
+        #[cfg(target_os = "windows")]
+        if let Some(exec) = resolve_windows_cursor_launch_path(Path::new(&custom), true) {
+            return Ok(exec);
+        }
+        #[cfg(not(target_os = "windows"))]
         if let Some(exec) = resolve_macos_exec_path(&custom) {
             if path_looks_like_cursor(&exec) {
                 return Ok(exec);
@@ -1155,7 +1177,7 @@ fn spawn_cursor_windows(
     use std::os::windows::process::CommandExt;
 
     let mut cmd = Command::new(launch_path);
-    crate::modules::process::apply_managed_proxy_env_to_command(&mut cmd);
+    crate::modules::process::apply_platform_proxy_env_to_command(&mut cmd, "cursor");
     cmd.creation_flags(0x08000000);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1171,9 +1193,7 @@ fn spawn_cursor_windows(
             cmd.arg(arg.trim());
         }
     }
-    let child =
-        spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Cursor 失败: {}", e))?;
-    Ok(child.id())
+    spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Cursor 失败: {}", e))
 }
 
 #[cfg(target_os = "macos")]
@@ -1188,7 +1208,7 @@ fn spawn_cursor_macos_open(
 
     let mut cmd = Command::new("open");
     sanitize_macos_gui_launch_env(&mut cmd);
-    crate::modules::process::append_managed_proxy_env_to_open_args(&mut cmd);
+    crate::modules::process::append_platform_proxy_env_to_open_args(&mut cmd, "cursor");
     cmd.arg("-n").arg("-a").arg(&app_root);
     cmd.arg("--args");
     cmd.arg("--user-data-dir").arg(target);
@@ -1203,7 +1223,7 @@ fn spawn_cursor_macos_open(
         }
     }
 
-    let child =
+    let pid =
         spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Cursor 失败: {}", e))?;
     modules::logger::log_info("Cursor 启动命令已发送（open -n -a）");
     let probe_started = std::time::Instant::now();
@@ -1216,9 +1236,9 @@ fn spawn_cursor_macos_open(
     }
     modules::logger::log_warn(&format!(
         "[Cursor Start] 启动后 6s 内未匹配到实例 PID，回退 open pid={}",
-        child.id()
+        pid
     ));
-    Ok(child.id())
+    Ok(pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -1229,7 +1249,7 @@ fn spawn_cursor_unix(
     use_new_window: bool,
 ) -> Result<u32, String> {
     let mut cmd = Command::new(launch_path);
-    crate::modules::process::apply_managed_proxy_env_to_command(&mut cmd);
+    crate::modules::process::apply_platform_proxy_env_to_command(&mut cmd, "cursor");
     sanitize_macos_gui_launch_env(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1245,9 +1265,7 @@ fn spawn_cursor_unix(
             cmd.arg(arg.trim());
         }
     }
-    let child =
-        spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Cursor 失败: {}", e))?;
-    Ok(child.id())
+    spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Cursor 失败: {}", e))
 }
 
 pub fn start_cursor_with_args_with_new_window(
@@ -1260,6 +1278,8 @@ pub fn start_cursor_with_args_with_new_window(
         return Err("实例目录为空，无法启动".to_string());
     }
     let launch_path = resolve_cursor_launch_path()?;
+    let proxy_args = crate::modules::process::platform_electron_launch_args(extra_args, "cursor");
+    let extra_args = proxy_args.as_slice();
 
     #[cfg(target_os = "windows")]
     {

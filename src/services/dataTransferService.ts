@@ -1,4 +1,16 @@
+import { exportDurableUiSettings, hydrateDurableUiSettings, importDurableUiSettings, readDurableUiSetting, saveDurableUiSetting } from '../utils/durableUiSettings';
 import { invoke } from '@tauri-apps/api/core';
+import { normalizeMfaRecords } from '../utils/mfaVault';
+import {
+  readMfaHistoryRecordsForBackup,
+  readSavedMfaRecordsForBackup,
+  replaceMfaHistoryRecords,
+  replaceSavedMfaRecords,
+} from './mfaRecoveryService';
+import { loadCodexTopLayoutPreference, normalizeCodexTopLayout, writeCodexTopLayoutPreference, type CodexTopLayoutPreference } from '../utils/codexTopLayoutPreferences';
+import { readCodexCustomSortActive, readCodexCustomSortOrder, restoreCodexCustomSortOrder } from '../utils/codexAccountOverview';
+import { hydrateUserMemory, mergeIdLists } from '../utils/userMemory';
+import { exportPlatformLayout, restorePlatformLayout, validateImportedPlatformLayout } from '../utils/uiPreferences';
 import {
   ACCOUNT_TRANSFER_SCHEMA,
   AccountTransferBundle,
@@ -7,7 +19,7 @@ import {
   buildAccountTransferBundle,
   importAllAccountsFromTransferJson,
 } from './accountTransferService';
-import { ALL_PLATFORM_IDS, PlatformId } from '../types/platform';
+import { ALL_PLATFORM_IDS, isAccountPlatform, isPlatformAvailable, PlatformId } from '../types/platform';
 import * as claudeService from './claudeService';
 import { getGroupSettings, GroupSettings, saveGroupSettings } from './groupService';
 import {
@@ -21,6 +33,10 @@ import {
   invalidateCodexGroupCache,
 } from './codexAccountGroupService';
 import {
+  getPlatformGroups,
+  invalidatePlatformGroupCache,
+} from './platformGroupService';
+import {
   CodexModelProvider,
   invalidateCodexModelProviderCache,
   listCodexModelProviders,
@@ -33,40 +49,40 @@ import {
 } from './codexWakeupService';
 import { CodexWakeupModelPreset, CodexWakeupTask } from '../types/codexWakeup';
 import {
+  loadAntigravityWakeupState,
+  WAKEUP_TASKS_UPDATED,
+  type AntigravityWakeupState,
+} from './antigravityWakeupStateService';
+import {
   CURRENT_ACCOUNT_REFRESH_STORAGE_KEY,
   CurrentAccountRefreshMinutesMap,
   loadCurrentAccountRefreshMinutesMap,
-  saveCurrentAccountRefreshMinutesMap,
+  persistCurrentAccountRefreshMinutesMap,
 } from '../utils/currentAccountRefresh';
-import {
-  DEFAULT_WAKEUP_OFFICIAL_LS_VERSION_MODE,
-  WakeupOfficialLsVersionMode,
-  WAKEUP_OFFICIAL_LS_VERSION_STORAGE_KEY,
-  loadWakeupOfficialLsVersionMode,
-  saveWakeupOfficialLsVersionMode,
-} from '../utils/wakeupOfficialLsVersion';
 import * as accountService from './accountService';
 import * as codexService from './codexService';
+import * as geminiService from './geminiDesktopService';
 import * as zedService from './zedService';
 import * as githubCopilotService from './githubCopilotService';
 import * as windsurfService from './windsurfService';
 import * as kiroService from './kiroService';
 import * as cursorService from './cursorService';
-import * as geminiService from './geminiService';
 import * as grokService from './grokService';
 import * as codebuddyService from './codebuddyService';
 import * as codebuddyCnService from './codebuddyCnService';
+import * as qoderCnService from './qoderCnService';
 import * as qoderService from './qoderService';
 import * as zcodeService from './zcodeService';
+import * as t3codeService from './t3codeService';
 import * as traeService from './traeService';
 import * as workbuddyService from './workbuddyService';
+import * as workbuddyAiService from './workbuddyAiService';
+import * as minimaxCodeService from './minimaxCodeService';
 import type { InstanceLaunchMode } from '../types/instance';
 import type { ClaudeAccount } from '../types/claude';
 
 const DATA_TRANSFER_SCHEMA = 'cockpit-tools.data-transfer';
 const DATA_TRANSFER_VERSION = 1;
-const WAKEUP_ENABLED_KEY = 'agtools.wakeup.enabled';
-const WAKEUP_TASKS_KEY = 'agtools.wakeup.tasks';
 
 const INSTANCE_PLATFORMS = [
   'antigravity',
@@ -80,8 +96,10 @@ const INSTANCE_PLATFORMS = [
   'codebuddy_cn',
   'qoder',
   'zcode',
+  't3code',
   'trae',
   'workbuddy',
+  'minimaxcode',
 ] as const;
 
 type InstancePlatform = (typeof INSTANCE_PLATFORMS)[number];
@@ -103,14 +121,19 @@ async function listClaudeManagerTransferAccounts(): Promise<TransferAccountRecor
 }
 
 interface RawUserConfig extends Record<string, unknown> {
+  language?: string;
   auto_switch_selected_account_ids?: string[];
   codex_auto_switch_selected_account_ids?: string[];
   webdav_sync_password?: string;
+  backup_directory?: string;
 }
 
 interface ExportedUserConfig extends Omit<
   RawUserConfig,
-  'auto_switch_selected_account_ids' | 'codex_auto_switch_selected_account_ids' | 'webdav_sync_password'
+  | 'auto_switch_selected_account_ids'
+  | 'codex_auto_switch_selected_account_ids'
+  | 'webdav_sync_password'
+  | 'backup_directory'
 > {
   auto_switch_selected_account_refs: DataTransferAccountRef[];
   codex_auto_switch_selected_account_refs: DataTransferAccountRef[];
@@ -170,7 +193,6 @@ type WakeupTaskRecord = GenericRecord & { enabled?: boolean; schedule?: GenericR
 
 interface ExportedAntigravityWakeupState {
   enabled: boolean;
-  official_ls_version_mode: WakeupOfficialLsVersionMode;
   tasks: WakeupTaskRecord[];
 }
 
@@ -218,11 +240,17 @@ export interface DataTransferSelection {
   includeConfig: boolean;
 }
 
+interface ExportedCodexAccountSort {
+  active: boolean;
+  account_refs: DataTransferAccountRef[];
+}
+
 export interface DataTransferConfigBundle {
   user_config: ExportedUserConfig;
   group_settings: GroupSettings;
   account_groups: ExportedAccountGroup[];
   codex_account_groups: ExportedCodexAccountGroup[];
+  platform_account_groups?: Record<string, ExportedAccountGroup[]>;
   codex_model_providers: CodexModelProvider[];
   instance_stores: Partial<Record<InstancePlatform, ExportedInstanceStore>>;
   antigravity_wakeup: ExportedAntigravityWakeupState;
@@ -231,6 +259,9 @@ export interface DataTransferConfigBundle {
   verification_records?: unknown;
   verification_history?: unknown;
   platform_layout_config?: unknown;
+  codex_top_layout?: CodexTopLayoutPreference;
+  ui_preferences?: Record<string, string>;
+  codex_account_sort?: ExportedCodexAccountSort;
   platform_layout_custom_icons?: unknown;
   compact_group_order?: unknown;
   compact_group_colors?: unknown;
@@ -279,6 +310,7 @@ const ACCOUNT_LOADERS: Record<PlatformId, AccountLoader> = {
   antigravity: async () => (await accountService.listAccounts()) as unknown as TransferAccountRecord[],
   antigravity_ide: async () =>
     (await accountService.listAccounts()) as unknown as TransferAccountRecord[],
+  gemini_desktop: async () => (await geminiService.listGeminiDesktopAccounts()) as unknown as TransferAccountRecord[],
   codex: async () => (await codexService.listCodexAccounts()) as unknown as TransferAccountRecord[],
   codex_api_service: async () => [],
   claude_manager: listClaudeManagerTransferAccounts,
@@ -288,23 +320,28 @@ const ACCOUNT_LOADERS: Record<PlatformId, AccountLoader> = {
   windsurf: async () => (await windsurfService.listWindsurfAccounts()) as unknown as TransferAccountRecord[],
   kiro: async () => (await kiroService.listKiroAccounts()) as unknown as TransferAccountRecord[],
   cursor: async () => (await cursorService.listCursorAccounts()) as unknown as TransferAccountRecord[],
-  gemini: async () => (await geminiService.listGeminiAccounts()) as unknown as TransferAccountRecord[],
   grok: async () => (await grokService.listGrokAccounts()) as unknown as TransferAccountRecord[],
   codebuddy: async () => (await codebuddyService.listCodebuddyAccounts()) as unknown as TransferAccountRecord[],
   codebuddy_cn: async () =>
     (await codebuddyCnService.listCodebuddyCnAccounts()) as unknown as TransferAccountRecord[],
   qoder: async () => (await qoderService.listQoderAccounts()) as unknown as TransferAccountRecord[],
+  qoder_cn: async () => (await qoderCnService.listQoderAccounts()) as unknown as TransferAccountRecord[],
   zcode: async () => (await zcodeService.listZcodeAccounts()) as unknown as TransferAccountRecord[],
+  t3code: async () => (await t3codeService.listT3codeAccounts()) as unknown as TransferAccountRecord[],
   trae: async () => (await traeService.listTraeAccounts()) as unknown as TransferAccountRecord[],
   trae_solo: async () => (await traeService.listTraeAccounts()) as unknown as TransferAccountRecord[],
   trae_cn: async () => (await traeService.listTraeAccounts()) as unknown as TransferAccountRecord[],
   trae_solo_cn: async () => (await traeService.listTraeAccounts()) as unknown as TransferAccountRecord[],
+  workbuddy_ai: async () => (await workbuddyAiService.listAccounts()) as unknown as TransferAccountRecord[],
   workbuddy: async () => (await workbuddyService.listWorkbuddyAccounts()) as unknown as TransferAccountRecord[],
+  minimaxcode: async () =>
+    (await minimaxCodeService.listMinimaxCodeAccounts()) as unknown as TransferAccountRecord[],
 };
 
 const LEGACY_IMPORTERS: Record<PlatformId, ((jsonContent: string) => Promise<unknown[]>) | undefined> = {
   antigravity: accountService.importFromJson,
   antigravity_ide: accountService.importFromJson,
+  gemini_desktop: undefined,
   codex: codexService.importCodexFromJson,
   codex_api_service: undefined,
   claude_manager: claudeService.importClaudeFromJson,
@@ -313,17 +350,20 @@ const LEGACY_IMPORTERS: Record<PlatformId, ((jsonContent: string) => Promise<unk
   windsurf: windsurfService.importWindsurfFromJson,
   kiro: kiroService.importKiroFromJson,
   cursor: cursorService.importCursorFromJson,
-  gemini: geminiService.importGeminiFromJson,
   grok: undefined,
   codebuddy: codebuddyService.importCodebuddyFromJson,
   codebuddy_cn: codebuddyCnService.importCodebuddyCnFromJson,
   qoder: qoderService.importQoderFromJson,
+  qoder_cn: qoderCnService.importQoderFromJson,
   zcode: zcodeService.importZcodeFromJson,
+  t3code: t3codeService.importT3codeFromJson,
   trae: traeService.importTraeFromJson,
   trae_solo: traeService.importTraeFromJson,
   trae_cn: traeService.importTraeFromJson,
   trae_solo_cn: traeService.importTraeFromJson,
   workbuddy: workbuddyService.importWorkbuddyFromJson,
+  workbuddy_ai: workbuddyAiService.importFromJson,
+  minimaxcode: minimaxCodeService.importMinimaxCodeFromJson,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -371,24 +411,12 @@ function parseJsonOrThrow(jsonContent: string, errorCode: string): unknown {
   }
 }
 
-function safeGetLocalStorageItem(key: string): unknown {
-  const value = localStorage.getItem(key);
-  if (!value) return undefined;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return value;
-  }
-}
+type LegacyLayoutSetting = 'agtools.platform_layout.custom_icons.v1'
+  | 'compactGroupOrder' | 'compactGroupColors' | 'compactHiddenGroups';
 
-function safeSetLocalStorageItem(key: string, value: unknown): void {
-  if (value === null || value === undefined) {
-    localStorage.removeItem(key);
-  } else if (typeof value === 'string') {
-    localStorage.setItem(key, value);
-  } else {
-    localStorage.setItem(key, JSON.stringify(value));
-  }
+function exportLegacyLayoutSetting(key: LegacyLayoutSetting): unknown {
+  const value = readDurableUiSetting(key);
+  return value === null ? undefined : JSON.parse(value);
 }
 
 function ensureSelection(selection: DataTransferSelection): void {
@@ -451,6 +479,17 @@ function buildAccountRef(platform: PlatformId, account: TransferAccountRecord): 
     case 'antigravity':
       ref.email = normalizeString(account.email) ?? undefined;
       break;
+    case 'gemini_desktop':
+      ref.accountId = account.id;
+      if (typeof account.gaia_id === 'string' && account.gaia_id) ref.userId = account.gaia_id;
+      if (typeof account.email === 'string' && account.email) ref.email = account.email;
+      if (typeof account.source_antigravity_account_id === 'string' && account.source_antigravity_account_id) {
+        ref.uid = account.source_antigravity_account_id;
+      }
+      if (account.has_local_snapshot && typeof account.user_alias === 'string' && account.user_alias) {
+        ref.authId = account.user_alias;
+      }
+      break;
     case 'codex':
       ref.email = normalizeString(account.email) ?? undefined;
       ref.userId = normalizeString(account.user_id) ?? undefined;
@@ -486,6 +525,7 @@ function buildAccountRef(platform: PlatformId, account: TransferAccountRecord): 
         normalizeString(account.user_id) ?? normalizeString(account.principal_id) ?? undefined;
       break;
     case 'qoder':
+    case 'qoder_cn':
     case 'trae':
     case 'trae_solo':
     case 'trae_cn':
@@ -494,6 +534,7 @@ function buildAccountRef(platform: PlatformId, account: TransferAccountRecord): 
       ref.userId = normalizeString(account.user_id) ?? undefined;
       break;
     case 'zcode':
+    case 't3code':
       ref.email = normalizeString(account.email) ?? undefined;
       ref.userId = normalizeString(account.user_id) ?? undefined;
       ref.loginProvider = normalizeString(account.provider) ?? undefined;
@@ -501,6 +542,8 @@ function buildAccountRef(platform: PlatformId, account: TransferAccountRecord): 
     case 'codebuddy':
     case 'codebuddy_cn':
     case 'workbuddy':
+    case 'workbuddy_ai':
+    case 'minimaxcode':
       ref.email = normalizeString(account.email) ?? undefined;
       ref.uid = normalizeString(account.uid) ?? undefined;
       ref.domain = normalizeString(account.domain) ?? undefined;
@@ -531,6 +574,15 @@ function scoreAccountRef(ref: DataTransferAccountRef, account: TransferAccountRe
 
   switch (ref.platform) {
     case 'antigravity':
+      addStringScore(ref.email, account.email, 10);
+      break;
+    case 'gemini_desktop':
+      if (ref.userId && account.gaia_id) return ref.userId === account.gaia_id ? 32 : 0;
+      if (ref.uid && account.source_antigravity_account_id) {
+        return ref.uid === account.source_antigravity_account_id ? 24 : 0;
+      }
+      if (ref.accountId === account.id) return 20;
+      if (ref.authId && account.has_local_snapshot && ref.authId === account.user_alias) return 16;
       addStringScore(ref.email, account.email, 10);
       break;
     case 'codex':
@@ -566,6 +618,7 @@ function scoreAccountRef(ref: DataTransferAccountRef, account: TransferAccountRe
       addStringScore(ref.email, account.email, 10);
       break;
     case 'qoder':
+    case 'qoder_cn':
     case 'trae':
     case 'trae_solo':
     case 'trae_cn':
@@ -574,6 +627,7 @@ function scoreAccountRef(ref: DataTransferAccountRef, account: TransferAccountRe
       addStringScore(ref.email, account.email, 10);
       break;
     case 'zcode':
+    case 't3code':
       if (ref.loginProvider && !stringEquals(ref.loginProvider, account.provider)) return 0;
       if (ref.userId && !stringEquals(ref.userId, account.user_id)) return 0;
       if (ref.email && !stringEquals(ref.email, account.email)) return 0;
@@ -585,6 +639,8 @@ function scoreAccountRef(ref: DataTransferAccountRef, account: TransferAccountRe
     case 'codebuddy':
     case 'codebuddy_cn':
     case 'workbuddy':
+    case 'workbuddy_ai':
+    case 'minimaxcode':
       addStringScore(ref.uid, account.uid, 24);
       addStringScore(ref.email, account.email, 10);
       addStringScore(ref.domain, account.domain, 4);
@@ -684,6 +740,7 @@ function exportUserConfig(config: RawUserConfig, registry: AccountRegistry): Exp
     auto_switch_selected_account_ids,
     codex_auto_switch_selected_account_ids,
     webdav_sync_password: _webdavSyncPassword,
+    backup_directory: _backupDirectory,
     ...rest
   } = config;
 
@@ -875,37 +932,20 @@ function importInstanceStore(
   };
 }
 
-function loadAntigravityWakeupState(): ExportedAntigravityWakeupState {
-  const enabled = localStorage.getItem(WAKEUP_ENABLED_KEY) === 'true';
-  const tasksRaw = localStorage.getItem(WAKEUP_TASKS_KEY);
-  let tasks: WakeupTaskRecord[] = [];
-
-  if (tasksRaw) {
-    try {
-      const parsed = JSON.parse(tasksRaw) as unknown;
-      tasks = Array.isArray(parsed) ? (parsed.filter((item) => isRecord(item)) as WakeupTaskRecord[]) : [];
-    } catch {
-      tasks = [];
-    }
-  }
-
-  return {
-    enabled,
-    tasks,
-    official_ls_version_mode: loadWakeupOfficialLsVersionMode(),
-  };
-}
-
 function exportAntigravityWakeupState(
+  rawState: AntigravityWakeupState,
   registry: AccountRegistry,
 ): ExportedAntigravityWakeupState {
-  const rawState = loadAntigravityWakeupState();
   return {
     enabled: rawState.enabled,
-    official_ls_version_mode: rawState.official_ls_version_mode,
-    tasks: rawState.tasks.map((task) => {
-      const nextTask: WakeupTaskRecord = { ...task };
-      const rawSchedule = isRecord(task.schedule) ? { ...task.schedule } : {};
+    tasks: rawState.tasks.map(({ executionMode, confirmTimeoutMinutes, ...task }) => {
+      const rawSchedule: GenericRecord = { ...task.schedule };
+      const nextTask: WakeupTaskRecord = {
+        ...task,
+        schedule: rawSchedule,
+        execution_mode: executionMode ?? task.execution_mode,
+        confirm_timeout_minutes: confirmTimeoutMinutes ?? task.confirm_timeout_minutes,
+      };
       const refs = mapAccountIdsToRefs(
         'antigravity',
         Array.isArray(rawSchedule.selectedAccounts)
@@ -951,8 +991,6 @@ function importAntigravityWakeupState(
   return {
     state: {
       enabled: state.enabled,
-      official_ls_version_mode:
-        state.official_ls_version_mode ?? DEFAULT_WAKEUP_OFFICIAL_LS_VERSION_MODE,
       tasks,
     },
     unresolved,
@@ -1000,7 +1038,7 @@ function importCodexWakeupState(
       account_ids: resolved.ids,
     };
     delete (restoredTask as unknown as Record<string, unknown>).account_refs;
-    if (resolved.ids.length === 0 && restoredTask.enabled) {
+    if (resolved.ids.length === 0 && !restoredTask.use_api_service_pool && restoredTask.enabled) {
       restoredTask.enabled = false;
       disabledTasks += 1;
     }
@@ -1019,22 +1057,65 @@ function importCodexWakeupState(
   };
 }
 
+async function exportMfaRecords(read: typeof readSavedMfaRecordsForBackup) {
+  try {
+    return await read();
+  } catch {
+    // An unreadable vault must not turn into an empty backup.
+    return undefined;
+  }
+}
+
 async function exportConfigBundle(registry: AccountRegistry): Promise<DataTransferConfigBundle> {
+  await hydrateUserMemory();
+  invalidatePlatformGroupCache();
+  let codexTopLayout: CodexTopLayoutPreference;
+  try {
+    await hydrateDurableUiSettings();
+    codexTopLayout = loadCodexTopLayoutPreference();
+  } catch {
+    throw new Error('codex_top_layout_read_failed');
+  }
   const [
     rawUserConfig,
     groupSettings,
     accountGroups,
     codexAccountGroups,
+    platformAccountGroups,
     codexModelProviders,
+    antigravityWakeupState,
     codexWakeupState,
     codexWakeupCliStatus,
     instanceStoreEntries,
+    platformLayout,
   ] = await Promise.all([
     invoke<RawUserConfig>('data_transfer_get_user_config'),
     getGroupSettings(),
     getAccountGroups(),
     getCodexAccountGroups(),
+    (async () => {
+      const entries: Array<[string, ExportedAccountGroup[]]> = [];
+      for (const platform of ALL_PLATFORM_IDS) {
+        if (platform === 'antigravity' || platform === 'antigravity_ide' || platform === 'codex' || !isAccountPlatform(platform)) {
+          continue;
+        }
+        const groups = await getPlatformGroups(platform);
+        if (groups.length > 0) {
+          entries.push([
+            platform,
+            groups.map((g) => ({
+              id: g.id,
+              name: g.name,
+              createdAt: g.createdAt,
+              accountRefs: mapAccountIdsToRefs(platform, g.accountIds, registry),
+            })),
+          ]);
+        }
+      }
+      return Object.fromEntries(entries);
+    })(),
     listCodexModelProviders(),
+    loadAntigravityWakeupState(),
     getCodexWakeupState(),
     getCodexWakeupCliStatus(),
     (async () => {
@@ -1045,6 +1126,7 @@ async function exportConfigBundle(registry: AccountRegistry): Promise<DataTransf
       }
       return entries;
     })(),
+    exportPlatformLayout(),
   ]);
 
   return {
@@ -1052,11 +1134,12 @@ async function exportConfigBundle(registry: AccountRegistry): Promise<DataTransf
     group_settings: groupSettings,
     account_groups: exportAccountGroups(accountGroups, registry),
     codex_account_groups: exportCodexAccountGroups(codexAccountGroups, registry),
+    platform_account_groups: platformAccountGroups,
     codex_model_providers: codexModelProviders,
     instance_stores: Object.fromEntries(instanceStoreEntries) as Partial<
       Record<InstancePlatform, ExportedInstanceStore>
     >,
-    antigravity_wakeup: exportAntigravityWakeupState(registry),
+    antigravity_wakeup: exportAntigravityWakeupState(antigravityWakeupState, registry),
     codex_wakeup: exportCodexWakeupState(
       codexWakeupState,
       registry,
@@ -1066,23 +1149,101 @@ async function exportConfigBundle(registry: AccountRegistry): Promise<DataTransf
       },
     ),
     current_account_refresh_minutes: loadCurrentAccountRefreshMinutesMap(),
-    verification_records: safeGetLocalStorageItem('agtools.mfa.vault.v2'),
-    verification_history: safeGetLocalStorageItem('agtools.mfa.vault.history'),
-    platform_layout_config: safeGetLocalStorageItem('agtools.platform_layout.v1'),
-    platform_layout_custom_icons: safeGetLocalStorageItem('agtools.platform_layout.custom_icons.v1'),
-    compact_group_order: safeGetLocalStorageItem('compactGroupOrder'),
-    compact_group_colors: safeGetLocalStorageItem('compactGroupColors'),
-    compact_hidden_groups: safeGetLocalStorageItem('compactHiddenGroups'),
-    app_language: localStorage.getItem('app-language') ?? undefined,
+    verification_records: await exportMfaRecords(readSavedMfaRecordsForBackup),
+    verification_history: await exportMfaRecords(readMfaHistoryRecordsForBackup),
+    platform_layout_config: platformLayout,
+    codex_top_layout: codexTopLayout,
+    ui_preferences: await exportDurableUiSettings(),
+    codex_account_sort: {
+      active: readCodexCustomSortActive(),
+      account_refs: mapAccountIdsToRefs('codex', mergeIdLists(
+        readCodexCustomSortOrder(), registry.byPlatform.codex.map(account => account.id),
+      ), registry).filter(ref => CODEX_SORT_IDENTITY_FIELDS.some(key => normalizeString(ref[key]))),
+    },
+    platform_layout_custom_icons: exportLegacyLayoutSetting('agtools.platform_layout.custom_icons.v1'),
+    compact_group_order: exportLegacyLayoutSetting('compactGroupOrder'),
+    compact_group_colors: exportLegacyLayoutSetting('compactGroupColors'),
+    compact_hidden_groups: exportLegacyLayoutSetting('compactHiddenGroups'),
+    app_language: rawUserConfig.language,
   };
 }
 
+function validateImportedCodexTopLayout(value: unknown): CodexTopLayoutPreference {
+  if (!isRecord(value) || !Array.isArray(value.order) || !value.order.every(tab => typeof tab === 'string')) {
+    throw new Error('codex_top_layout_invalid');
+  }
+  return normalizeCodexTopLayout(value);
+}
+
+const CODEX_SORT_IDENTITY_FIELDS = [
+  'email', 'userId', 'accountId', 'organizationId', 'apiProviderId', 'apiBaseUrl',
+] as const;
+
+function validateImportedCodexAccountSort(value: unknown): ExportedCodexAccountSort {
+  if (!isRecord(value) || typeof value.active !== 'boolean' || !Array.isArray(value.account_refs)
+    || !value.account_refs.every(ref => isRecord(ref) && ref.platform === 'codex'
+      && CODEX_SORT_IDENTITY_FIELDS.every(key => ref[key] === undefined || typeof ref[key] === 'string')
+      && CODEX_SORT_IDENTITY_FIELDS.some(key => normalizeString(ref[key])))) {
+    throw new Error('codex_account_sort_invalid');
+  }
+  return value as unknown as ExportedCodexAccountSort;
+}
+
+function resolveCodexSortOrder(sort: ExportedCodexAccountSort, registry: AccountRegistry) {
+  const ids: string[] = [];
+  let unresolved = 0;
+  const candidates = registry.byPlatform.codex.map(account => ({
+    id: account.id, ref: buildAccountRef('codex', account),
+  }));
+  for (const ref of sort.account_refs) {
+    // Require all exported identity hints to agree. A shared email/user must not
+    // make a missing team account resolve to the personal account instead.
+    const matches = candidates.filter(({ ref: candidateRef }) => candidateRef && CODEX_SORT_IDENTITY_FIELDS.every(key =>
+      !normalizeString(ref[key]) || stringEquals(ref[key], candidateRef[key]),
+    ));
+    if (matches.length !== 1) {
+      unresolved += 1;
+    } else {
+      ids.push(matches[0].id);
+    }
+  }
+  const localIds = new Set(registry.byPlatform.codex.map(account => account.id));
+  const localOrder = readCodexCustomSortOrder().filter(id => localIds.has(id));
+  return { ids: mergeIdLists(ids, mergeIdLists(localOrder, [...localIds])), unresolved };
+}
+
+function validateMfaBackupRecords(value: unknown, errorCode: string) {
+  if (value === undefined) return undefined;
+  if (value !== null && !Array.isArray(value)) throw new Error(errorCode);
+  const records = normalizeMfaRecords(value ?? []);
+  if (value?.length && !records.length) throw new Error(errorCode);
+  return records;
+}
+
 async function importConfigBundle(bundle: DataTransferConfigBundle): Promise<DataTransferConfigImportResult> {
+  // Validate before any writes. Older bundles intentionally retain the current layout.
+  const platformLayout = bundle.platform_layout_config === undefined ? undefined
+    : validateImportedPlatformLayout(bundle.platform_layout_config);
+  const codexTopLayout = bundle.codex_top_layout === undefined ? undefined
+    : validateImportedCodexTopLayout(bundle.codex_top_layout);
+  const codexAccountSort = bundle.codex_account_sort === undefined ? undefined
+    : validateImportedCodexAccountSort(bundle.codex_account_sort);
+  const rawVerificationRecords: unknown = bundle.verification_records === undefined
+    ? Reflect.get(bundle, ['mfa', 'vault', 'records'].join('_'))
+    : bundle.verification_records;
+  const rawVerificationHistory: unknown = bundle.verification_history === undefined
+    ? Reflect.get(bundle, ['mfa', 'vault', 'history'].join('_'))
+    : bundle.verification_history;
+  const verificationRecords = validateMfaBackupRecords(rawVerificationRecords, 'mfa_saved_records_invalid');
+  const verificationHistory = validateMfaBackupRecords(rawVerificationHistory, 'mfa_history_invalid');
   const registry = await loadAccountRegistry();
   let unresolvedAccountRefs = 0;
   let disabledTaskCount = 0;
 
   const userConfigImport = importUserConfig(bundle.user_config, registry);
+  if (userConfigImport.config.language === undefined && typeof bundle.app_language === 'string') {
+    userConfigImport.config.language = bundle.app_language;
+  }
   unresolvedAccountRefs += userConfigImport.unresolved;
 
   const needsRestart = await invoke<boolean>('data_transfer_apply_user_config', {
@@ -1109,6 +1270,28 @@ async function importConfigBundle(bundle: DataTransferConfigBundle): Promise<Dat
   });
   invalidateCodexGroupCache();
 
+  if (bundle.platform_account_groups) {
+    for (const [platform, exportedGroups] of Object.entries(bundle.platform_account_groups)) {
+      if (platform === 'gemini_desktop' && !isPlatformAvailable(platform)) continue;
+      if (!Array.isArray(exportedGroups)) continue;
+      const restored = exportedGroups.map((group) => {
+        const resolved = resolveAccountRefsToIds(group.accountRefs, registry);
+        unresolvedAccountRefs += resolved.unresolved;
+        return {
+          id: group.id,
+          name: group.name,
+          createdAt: group.createdAt,
+          accountIds: resolved.ids,
+        };
+      });
+      await invoke('save_platform_account_groups', {
+        platform,
+        data: JSON.stringify(restored, null, 2),
+      });
+      invalidatePlatformGroupCache(platform);
+    }
+  }
+
   await invoke('save_codex_model_providers', {
     data: JSON.stringify(bundle.codex_model_providers, null, 2),
   });
@@ -1128,17 +1311,9 @@ async function importConfigBundle(bundle: DataTransferConfigBundle): Promise<Dat
   const antigravityWakeupImport = importAntigravityWakeupState(bundle.antigravity_wakeup, registry);
   unresolvedAccountRefs += antigravityWakeupImport.unresolved;
   disabledTaskCount += antigravityWakeupImport.disabledTasks;
-  localStorage.setItem(WAKEUP_ENABLED_KEY, antigravityWakeupImport.state.enabled ? 'true' : 'false');
-  localStorage.setItem(WAKEUP_TASKS_KEY, JSON.stringify(antigravityWakeupImport.state.tasks));
-  localStorage.setItem(
-    WAKEUP_OFFICIAL_LS_VERSION_STORAGE_KEY,
-    antigravityWakeupImport.state.official_ls_version_mode,
-  );
-  saveWakeupOfficialLsVersionMode(antigravityWakeupImport.state.official_ls_version_mode);
   await invoke('wakeup_sync_state', {
     enabled: antigravityWakeupImport.state.enabled,
     tasks: antigravityWakeupImport.state.tasks,
-    officialLsVersionMode: antigravityWakeupImport.state.official_ls_version_mode,
     runStartupTasks: false,
   });
 
@@ -1155,27 +1330,43 @@ async function importConfigBundle(bundle: DataTransferConfigBundle): Promise<Dat
     normalizeString(codexWakeupImport.state.runtime.node_path) ?? undefined,
   );
 
-  const legacyRecordsKey = ['mfa', 'vault', 'records'].join('_');
-  const legacyRecords = (bundle as Record<string, any>)[legacyRecordsKey];
-  const records = bundle.verification_records !== undefined ? bundle.verification_records : legacyRecords;
-  if (records !== undefined) safeSetLocalStorageItem('agtools.mfa.vault.v2', records);
-
-  const legacyHistoryKey = ['mfa', 'vault', 'history'].join('_');
-  const legacyHistory = (bundle as Record<string, any>)[legacyHistoryKey];
-  const history = bundle.verification_history !== undefined ? bundle.verification_history : legacyHistory;
-  if (history !== undefined) safeSetLocalStorageItem('agtools.mfa.vault.history', history);
-  if (bundle.platform_layout_config !== undefined) safeSetLocalStorageItem('agtools.platform_layout.v1', bundle.platform_layout_config);
-  if (bundle.platform_layout_custom_icons !== undefined) safeSetLocalStorageItem('agtools.platform_layout.custom_icons.v1', bundle.platform_layout_custom_icons);
-  if (bundle.compact_group_order !== undefined) safeSetLocalStorageItem('compactGroupOrder', bundle.compact_group_order);
-  if (bundle.compact_group_colors !== undefined) safeSetLocalStorageItem('compactGroupColors', bundle.compact_group_colors);
-  if (bundle.compact_hidden_groups !== undefined) safeSetLocalStorageItem('compactHiddenGroups', bundle.compact_hidden_groups);
-  if (bundle.app_language !== undefined) {
-    localStorage.setItem('app-language', bundle.app_language);
+  if (verificationRecords !== undefined) await replaceSavedMfaRecords(verificationRecords);
+  if (verificationHistory !== undefined) await replaceMfaHistoryRecords(verificationHistory);
+  if (platformLayout !== undefined) {
+    try {
+      await restorePlatformLayout(platformLayout);
+    } catch {
+      throw new Error('platform_layout_import_failed');
+    }
   }
-
-  saveCurrentAccountRefreshMinutesMap(bundle.current_account_refresh_minutes);
+  if (bundle.platform_layout_custom_icons !== undefined) await saveDurableUiSetting('agtools.platform_layout.custom_icons.v1', JSON.stringify(bundle.platform_layout_custom_icons));
+  if (bundle.compact_group_order !== undefined) await saveDurableUiSetting('compactGroupOrder', JSON.stringify(bundle.compact_group_order));
+  if (bundle.compact_group_colors !== undefined) await saveDurableUiSetting('compactGroupColors', JSON.stringify(bundle.compact_group_colors));
+  if (bundle.compact_hidden_groups !== undefined) await saveDurableUiSetting('compactHiddenGroups', JSON.stringify(bundle.compact_hidden_groups));
+  await persistCurrentAccountRefreshMinutesMap(bundle.current_account_refresh_minutes);
   window.dispatchEvent(new Event('config-updated'));
-  window.dispatchEvent(new Event('wakeup-tasks-updated'));
+  window.dispatchEvent(new Event(WAKEUP_TASKS_UPDATED));
+  if (bundle.ui_preferences !== undefined) {
+    await importDurableUiSettings(bundle.ui_preferences);
+  }
+  if (codexTopLayout !== undefined) {
+    try {
+      await writeCodexTopLayoutPreference(codexTopLayout);
+    } catch {
+      // Other settings have already been applied; do not report a complete import.
+      throw new Error('codex_top_layout_import_failed');
+    }
+  }
+  if (codexAccountSort !== undefined) {
+    try {
+      await hydrateUserMemory();
+      const restored = resolveCodexSortOrder(codexAccountSort, registry);
+      unresolvedAccountRefs += restored.unresolved;
+      await restoreCodexCustomSortOrder(restored.ids, codexAccountSort.active);
+    } catch {
+      throw new Error('codex_account_sort_import_failed');
+    }
+  }
 
   return {
     applied: true,
@@ -1210,8 +1401,17 @@ function detectLegacyPlatform(value: unknown): PlatformId | null {
 
   const id = normalizeString(sample.id);
   if (id?.startsWith('codebuddy_cn_')) return 'codebuddy_cn';
+  if (id?.startsWith('workbuddy_ai_')) return 'workbuddy_ai';
   if (id?.startsWith('workbuddy_')) return 'workbuddy';
+  if (id?.startsWith('minimax_code_')) return 'minimaxcode';
   if (id?.startsWith('codebuddy_')) return 'codebuddy';
+  if (
+    id?.startsWith('t3code_') ||
+    'clerk_client_jwt' in sample ||
+    'clerk_session_token' in sample
+  ) {
+    return 't3code';
+  }
   if (
     id?.startsWith('zcode_') ||
     'zcode_jwt_token' in sample ||
@@ -1245,17 +1445,22 @@ function detectLegacyPlatform(value: unknown): PlatformId | null {
     return 'trae';
   }
   if ('auth_user_info_raw' in sample || 'auth_credit_usage_raw' in sample || 'credits_usage_percent' in sample) {
-    return 'qoder';
+    // CN 会话的 login_source 是 "qoder_cn"（旧版本写过 "qodercn"），否则两个平台的账号在下发时会撞在一起。
+    const loginSource = (sample.auth_user_info_raw as Record<string, unknown> | undefined)?.login_source;
+    return loginSource === 'qoder_cn' || loginSource === 'qodercn' ? 'qoder_cn' : 'qoder';
   }
   if ('zcode_jwt_token' in sample || ('quota_raw' in sample && 'provider' in sample)) {
     return 'zcode';
   }
   if ('uid' in sample || 'enterprise_id' in sample || 'dosage_notify_code' in sample) {
     if (stringContains(sample.domain, 'workbuddy')) return 'workbuddy';
+    if (stringContains(sample.domain, 'minimax')) return 'minimaxcode';
     if (stringContains(sample.domain, 'codebuddy.cn')) return 'codebuddy_cn';
     if (stringContains(sample.domain, 'codebuddy')) return 'codebuddy';
     return id?.startsWith('workbuddy_')
       ? 'workbuddy'
+      : id?.startsWith('minimax_code_')
+        ? 'minimaxcode'
       : id?.startsWith('codebuddy_cn_')
         ? 'codebuddy_cn'
         : 'codebuddy';
@@ -1296,7 +1501,10 @@ export function getDataTransferFileNameBase(selection: DataTransferSelection): s
   return 'cockpit_config_backup';
 }
 
-export async function exportDataTransferJson(selection: DataTransferSelection): Promise<string> {
+export async function exportDataTransferBundle(
+  selection: DataTransferSelection,
+  purpose: 'transfer' | 'backup' = 'transfer',
+): Promise<DataTransferBundle> {
   ensureSelection(selection);
   const bundle: DataTransferBundle = {
     schema: DATA_TRANSFER_SCHEMA,
@@ -1309,7 +1517,7 @@ export async function exportDataTransferJson(selection: DataTransferSelection): 
   };
 
   if (selection.includeAccounts) {
-    bundle.accounts = await buildAccountTransferBundle();
+    bundle.accounts = await buildAccountTransferBundle(purpose);
   }
 
   if (selection.includeConfig) {
@@ -1317,7 +1525,11 @@ export async function exportDataTransferJson(selection: DataTransferSelection): 
     bundle.config = await exportConfigBundle(registry);
   }
 
-  return JSON.stringify(bundle, null, 2);
+  return bundle;
+}
+
+export async function exportDataTransferJson(selection: DataTransferSelection): Promise<string> {
+  return JSON.stringify(await exportDataTransferBundle(selection), null, 2);
 }
 
 export async function importDataTransferJson(

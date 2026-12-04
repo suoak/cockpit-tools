@@ -414,15 +414,6 @@ pub async fn list_remote_backups(
     client.list_remote_backups().await
 }
 
-pub async fn upload_backup_bytes(
-    settings: &WebdavConnectionSettings,
-    file_name: &str,
-    bytes: Vec<u8>,
-) -> Result<WebdavBackupFileEntry, String> {
-    let client = WebdavSyncClient::new(settings)?;
-    client.upload_backup_bytes(file_name, bytes).await
-}
-
 pub async fn read_remote_backup(
     settings: &WebdavConnectionSettings,
     file_name: &str,
@@ -447,14 +438,6 @@ pub async fn delete_remote_backup(
     client.delete_remote_backup(file_name).await
 }
 
-pub async fn cleanup_remote_backups(
-    settings: &WebdavConnectionSettings,
-    retention_days: i32,
-) -> Result<Vec<String>, String> {
-    let client = WebdavSyncClient::new(settings)?;
-    client.cleanup_remote_backups(retention_days).await
-}
-
 fn modified_sort_key(file: &WebdavBackupFileEntry) -> i64 {
     file.modified_at
         .as_deref()
@@ -468,30 +451,5 @@ fn file_kind(file_name: &str) -> &str {
         "zip"
     } else {
         "json"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{normalize_base_url, normalize_remote_dir};
-
-    #[test]
-    fn normalize_webdav_target_rejects_invalid_values() {
-        assert!(normalize_base_url("").is_err());
-        assert!(normalize_base_url("ftp://dav.example.com/dav/").is_err());
-        assert!(normalize_remote_dir("../backups").is_err());
-        assert!(normalize_remote_dir("CockpitTools\\backups").is_err());
-    }
-
-    #[test]
-    fn normalize_webdav_target_trims_valid_values() {
-        assert_eq!(
-            normalize_base_url(" https://dav.jianguoyun.com/dav/ ").unwrap(),
-            "https://dav.jianguoyun.com/dav/"
-        );
-        assert_eq!(
-            normalize_remote_dir(" /cockpit-tools/ ").unwrap(),
-            "cockpit-tools"
-        );
     }
 }

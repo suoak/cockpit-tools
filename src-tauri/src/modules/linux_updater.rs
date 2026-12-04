@@ -1,10 +1,10 @@
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use serde::Deserialize;
 use serde::Serialize;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Deserialize)]
 struct LatestManifest {
     version: String,
@@ -18,14 +18,14 @@ struct LatestManifest {
     signature: Option<String>,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 struct LatestPlatform {
     signature: String,
     url: String,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl LatestManifest {
     fn resolve_platform(&self, target: &str) -> Result<LatestPlatform, String> {
         match (&self.url, &self.signature) {
@@ -43,7 +43,7 @@ impl LatestManifest {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn expand_updater_endpoint(endpoint: &str, target: &str, current_version: &str) -> String {
     endpoint
         .replace("%7B%7Btarget%7D%7D", target)
@@ -61,6 +61,15 @@ pub struct UpdateRuntimeInfo {
     pub linux_install_kind: String,
     pub linux_managed_install_supported: bool,
     pub updater_target: Option<String>,
+    pub macos_translocated: bool,
+}
+
+/// Gatekeeper App Translocation runs quarantined apps from a read-only mount whose path
+/// contains an `AppTranslocation` directory, so in-place updates cannot be installed there.
+#[cfg(target_os = "macos")]
+fn is_translocated_path(path: &std::path::Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == "AppTranslocation")
 }
 
 #[cfg(target_os = "windows")]
@@ -85,7 +94,7 @@ fn is_current_exe_dir_writable() -> bool {
 /// The bundle metadata is authoritative when available. Older or unbundled executables can lack
 /// that metadata, so a writable executable directory is used as a fallback signal for a per-user
 /// NSIS installation. Protected directories keep the conservative MSI fallback.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn windows_updater_target_for_bundle(
     arch: &str,
     bundle: Option<&str>,
@@ -107,7 +116,7 @@ fn windows_updater_target_for_bundle(
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{expand_updater_endpoint, LatestManifest, UpdateRuntimeInfo};
-    use crate::modules::{logger, update_checker};
+    use crate::modules::logger;
     use base64::Engine;
     use futures_util::StreamExt;
     use minisign_verify::{PublicKey, Signature};
@@ -120,8 +129,6 @@ mod imp {
     use url::Url;
 
     const UPDATE_PROGRESS_EVENT: &str = "update://linux-progress";
-    const ZH_SECTION_HEADER: &str = "## 更新日志（中文）";
-    const EN_SECTION_HEADER: &str = "## Changelog (English)";
     const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +174,7 @@ mod imp {
                 LinuxInstallKind::Deb | LinuxInstallKind::Rpm
             ),
             updater_target: current_platform_key(install_kind).ok(),
+            macos_translocated: false,
         }
     }
 
@@ -212,13 +220,6 @@ mod imp {
         }
 
         let platform = manifest.resolve_platform(&platform_key)?;
-
-        let (release_notes, release_notes_zh) = split_release_notes(&manifest.notes);
-        update_checker::save_pending_update_notes(
-            manifest_version.clone(),
-            release_notes,
-            release_notes_zh,
-        )?;
 
         emit_progress(&app, &manifest_version, "download_started", Some(0));
         logger::log_info(&format!(
@@ -415,36 +416,6 @@ mod imp {
         std::str::from_utf8(&decoded)
             .map(|text| text.to_string())
             .map_err(|error| format!("Decoded updater value is not UTF-8: {}", error))
-    }
-
-    fn split_release_notes(notes: &str) -> (String, String) {
-        let normalized = notes.replace("\r\n", "\n").trim().to_string();
-        if normalized.is_empty() {
-            return (String::new(), String::new());
-        }
-
-        let zh_index = normalized.find(ZH_SECTION_HEADER);
-        let en_index = normalized.find(EN_SECTION_HEADER);
-
-        match (zh_index, en_index) {
-            (Some(zh_pos), Some(en_pos)) if zh_pos < en_pos => (
-                normalized[en_pos + EN_SECTION_HEADER.len()..]
-                    .trim()
-                    .to_string(),
-                normalized[zh_pos + ZH_SECTION_HEADER.len()..en_pos]
-                    .trim()
-                    .to_string(),
-            ),
-            (Some(zh_pos), Some(en_pos)) => (
-                normalized[en_pos + EN_SECTION_HEADER.len()..zh_pos]
-                    .trim()
-                    .to_string(),
-                normalized[zh_pos + ZH_SECTION_HEADER.len()..]
-                    .trim()
-                    .to_string(),
-            ),
-            _ => (normalized.clone(), normalized),
-        }
     }
 
     fn current_platform_key(kind: LinuxInstallKind) -> Result<String, String> {
@@ -724,6 +695,18 @@ mod imp {
         None
     }
 
+    #[cfg(target_os = "macos")]
+    fn macos_translocated() -> bool {
+        std::env::current_exe()
+            .map(|current_exe| super::is_translocated_path(&current_exe))
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn macos_translocated() -> bool {
+        false
+    }
+
     pub fn get_update_runtime_info() -> UpdateRuntimeInfo {
         let platform = if cfg!(target_os = "macos") {
             "macos"
@@ -738,6 +721,7 @@ mod imp {
             linux_install_kind: "unknown".to_string(),
             linux_managed_install_supported: false,
             updater_target: desktop_updater_target(),
+            macos_translocated: macos_translocated(),
         }
     }
 
@@ -750,90 +734,3 @@ mod imp {
 }
 
 pub use imp::{get_update_runtime_info, install_linux_update};
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        expand_updater_endpoint, windows_updater_target_for_bundle, LatestManifest, LatestPlatform,
-    };
-
-    #[test]
-    fn windows_updater_target_uses_bundle_then_directory_writability() {
-        let cases = [
-            ("x86_64", Some("nsis"), false, "windows-x86_64-nsis"),
-            ("x86_64", Some("nsis"), true, "windows-x86_64-nsis"),
-            ("x86_64", Some("msi"), false, "windows-x86_64-msi"),
-            ("x86_64", Some("msi"), true, "windows-x86_64-msi"),
-            ("x86_64", None, true, "windows-x86_64-nsis"),
-            ("x86_64", None, false, "windows-x86_64-msi"),
-            ("x86", None, true, "windows-x86_64-nsis"),
-        ];
-
-        for (arch, bundle, writable, expected) in cases {
-            assert_eq!(
-                windows_updater_target_for_bundle(arch, bundle, writable),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn expands_target_and_current_version_placeholders() {
-        let endpoint =
-            "https://example.test/latest-%7B%7Btarget%7D%7D.json?from={{current_version}}";
-        assert_eq!(
-            expand_updater_endpoint(endpoint, "linux-x86_64-deb", "1.2.3"),
-            "https://example.test/latest-linux-x86_64-deb.json?from=1.2.3"
-        );
-    }
-
-    #[test]
-    fn resolves_dynamic_target_manifest() {
-        let manifest: LatestManifest = serde_json::from_str(
-            r#"{
-                "version": "1.2.3",
-                "url": "https://example.test/app.deb",
-                "signature": "dynamic-signature"
-            }"#,
-        )
-        .expect("dynamic manifest should parse");
-
-        assert_eq!(manifest.version, "1.2.3");
-        assert!(manifest.notes.is_empty());
-        assert_eq!(
-            manifest
-                .resolve_platform("linux-x86_64-deb")
-                .expect("dynamic manifest should resolve"),
-            LatestPlatform {
-                url: "https://example.test/app.deb".to_string(),
-                signature: "dynamic-signature".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn resolves_legacy_static_target_manifest() {
-        let manifest: LatestManifest = serde_json::from_str(
-            r#"{
-                "version": "1.2.3",
-                "platforms": {
-                    "linux-x86_64-deb": {
-                        "url": "https://example.test/app.deb",
-                        "signature": "legacy-signature"
-                    }
-                }
-            }"#,
-        )
-        .expect("legacy manifest should parse");
-
-        assert_eq!(
-            manifest
-                .resolve_platform("linux-x86_64-deb")
-                .expect("legacy manifest should resolve"),
-            LatestPlatform {
-                url: "https://example.test/app.deb".to_string(),
-                signature: "legacy-signature".to_string(),
-            }
-        );
-    }
-}

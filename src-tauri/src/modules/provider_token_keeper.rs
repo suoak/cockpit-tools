@@ -11,8 +11,8 @@ use tokio::sync::Notify;
 
 use crate::modules::{
     codebuddy_account, codebuddy_cn_account, codex_account, config, cursor_account,
-    github_copilot_account, grok_account, kiro_account, kiro_instance, logger, process,
-    trae_account, workbuddy_account,
+    github_copilot_account, grok_account, kiro_account, kiro_instance, logger,
+    minimax_code_account, process, trae_account, workbuddy_account,
 };
 
 const TOKEN_KEEPER_TICK_SECONDS: u64 = 60;
@@ -130,6 +130,8 @@ async fn run_refresh_cycle(app_handle: &AppHandle) {
     refreshed_any |=
         refresh_platform_if_due("codebuddy_cn", refresh_due_codebuddy_cn_accounts).await;
     refreshed_any |= refresh_platform_if_due("workbuddy", refresh_due_workbuddy_accounts).await;
+    refreshed_any |=
+        refresh_platform_if_due("minimaxcode", refresh_due_minimax_code_accounts).await;
     refreshed_any |= refresh_platform_if_due("trae", refresh_due_trae_accounts).await;
 
     if refreshed_any {
@@ -175,6 +177,11 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = bool>,
 {
+    // 平台在「平台布局」中被禁用时不参与任何 token 保活活动
+    if !crate::modules::tray_layout::is_platform_enabled(platform) {
+        return false;
+    }
+
     if !allow_platform_scan(platform) {
         return false;
     }
@@ -238,6 +245,20 @@ fn mark_attempt_failure_with_backoff(key: &str, backoff_seconds: i64) {
 }
 
 fn trae_refresh_failure_backoff_seconds(err: &str) -> i64 {
+    let lower = err.to_ascii_lowercase();
+    let transient_http = lower.match_indices("http ").any(|(index, prefix)| {
+        lower[index + prefix.len()..]
+            .split(|ch: char| !ch.is_ascii_digit())
+            .next()
+            .and_then(|code| code.parse().ok())
+            .is_some_and(super::oauth::is_transient_http_status)
+    });
+    if transient_http
+        || super::oauth::is_transient_http_error(&lower)
+        || super::oauth::is_transient_network_message(&lower)
+    {
+        return REFRESH_FAILURE_BACKOFF_SECONDS;
+    }
     if err.contains("会话已过期")
         || err.contains("未认证")
         || err.contains("设备密钥缺失")
@@ -301,10 +322,10 @@ async fn refresh_due_codex_accounts() -> bool {
             continue;
         }
 
-        attempted_refreshes += 1;
         match codex_account::keepalive_managed_account(&account.id, "TokenKeeper 授权保活").await
         {
-            Ok(updated) => {
+            Ok(codex_account::CodexKeepaliveOutcome::Updated(updated)) => {
+                attempted_refreshes += 1;
                 clear_attempt_backoff(&key);
                 refreshed_any = true;
                 logger::log_info(&format!(
@@ -312,7 +333,19 @@ async fn refresh_due_codex_accounts() -> bool {
                     updated.id, updated.email
                 ));
             }
+            Ok(codex_account::CodexKeepaliveOutcome::Unchanged) => {
+                attempted_refreshes += 1;
+                clear_attempt_backoff(&key);
+            }
+            Ok(codex_account::CodexKeepaliveOutcome::DeferredToDefaultProfile) => {
+                clear_attempt_backoff(&key);
+                logger::log_info(&format!(
+                    "[TokenKeeper][Codex] 默认客户端持有同一刷新令牌，由官方客户端续期: account_id={}",
+                    account.id
+                ));
+            }
             Err(err) => {
+                attempted_refreshes += 1;
                 mark_attempt_failure(&key);
                 logger::log_warn(&format!(
                     "[TokenKeeper][Codex] Token 保活失败，进入退避: account_id={}, error={}",
@@ -420,6 +453,10 @@ async fn refresh_due_grok_accounts() -> bool {
             Ok(updated) => {
                 clear_attempt_backoff(&key);
                 refreshed_any = true;
+                // Grok 供应商账号（Codex 侧）用同一份 OAuth 令牌：刷新后写穿到运行中的 sidecar。
+                crate::modules::codex_local_access::sync_grok_upstream_auth_files_in_background(
+                    updated.id.clone(),
+                );
                 logger::log_info(&format!(
                     "[TokenKeeper][Grok] Token 保活成功: account_id={}, email={}",
                     updated.id, updated.email
@@ -717,6 +754,9 @@ async fn refresh_due_workbuddy_accounts() -> bool {
             continue;
         }
 
+        if account.quota_query_last_error.as_deref() == Some(super::workbuddy_oauth::REAUTH_REQUIRED) {
+            continue;
+        }
         let key = format!("workbuddy:{}", account.id);
         if !allow_attempt(&key) {
             continue;
@@ -728,8 +768,14 @@ async fn refresh_due_workbuddy_accounts() -> bool {
                 clear_attempt_backoff(&key);
                 refreshed_any = true;
                 if current_id.as_deref() == Some(updated.id.as_str()) {
-                    if let Err(err) = workbuddy_account::sync_account_to_default_client(&updated.id)
-                    {
+                    let account_id = updated.id.clone();
+                    let sync_result = tauri::async_runtime::spawn_blocking(move || {
+                        workbuddy_account::sync_account_to_default_client(&account_id)
+                    })
+                    .await
+                    .map_err(|error| format!("WorkBuddy 登录回写后台任务失败: {}", error))
+                    .and_then(|result| result);
+                    if let Err(err) = sync_result {
                         logger::log_warn(&format!(
                             "[TokenKeeper][WorkBuddy] 当前本地登录回写失败: account_id={}, error={}",
                             updated.id, err
@@ -745,6 +791,63 @@ async fn refresh_due_workbuddy_accounts() -> bool {
                 mark_attempt_failure(&key);
                 logger::log_warn(&format!(
                     "[TokenKeeper][WorkBuddy] Token 保活失败，进入退避: account_id={}, error={}",
+                    account.id, err
+                ));
+            }
+        }
+    }
+
+    refreshed_any
+}
+
+async fn refresh_due_minimax_code_accounts() -> bool {
+    let accounts = match list_accounts_blocking(
+        "minimaxcode",
+        minimax_code_account::list_accounts_checked,
+    )
+    .await
+    {
+        Ok(accounts) => accounts,
+        Err(err) => {
+            logger::log_warn(&format!(
+                "[TokenKeeper][MiniMax Code] 读取账号列表失败，跳过本轮保活: {}",
+                err
+            ));
+            return false;
+        }
+    };
+
+    let mut refreshed_any = false;
+    let mut attempted_refreshes = 0usize;
+
+    for account in accounts {
+        if reached_platform_refresh_limit(attempted_refreshes) {
+            break;
+        }
+        // MiniMax stores `expires_at` in epoch milliseconds (see `expiresAtMs`).
+        if !expires_at_milliseconds_due(account.expires_at) {
+            continue;
+        }
+
+        let key = format!("minimaxcode:{}", account.id);
+        if !allow_attempt(&key) {
+            continue;
+        }
+
+        attempted_refreshes += 1;
+        match minimax_code_account::refresh_account_token(&account.id).await {
+            Ok(updated) => {
+                clear_attempt_backoff(&key);
+                refreshed_any = true;
+                logger::log_info(&format!(
+                    "[TokenKeeper][MiniMax Code] Token 保活成功: account_id={}, email={}",
+                    updated.id, updated.email
+                ));
+            }
+            Err(err) => {
+                mark_attempt_failure(&key);
+                logger::log_warn(&format!(
+                    "[TokenKeeper][MiniMax Code] Token 保活失败，进入退避: account_id={}, error={}",
                     account.id, err
                 ));
             }
@@ -834,8 +937,7 @@ async fn refresh_due_trae_accounts() -> bool {
                                 updated.id
                             ));
                         } else {
-                            let platform =
-                                trae_account::resolve_account_platform_kind(&updated);
+                            let platform = trae_account::resolve_account_platform_kind(&updated);
                             if process::is_trae_running_for_platform(platform) {
                                 logger::log_info(&format!(
                                     "[TokenKeeper][Trae] {} 运行中，跳过当前账号本地回写: account_id={}",

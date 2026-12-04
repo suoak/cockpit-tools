@@ -19,7 +19,6 @@ type InstancesAppType =
   | 'windsurf'
   | 'kiro'
   | 'cursor'
-  | 'gemini'
   | 'grok'
   | 'codebuddy'
   | 'codebuddy_cn'
@@ -29,7 +28,9 @@ type InstancesAppType =
   | 'trae_cn'
   | 'trae_solo_cn'
   | 'workbuddy'
-  | 'zcode';
+  | 'minimax_code'
+  | 'zcode'
+  | 't3code';
 
 interface PlatformInstancesContentProps<TAccount extends AccountLike> {
   instanceStore: InstanceStoreState;
@@ -46,6 +47,7 @@ interface PlatformInstancesContentProps<TAccount extends AccountLike> {
   unsupportedDescKey: string;
   unsupportedDescDefault: string;
   onInstanceStarted?: (instance: InstanceProfile) => void | Promise<void>;
+  onBeforeStart?: (instance: InstanceProfile) => boolean | Promise<boolean>;
   onInstanceStartError?: (
     error: unknown,
     instance: InstanceProfile,
@@ -53,6 +55,7 @@ interface PlatformInstancesContentProps<TAccount extends AccountLike> {
   resolveStartSuccessMessage?: (instance: InstanceProfile) => string;
   isAccountAllowedForLaunchMode?: (account: TAccount, launchMode: InstanceLaunchMode) => boolean;
   toolbarExtraActions?: ReactNode;
+  onManageInstanceProviders?: (instance: InstanceProfile) => void;
 }
 
 export function PlatformInstancesContent<TAccount extends AccountLike>({
@@ -70,10 +73,12 @@ export function PlatformInstancesContent<TAccount extends AccountLike>({
   unsupportedDescKey,
   unsupportedDescDefault,
   onInstanceStarted,
+  onBeforeStart,
   onInstanceStartError,
   resolveStartSuccessMessage,
   isAccountAllowedForLaunchMode,
   toolbarExtraActions,
+  onManageInstanceProviders,
 }: PlatformInstancesContentProps<TAccount>) {
   const { t } = useTranslation();
 
@@ -104,10 +109,12 @@ export function PlatformInstancesContent<TAccount extends AccountLike>({
         getAccountSearchText={getAccountSearchText}
         appType={appType}
         onInstanceStarted={onInstanceStarted}
+        onBeforeStart={onBeforeStart}
         onInstanceStartError={onInstanceStartError}
         resolveStartSuccessMessage={resolveStartSuccessMessage}
         isAccountAllowedForLaunchMode={isAccountAllowedForLaunchMode}
         toolbarExtraActions={toolbarExtraActions}
+        onManageInstanceProviders={onManageInstanceProviders}
       />
     </div>
   );

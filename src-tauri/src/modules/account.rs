@@ -1,53 +1,69 @@
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use base64::{engine::general_purpose, Engine as _};
-use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use crate::modules::antigravity_account_index_store::{
+    AccountIndexStore, IndexDocument, IndexRead, IndexStore, LEGACY_FILE,
+};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::models::{Account, AccountIndex, AccountSummary, QuotaData, QuotaErrorInfo, TokenData};
+use crate::models::quota::QuotaSummaryGroup;
 use crate::modules;
+use crate::modules::quota::{summary_bucket_family, SummaryBucketFamily};
 
-static ACCOUNT_INDEX_LOCK: std::sync::LazyLock<Mutex<()>> =
-    std::sync::LazyLock::new(|| Mutex::new(()));
+#[path = "account_auto_switch_groups.rs"]
+mod account_auto_switch_groups;
+use account_auto_switch_groups::AutoSwitchGroups;
+
+#[path = "antigravity_auto_switch_notify.rs"]
+mod antigravity_auto_switch_notify;
+
+#[path = "antigravity_account_recycle_bin.rs"]
+pub(crate) mod recycle_bin;
+
+// The desktop and IDE entry points share the current-account index and may
+// target the same legacy client database.
+pub(crate) static ANTIGRAVITY_SWITCH_GATE: std::sync::LazyLock<
+    std::sync::Arc<tokio::sync::Semaphore>,
+> = std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+
+pub(crate) fn try_begin_antigravity_switch(
+    gate: &std::sync::Arc<tokio::sync::Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    gate.clone()
+        .try_acquire_owned()
+        .map_err(|_| "ANTIGRAVITY_SWITCH_BUSY".to_string())
+}
+
 static AUTO_SWITCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct AutoSwitchGuard<'a>(&'a AtomicBool);
+impl<'a> AutoSwitchGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Self(flag))
+    }
+}
+impl Drop for AutoSwitchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 static QUOTA_ALERT_LAST_SENT: std::sync::LazyLock<Mutex<HashMap<String, i64>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static LIST_ACCOUNTS_CACHE: std::sync::LazyLock<Mutex<Option<ListAccountsCacheEntry>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 static LIST_ACCOUNTS_LOAD_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
+static LIST_ACCOUNTS_CACHE_VERSION: AtomicU64 = AtomicU64::new(0);
 
 const QUOTA_ALERT_COOLDOWN_SECONDS: i64 = 300;
 const LIST_ACCOUNTS_CACHE_TTL_MS: u64 = 800;
 
-// 使用与 AntigravityCockpit 插件相同的数据目录
-const DATA_DIR: &str = ".antigravity_cockpit";
-const DEV_DATA_DIR: &str = ".antigravity_cockpit_dev";
-const DATA_DIR_ENV: &str = "COCKPIT_TOOLS_DATA_DIR";
-const PROFILE_ENV: &str = "COCKPIT_TOOLS_PROFILE";
-
-const ACCOUNTS_INDEX: &str = "accounts.json";
 const ACCOUNTS_DIR: &str = "accounts";
-const ACCOUNT_TOKEN_KEY_FILE: &str = "account-token.key";
-const ACCOUNT_TOKEN_ENCRYPTION_VERSION: u32 = 1;
-const ACCOUNT_TOKEN_ROTATION_SECONDS: i64 = 30 * 24 * 60 * 60;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct EncryptedTokenEnvelope {
-    version: u32,
-    algorithm: String,
-    key_id: String,
-    nonce: String,
-    ciphertext: String,
-    encrypted_at: i64,
-}
 
 #[derive(Clone)]
 struct ListAccountsCacheEntry {
@@ -57,6 +73,7 @@ struct ListAccountsCacheEntry {
 
 fn invalidate_list_accounts_cache() {
     if let Ok(mut cache) = LIST_ACCOUNTS_CACHE.lock() {
+        LIST_ACCOUNTS_CACHE_VERSION.fetch_add(1, Ordering::Relaxed);
         *cache = None;
     }
 }
@@ -77,183 +94,124 @@ fn read_list_accounts_cache() -> Option<Vec<Account>> {
     Some(entry.accounts.clone())
 }
 
-fn write_list_accounts_cache(accounts: &[Account]) {
+fn write_list_accounts_cache(accounts: &[Account], version: u64) {
     if let Ok(mut cache) = LIST_ACCOUNTS_CACHE.lock() {
-        *cache = Some(ListAccountsCacheEntry {
-            cached_at: Instant::now(),
-            accounts: accounts.to_vec(),
-        });
-    }
-}
-
-fn account_token_key_path() -> Result<PathBuf, String> {
-    Ok(get_data_dir()?.join(ACCOUNT_TOKEN_KEY_FILE))
-}
-
-fn read_or_create_account_token_master_key() -> Result<[u8; 32], String> {
-    let key_path = account_token_key_path()?;
-    if key_path.exists() {
-        let raw = fs::read_to_string(&key_path)
-            .map_err(|e| format!("读取账号 token 加密密钥失败: {}", e))?;
-        let bytes = general_purpose::STANDARD
-            .decode(raw.trim())
-            .map_err(|e| format!("解析账号 token 加密密钥失败: {}", e))?;
-        if bytes.len() != 32 {
-            return Err("账号 token 加密密钥长度无效".to_string());
+        if LIST_ACCOUNTS_CACHE_VERSION.load(Ordering::Relaxed) == version {
+            *cache = Some(ListAccountsCacheEntry {
+                cached_at: Instant::now(),
+                accounts: accounts.to_vec(),
+            });
         }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        return Ok(key);
     }
-
-    let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
-    let encoded = general_purpose::STANDARD.encode(key);
-    crate::modules::atomic_write::write_string_atomic(&key_path, &encoded)
-        .map_err(|e| format!("写入账号 token 加密密钥失败: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(key)
 }
 
-fn account_token_cipher() -> Result<Aes256Gcm, String> {
-    let master_key = read_or_create_account_token_master_key()?;
-    Aes256Gcm::new_from_slice(&master_key).map_err(|e| format!("初始化账号 token 加密失败: {}", e))
-}
-
-fn encrypt_token_value(token: &TokenData) -> Result<EncryptedTokenEnvelope, String> {
-    let cipher = account_token_cipher()?;
-    let plaintext =
-        serde_json::to_vec(token).map_err(|e| format!("序列化账号 token 失败: {}", e))?;
-    let mut nonce_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref())
-        .map_err(|e| format!("加密账号 token 失败: {:?}", e))?;
-    Ok(EncryptedTokenEnvelope {
-        version: ACCOUNT_TOKEN_ENCRYPTION_VERSION,
-        algorithm: "AES-256-GCM".to_string(),
-        key_id: "local-account-token-key-v1".to_string(),
-        nonce: general_purpose::STANDARD.encode(nonce_bytes),
-        ciphertext: general_purpose::STANDARD.encode(ciphertext),
-        encrypted_at: chrono::Utc::now().timestamp(),
-    })
-}
-
-fn decrypt_token_envelope(envelope: &EncryptedTokenEnvelope) -> Result<TokenData, String> {
-    if envelope.version != ACCOUNT_TOKEN_ENCRYPTION_VERSION {
-        return Err("账号 token 加密版本不受支持".to_string());
+/// The only raw serialization path for the legacy exit URL: the encrypted account file.
+/// `Account` itself skips the field so IPC, websocket and export payloads never carry it.
+pub(crate) fn storage_value(account: &Account) -> Result<serde_json::Value, String> {
+    let mut value = serde_json::to_value(account).map_err(|e| format!("序列化账号失败: {}", e))?;
+    if let Some(raw) = account.egress_proxy_url.as_ref() {
+        value
+            .as_object_mut()
+            .ok_or_else(|| "序列化账号失败".to_string())?
+            .insert("egress_proxy_url".into(), serde_json::json!(raw));
     }
-    let cipher = account_token_cipher()?;
-    let nonce = general_purpose::STANDARD
-        .decode(envelope.nonce.trim())
-        .map_err(|e| format!("解析账号 token nonce 失败: {}", e))?;
-    if nonce.len() != 12 {
-        return Err("账号 token nonce 长度无效".to_string());
-    }
-    let ciphertext = general_purpose::STANDARD
-        .decode(envelope.ciphertext.trim())
-        .map_err(|e| format!("解析账号 token 密文失败: {}", e))?;
-    let plaintext = cipher
-        .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
-        .map_err(|e| format!("解密账号 token 失败: {:?}", e))?;
-    serde_json::from_slice::<TokenData>(&plaintext)
-        .map_err(|e| format!("解析账号 token 明文失败: {}", e))
-}
-
-fn should_rotate_token_envelope(envelope: &EncryptedTokenEnvelope) -> bool {
-    chrono::Utc::now().timestamp() - envelope.encrypted_at > ACCOUNT_TOKEN_ROTATION_SECONDS
+    Ok(value)
 }
 
 fn serialize_account_for_storage(account: &Account) -> Result<String, String> {
-    let mut value =
-        serde_json::to_value(account).map_err(|e| format!("序列化账号数据失败: {}", e))?;
-    let Some(object) = value.as_object_mut() else {
-        return Err("账号数据结构无效".to_string());
-    };
-    object.remove("token");
-    object.insert(
-        "token_encrypted".to_string(),
-        serde_json::to_value(encrypt_token_value(&account.token)?)
-            .map_err(|e| format!("序列化账号 token 密文失败: {}", e))?,
-    );
-    serde_json::to_string_pretty(&value).map_err(|e| format!("序列化账号数据失败: {}", e))
+    crate::modules::secure_account_storage::serialize_account_file(
+        "antigravity",
+        &storage_value(account)?,
+    )
 }
 
 fn deserialize_account_from_storage(
     account_path: &PathBuf,
     content: &str,
 ) -> Result<Account, String> {
-    let mut value = serde_json::from_str::<serde_json::Value>(content)
-        .map_err(|e| format!("解析账号数据失败: {}", e))?;
-    let mut needs_migration = false;
-    let mut needs_rotation = false;
+    use sha2::{Digest, Sha256};
 
-    if value.get("token").is_none() {
-        let encrypted = value
-            .get("token_encrypted")
-            .cloned()
-            .ok_or_else(|| "账号数据缺少 token".to_string())?;
-        let envelope = serde_json::from_value::<EncryptedTokenEnvelope>(encrypted)
-            .map_err(|e| format!("解析账号 token 密文失败: {}", e))?;
-        let token = decrypt_token_envelope(&envelope)?;
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                "token".to_string(),
-                serde_json::to_value(token).map_err(|e| format!("还原账号 token 失败: {}", e))?,
-            );
+    let mut source_content = content.to_string();
+    let (account, needs_rewrite) = match decode_account_storage_snapshot(content) {
+        Ok(decoded) => decoded,
+        Err(original_error) => {
+            let backup_path = account_path.with_extension("json.bak");
+            let backup = match fs::read_to_string(&backup_path) {
+                Ok(backup) => backup,
+                Err(_) => return Err(original_error),
+            };
+            // A JSON envelope alone is not a valid backup: decrypt and decode
+            // it before touching either file, and reject another account's data.
+            let decoded = match decode_account_storage_snapshot(&backup) {
+                Ok(decoded)
+                    if account_path.file_stem().and_then(|name| name.to_str())
+                        == Some(decoded.0.id.as_str()) =>
+                {
+                    decoded
+                }
+                _ => return Err(original_error),
+            };
+            let restored = modules::atomic_write::restore_string_atomic_if_hash_matches(
+                account_path,
+                Sha256::digest(content.as_bytes()).into(),
+                &backup,
+            )?;
+            if restored {
+                modules::logger::log_warn(&format!(
+                    "[Antigravity Account] 已从验证过的备份恢复账号: path={}",
+                    account_path.display()
+                ));
+                source_content = backup;
+                decoded
+            } else {
+                // A concurrent save won. Never replace that newer account with
+                // our backup, and bound recovery to one attempt.
+                source_content = fs::read_to_string(account_path)
+                    .map_err(|error| format!("重新读取账号数据失败: {error}"))?;
+                decode_account_storage_snapshot(&source_content)?
+            }
         }
-        needs_rotation = should_rotate_token_envelope(&envelope);
-    } else {
-        needs_migration = true;
-    }
-
-    if let Some(object) = value.as_object_mut() {
-        object.remove("token_encrypted");
-    }
-
-    let account =
-        serde_json::from_value::<Account>(value).map_err(|e| format!("解析账号数据失败: {}", e))?;
-
-    if needs_migration || needs_rotation {
+    };
+    if needs_rewrite {
         let account_for_rewrite = account.clone();
         modules::deferred_account_rewrite::schedule_account_rewrite_if_unchanged(
             "antigravity",
             account_for_rewrite.id.clone(),
             account_path.clone(),
-            content.as_bytes(),
+            source_content.as_bytes(),
             move || serialize_account_for_storage(&account_for_rewrite),
         );
     }
-
     Ok(account)
+}
+
+fn decode_account_storage_snapshot(content: &str) -> Result<(Account, bool), String> {
+    // Windows editors / legacy exports may prepend a UTF-8 BOM. Normalize it
+    // before classifying the format so a valid current account is never rolled
+    // back to an older .bak just because serde_json rejected the prefix.
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut value = serde_json::from_str::<serde_json::Value>(content)
+        .map_err(|e| format!("解析账号数据失败: {}", e))?;
+    if value.get("ciphertext").is_some() {
+        return modules::secure_account_storage::deserialize_encrypted_snapshot_with_rotation(
+            content,
+        );
+    }
+    // 兼容历史明文详情与仅 token 加密的详情；读取成功后后台迁移为整文件密文。
+    modules::account_file_crypto::restore_legacy_antigravity_token(&get_data_dir()?, &mut value)?;
+
+    let account =
+        serde_json::from_value::<Account>(value).map_err(|e| format!("解析账号数据失败: {}", e))?;
+    Ok((account, true))
 }
 
 /// 获取数据目录路径
 pub fn is_dev_profile() -> bool {
-    std::env::var(PROFILE_ENV)
-        .map(|value| value.trim().eq_ignore_ascii_case("dev"))
-        .unwrap_or(false)
+    modules::data_paths::is_dev_profile()
 }
 
 pub fn resolve_data_dir() -> Result<PathBuf, String> {
-    if let Ok(raw) = std::env::var(DATA_DIR_ENV) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-
-    let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-    let dir_name = if is_dev_profile() {
-        DEV_DATA_DIR
-    } else {
-        DATA_DIR
-    };
-    Ok(home.join(dir_name))
+    modules::data_paths::resolve_data_dir()
 }
 
 pub fn get_data_dir() -> Result<PathBuf, String> {
@@ -299,7 +257,6 @@ pub fn get_accounts_dir() -> Result<PathBuf, String> {
 }
 
 fn repair_account_index_from_details(reason: &str) -> Result<Option<AccountIndex>, String> {
-    let index_path = get_data_dir()?.join(ACCOUNTS_INDEX);
     let accounts_dir = get_accounts_dir()?;
     let mut accounts = crate::modules::account_index_repair::load_accounts_from_details(
         &accounts_dir,
@@ -330,17 +287,7 @@ fn repair_account_index_from_details(reason: &str) -> Result<Option<AccountIndex
         .collect();
     index.current_account_id = None;
 
-    let backup_path = crate::modules::account_index_repair::backup_existing_index(&index_path)
-        .unwrap_or_else(|err| {
-            modules::logger::log_warn(&format!(
-                "自动修复账号索引前备份失败，继续尝试重建: path={}, error={}",
-                index_path.display(),
-                err
-            ));
-            None
-        });
-
-    if let Err(err) = save_account_index(&index) {
+    if let Err(err) = save_account_index_locked(&index) {
         modules::logger::log_warn(&format!(
             "自动修复账号索引保存失败，将以内存结果继续运行: reason={}, recovered_accounts={}, error={}",
             reason,
@@ -350,93 +297,148 @@ fn repair_account_index_from_details(reason: &str) -> Result<Option<AccountIndex
     }
 
     modules::logger::log_warn(&format!(
-        "检测到账号索引异常，已根据详情文件自动重建: reason={}, recovered_accounts={}, backup_path={}",
-        reason,
-        index.accounts.len(),
-        backup_path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "-".to_string())
+        "已根据账号详情重建索引并保留旧文件: reason={}, recovered_accounts={}",
+        reason, index.accounts.len(),
     ));
 
     Ok(Some(index))
 }
 
-/// 加载账号索引
+fn index_store() -> Result<AccountIndexStore, String> {
+    Ok(AccountIndexStore::new(get_data_dir()?))
+}
+
+fn lock_account_index() -> Result<fs::File, String> {
+    index_store()?.lock_writes()
+}
+
 pub fn load_account_index() -> Result<AccountIndex, String> {
-    let data_dir = get_data_dir()?;
-    let index_path = data_dir.join(ACCOUNTS_INDEX);
-
-    if !index_path.exists() {
-        if let Some(index) = repair_account_index_from_details("索引文件不存在")? {
+    let store = index_store()?;
+    match store.load()? {
+        IndexRead::Active(index) => return Ok(index),
+        IndexRead::Legacy(index) if !index.accounts.is_empty() => {
+            schedule_index_store(store);
             return Ok(index);
         }
-        return Ok(AccountIndex::new());
+        _ => {}
     }
+    let _lock = store.lock_writes()?;
+    load_account_index_locked()
+}
 
-    let content =
-        fs::read_to_string(&index_path).map_err(|e| format!("读取账号索引失败: {}", e))?;
-
-    if content.trim().is_empty() {
-        if let Some(index) = repair_account_index_from_details("索引文件为空")? {
-            return Ok(index);
-        }
-        return Ok(AccountIndex::new());
-    }
-
-    match crate::modules::atomic_write::parse_json_with_auto_restore::<AccountIndex>(
-        &index_path,
-        &content,
-    ) {
-        Ok(index) => {
-            if index.accounts.is_empty() {
-                if let Some(repaired) = repair_account_index_from_details("索引账号列表为空")?
-                {
-                    return Ok(repaired);
-                }
-            }
+fn load_account_index_locked() -> Result<AccountIndex, String> {
+    let store = index_store()?;
+    match store.load()? {
+        IndexRead::Active(index) => Ok(index),
+        IndexRead::Legacy(index) if !index.accounts.is_empty() => {
+            schedule_index_store(store);
             Ok(index)
         }
-        Err(e) => {
-            if let Some(index) = repair_account_index_from_details("索引文件损坏")? {
+        IndexRead::Legacy(index) => Ok(
+            repair_account_index_from_details("索引账号列表为空")?.unwrap_or(index),
+        ),
+        IndexRead::Missing => Ok(
+            repair_account_index_from_details("旧索引缺失或为空")?.unwrap_or_default(),
+        ),
+        IndexRead::InvalidLegacy(error) => {
+            if let Some(index) = repair_account_index_from_details("旧索引损坏")? {
                 return Ok(index);
             }
             Err(crate::error::file_corrupted_error(
-                ACCOUNTS_INDEX,
-                &index_path.to_string_lossy(),
-                &e.to_string(),
+                LEGACY_FILE,
+                &store.legacy_path().to_string_lossy(),
+                &error,
             ))
         }
     }
 }
 
-/// 保存账号索引
-pub fn save_account_index(index: &AccountIndex) -> Result<(), String> {
-    let data_dir = get_data_dir()?;
-    let index_path = data_dir.join(ACCOUNTS_INDEX);
-
-    let content =
-        serde_json::to_string_pretty(index).map_err(|e| format!("序列化账号索引失败: {}", e))?;
-
-    crate::modules::atomic_write::write_string_atomic(&index_path, &content)
-        .map_err(|e| format!("写入账号索引失败: {}", e))?;
+fn save_account_index_locked(index: &AccountIndex) -> Result<(), String> {
+    index_store()?.replace(index)?;
     invalidate_list_accounts_cache();
+    Ok(())
+}
+
+pub(crate) fn schedule_index_store<T>(store: IndexStore<T>)
+where
+    T: IndexDocument + Send + 'static,
+{
+    modules::background_maintenance::schedule(store.migration_key(), move || store.migrate_batch());
+}
+
+pub fn schedule_index_migration() -> Result<(), String> {
+    schedule_index_store(index_store()?);
     Ok(())
 }
 
 /// 加载账号数据
 pub fn load_account(account_id: &str) -> Result<Account, String> {
+    load_account_if_present(account_id)?.ok_or_else(|| format!("账号不存在: {}", account_id))
+}
+
+fn load_account_if_present(account_id: &str) -> Result<Option<Account>, String> {
     let accounts_dir = get_accounts_dir()?;
     let account_path = accounts_dir.join(format!("{}.json", account_id));
+    let content = match fs::read_to_string(&account_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("读取账号数据失败: {}", error)),
+    };
 
-    if !account_path.exists() {
-        return Err(format!("账号不存在: {}", account_id));
+    let mut account = deserialize_account_from_storage(&account_path, &content)
+        .map_err(|error| format!("{error} (account file: {account_id}.json)"))?;
+    if account.token.project_id.as_deref() == Some("aicode-consumers") {
+        account.token.project_id = None;
     }
-
-    let content =
-        fs::read_to_string(&account_path).map_err(|e| format!("读取账号数据失败: {}", e))?;
-
-    deserialize_account_from_storage(&account_path, &content)
+    if let Some(ref mut q) = account.quota {
+        if q.project_id.as_deref() == Some("aicode-consumers") {
+            q.project_id = None;
+        }
+    }
+    // 若账号没有真实 project_id，清洗掉历史残留的 is_gcp_tos 假标记
+    if account.token.project_id.is_none() {
+        account.token.is_gcp_tos = None;
+    }
+    if let Some(ref mut q) = account.quota {
+        if q.project_id.is_none() {
+            q.is_gcp_tos = None;
+        }
+    }
+    // 若账号已有可用模型配额，但残留了由 retrieveUserQuotaSummary 产生的假性 SUBSCRIPTION_REQUIRED 错误，自动修复
+    if let Some(ref q) = account.quota {
+        if !q.models.is_empty() {
+            let is_spurious = account
+                .quota_error
+                .as_ref()
+                .map(|e| {
+                    e.reason.as_deref() == Some("SUBSCRIPTION_REQUIRED")
+                        || e.message.contains("valid license")
+                })
+                .unwrap_or(false);
+            if is_spurious {
+                account.quota_error = None;
+                if account.disabled_reason.as_deref() == Some("subscription_required") {
+                    account.disabled_reason = None;
+                    if account.disabled {
+                        account.disabled = false;
+                        account.disabled_at = None;
+                    }
+                }
+            }
+        }
+    }
+    // 同步：若 quota_error 明确要求网页验证，确保 disabled_reason 同步为 verification_required
+    if account.disabled_reason.is_none() {
+        if let Some(ref err) = account.quota_error {
+            if err.reason.as_deref() == Some("VALIDATION_REQUIRED")
+                || err.validation_url.is_some()
+                || err.message.contains("Verify your account")
+            {
+                account.disabled_reason = Some("verification_required".to_string());
+            }
+        }
+    }
+    Ok(Some(account))
 }
 
 /// 保存账号数据
@@ -444,11 +446,96 @@ pub fn save_account(account: &Account) -> Result<(), String> {
     let accounts_dir = get_accounts_dir()?;
     let account_path = accounts_dir.join(format!("{}.json", account.id));
 
-    let content = serialize_account_for_storage(account)?;
-
-    crate::modules::atomic_write::write_string_atomic(&account_path, &content)
-        .map_err(|e| format!("保存账号数据失败: {}", e))?;
+    modules::secure_account_storage::write_account_with_switch_time_check(
+        &account_path,
+        "antigravity",
+        &storage_value(account)?,
+        |current| {
+            let current = current.ok_or_else(|| format!("账号不存在: {}", account.id))?;
+            if current.get("storage_generation").and_then(serde_json::Value::as_str)
+                != account.storage_generation.as_deref()
+            {
+                return Err(QUOTA_REFRESH_ACCOUNT_REIMPORTED.to_string());
+            }
+            Ok(())
+        },
+    )?;
     invalidate_list_accounts_cache();
+    Ok(())
+}
+
+fn save_new_account(account: &Account) -> Result<(), String> {
+    let path = get_accounts_dir()?.join(format!("{}.json", account.id));
+    modules::secure_account_storage::write_account_preserving_switch_time(
+        &path, "antigravity", &storage_value(account)?,
+    )?;
+    invalidate_list_accounts_cache();
+    Ok(())
+}
+
+/// Reload and edit one account while holding the same lock as imports and quota saves.
+/// The callback must not call another account mutation that acquires this lock.
+pub(crate) fn update_account_fields(
+    account_id: &str,
+    update: impl FnOnce(&mut Account) -> Result<(), String>,
+) -> Result<Account, String> {
+    let _lock = lock_account_index()?;
+    let mut latest = load_account(account_id)?;
+    update(&mut latest)?;
+    save_account(&latest)?;
+    Ok(latest)
+}
+
+/// Merge an OAuth result into the latest record without saving the pre-request snapshot.
+/// A newer login/refresh wins; callers must use the returned account's token.
+pub(crate) fn save_refreshed_account_token(
+    queried: &Account,
+    token: TokenData,
+) -> Result<Account, String> {
+    let _lock = lock_account_index()?;
+    let mut latest = load_account(&queried.id)?;
+    if latest.created_at != queried.created_at
+        || latest.storage_generation != queried.storage_generation
+    {
+        return Err(QUOTA_REFRESH_ACCOUNT_REIMPORTED.to_string());
+    }
+    if !same_oauth_credentials(&latest.token, &queried.token) {
+        return Ok(latest);
+    }
+    let changed = !same_oauth_credentials(&token, &queried.token)
+        || token.expires_in != queried.token.expires_in
+        || token.granted_scopes != queried.token.granted_scopes
+        || token.project_id != queried.token.project_id
+        || token.is_gcp_tos != queried.token.is_gcp_tos;
+    if !changed {
+        return Ok(latest);
+    }
+
+    latest.token.access_token = token.access_token;
+    latest.token.refresh_token = token.refresh_token;
+    latest.token.expires_in = token.expires_in;
+    latest.token.expiry_timestamp = token.expiry_timestamp;
+    latest.token.oauth_client_key = token.oauth_client_key;
+    latest.token.id_token = token.id_token;
+    if latest.token.granted_scopes == queried.token.granted_scopes {
+        latest.token.granted_scopes = token.granted_scopes;
+    }
+    if latest.token.project_id == queried.token.project_id {
+        latest.token.project_id = token.project_id;
+    }
+    if latest.token.is_gcp_tos == queried.token.is_gcp_tos {
+        latest.token.is_gcp_tos = token.is_gcp_tos;
+    }
+    save_account(&latest)?;
+    Ok(latest)
+}
+
+pub(crate) fn clear_legacy_egress_proxy_url(account_id: &str) -> Result<(), String> {
+    let _lock = lock_account_index()?;
+    let mut account = load_account(account_id)?;
+    if account.egress_proxy_url.take().is_some() {
+        save_account(&account)?;
+    }
     Ok(())
 }
 
@@ -479,24 +566,88 @@ fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, String> {
 
 /// 更新账号标签
 pub fn update_account_tags(account_id: &str, tags: Vec<String>) -> Result<Account, String> {
-    let mut account = load_account(account_id)?;
     let normalized = normalize_tags(tags)?;
-    account.tags = normalized;
-    save_account(&account)?;
-    Ok(account)
+    update_account_fields(account_id, |account| {
+        account.tags = normalized;
+        Ok(())
+    })
 }
 
-/// 更新账号备注
-pub fn update_account_notes(account_id: &str, notes: String) -> Result<Account, String> {
-    let mut account = load_account(account_id)?;
-    let trimmed = notes.trim().to_string();
-    account.notes = if trimmed.is_empty() {
+fn normalize_optional_note_value(value: String) -> Option<String> {
+    let trimmed = value.trim().to_string();
+    if trimmed.is_empty() {
         None
     } else {
         Some(trimmed)
-    };
-    save_account(&account)?;
-    Ok(account)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountNoteUpdate {
+    pub note: Option<String>,
+    pub two_factor_secret: Option<String>,
+    pub account_password: Option<String>,
+    pub phone_number: Option<String>,
+    pub mail_url: Option<String>,
+    pub aux_email: Option<String>,
+}
+
+impl AccountNoteUpdate {
+    pub fn apply_to(self, account: &mut Account) {
+        if let Some(value) = self.note {
+            account.notes = normalize_optional_note_value(value);
+        }
+        if let Some(value) = self.two_factor_secret {
+            account.two_factor_secret = normalize_optional_note_value(value);
+        }
+        if let Some(value) = self.account_password {
+            account.account_password = normalize_optional_note_value(value);
+        }
+        if let Some(value) = self.phone_number {
+            account.phone_number = normalize_optional_note_value(value);
+        }
+        if let Some(value) = self.mail_url {
+            account.mail_url = normalize_optional_note_value(value);
+        }
+        if let Some(value) = self.aux_email {
+            account.aux_email = normalize_optional_note_value(value);
+        }
+    }
+}
+
+pub fn update_account_note(account_id: &str, update: AccountNoteUpdate) -> Result<Account, String> {
+    update_account_fields(account_id, |account| {
+        update.apply_to(account);
+        Ok(())
+    })
+}
+
+pub fn update_account_notes(account_id: &str, notes: String) -> Result<Account, String> {
+    update_account_note(
+        account_id,
+        AccountNoteUpdate {
+            note: Some(notes),
+            ..Default::default()
+        },
+    )
+}
+
+/// OAuth 完成后将授权前填写的备注组一次性写入刚保存的账号。
+pub fn apply_account_note_after_oauth(
+    account: &mut Account,
+    update: AccountNoteUpdate,
+) -> Result<(), String> {
+    let latest = update_account_fields(&account.id, |latest| {
+        if latest.created_at != account.created_at
+            || latest.storage_generation != account.storage_generation
+        {
+            return Err(QUOTA_REFRESH_ACCOUNT_REIMPORTED.to_string());
+        }
+        update.apply_to(latest);
+        Ok(())
+    })?;
+    *account = latest;
+    Ok(())
 }
 
 /// 列出所有账号
@@ -514,6 +665,7 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
     }
 
     modules::logger::log_info("开始列出账号...");
+    let version = LIST_ACCOUNTS_CACHE_VERSION.load(Ordering::Relaxed);
     let index = load_account_index()?;
     let mut accounts = Vec::new();
 
@@ -536,7 +688,7 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
         ));
     }
 
-    write_list_accounts_cache(&accounts);
+    write_list_accounts_cache(&accounts, version);
     Ok(accounts)
 }
 
@@ -557,7 +709,7 @@ fn is_strict_account_identity_match(existing: &Account, email: &str, token: &Tok
         }
     }
 
-    if existing.email == email {
+    if existing.email.eq_ignore_ascii_case(email) {
         if let Some(project_id) = non_empty(token.project_id.as_deref()) {
             if non_empty(existing.token.project_id.as_deref()) == Some(project_id) {
                 return true;
@@ -568,12 +720,26 @@ fn is_strict_account_identity_match(existing: &Account, email: &str, token: &Tok
     false
 }
 
+/// 生成基于邮箱的确定性账号存储 ID（与 Codex 等平台对齐）
+pub fn build_account_storage_id(email: &str) -> String {
+    let seed = email.trim().to_lowercase();
+    format!("antigravity_{:x}", md5::compute(seed.as_bytes()))
+}
+
 fn find_matching_account_id(
     index: &AccountIndex,
     email: &str,
     token: &TokenData,
 ) -> Result<Option<String>, String> {
+    let normalized_email = email.trim();
+    let generated_id = build_account_storage_id(normalized_email);
+    let mut email_matches: Vec<Account> = Vec::new();
+
     for summary in &index.accounts {
+        if summary.id == generated_id {
+            return Ok(Some(summary.id.clone()));
+        }
+
         let existing = match load_account(&summary.id) {
             Ok(account) => account,
             Err(err) => {
@@ -585,44 +751,133 @@ fn find_matching_account_id(
             }
         };
 
-        if is_strict_account_identity_match(&existing, email, token) {
+        if is_strict_account_identity_match(&existing, normalized_email, token) {
             return Ok(Some(existing.id));
+        }
+
+        if existing.email.trim().eq_ignore_ascii_case(normalized_email) {
+            email_matches.push(existing);
+        }
+    }
+
+    if email_matches.len() == 1 {
+        modules::logger::log_info(&format!(
+            "账号匹配走单邮箱覆盖路径: email={}, id={}",
+            normalized_email, email_matches[0].id
+        ));
+        return Ok(Some(email_matches.remove(0).id));
+    }
+
+    if email_matches.len() > 1 {
+        if let Some(target) = email_matches.iter().find(|acc| acc.pending_oauth) {
+            return Ok(Some(target.id.clone()));
+        }
+        let target_pid = non_empty(token.project_id.as_deref());
+        if let Some(pid) = target_pid {
+            if let Some(target) = email_matches
+                .iter()
+                .find(|acc| non_empty(acc.token.project_id.as_deref()) == Some(pid))
+            {
+                return Ok(Some(target.id.clone()));
+            }
+        }
+        let mut sorted = email_matches;
+        sorted.sort_by_key(|acc| (acc.disabled, std::cmp::Reverse(acc.last_used)));
+        if let Some(best) = sorted.first() {
+            return Ok(Some(best.id.clone()));
         }
     }
 
     Ok(None)
 }
 
-/// 添加账号
+/// 添加账号（若已存在同邮箱老账号则执行更新覆盖）
 pub fn add_account(
     email: String,
     name: Option<String>,
     token: TokenData,
 ) -> Result<Account, String> {
-    let _lock = ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|e| format!("获取锁失败: {}", e))?;
-    let mut index = load_account_index()?;
+    upsert_account(email, name, token)
+}
 
-    if find_matching_account_id(&index, &email, &token)?.is_some() {
-        return Err(format!("账号已存在: {}", email));
+pub fn is_pending_oauth_account(account: &Account) -> bool {
+    account.pending_oauth
+}
+
+pub fn create_pending_oauth_account(
+    email: String,
+    update: AccountNoteUpdate,
+) -> Result<Account, String> {
+    create_pending_oauth_account_with_tags(email, update, Vec::new())
+}
+
+pub(super) fn create_pending_oauth_account_with_tags(
+    email: String,
+    update: AccountNoteUpdate,
+    tags: Vec<String>,
+) -> Result<Account, String> {
+    let email = email.trim().to_string();
+    if email.is_empty() || !email.contains('@') {
+        return Err("账号邮箱不能为空或格式无效".to_string());
     }
+    let tags = normalize_tags(tags)?;
+    let _lock = lock_account_index()?;
+    let mut index = load_account_index_locked()?;
+    let target_id = build_account_storage_id(&email);
+    let existing = index
+        .accounts
+        .iter()
+        .find(|item| item.email.trim().eq_ignore_ascii_case(&email));
+    let loaded = existing
+        .map(|item| load_account_if_present(&item.id))
+        .transpose()?
+        .flatten();
+    let is_new = loaded.is_none();
+    let mut account = match loaded {
+        Some(mut account) => {
+            account.email = email.clone();
+            account
+        }
+        None => {
+            let mut account = Account::new(
+                existing.map_or(target_id, |item| item.id.clone()),
+                email.clone(),
+                TokenData::new(String::new(), String::new(), 0, Some(email), None, None),
+            );
+            if let Some(item) = existing {
+                account.name = item.name.clone();
+                account.created_at = item.created_at;
+            }
+            account.pending_oauth = true;
+            account
+        }
+    };
 
-    let account_id = Uuid::new_v4().to_string();
-    let mut account = Account::new(account_id.clone(), email.clone(), token);
-    account.name = name.clone();
+    update.apply_to(&mut account);
+    if !tags.is_empty() {
+        account.tags = tags;
+    }
+    account.update_last_used();
 
-    save_account(&account)?;
-
-    index.accounts.push(AccountSummary {
-        id: account_id.clone(),
-        email: email.clone(),
-        name: name.clone(),
-        created_at: account.created_at,
-        last_used: account.last_used,
-    });
-
-    save_account_index(&index)?;
+    if is_new {
+        save_new_account(&account)?;
+    } else {
+        save_account(&account)?;
+    }
+    if let Some(item) = index.accounts.iter_mut().find(|item| item.id == account.id) {
+        item.email = account.email.clone();
+        item.name = account.name.clone();
+        item.last_used = account.last_used;
+    } else {
+        index.accounts.push(AccountSummary {
+            id: account.id.clone(),
+            email: account.email.clone(),
+            name: account.name.clone(),
+            created_at: account.created_at,
+            last_used: account.last_used,
+        });
+    }
+    save_account_index_locked(&index)?;
 
     Ok(account)
 }
@@ -633,115 +888,119 @@ pub fn upsert_account(
     name: Option<String>,
     token: TokenData,
 ) -> Result<Account, String> {
-    let _lock = ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|e| format!("获取锁失败: {}", e))?;
-    let mut index = load_account_index()?;
+    let email = email.trim().to_string();
+    let _lock = lock_account_index()?;
+    let mut index = load_account_index_locked()?;
+    let existing_account_id = index
+        .accounts
+        .iter()
+        .filter_map(|summary| load_account(&summary.id).ok())
+        .find(|account| account.pending_oauth && account.email.trim().eq_ignore_ascii_case(&email))
+        .map(|account| account.id)
+        .or(find_matching_account_id(&index, &email, &token)?)
+        .or_else(|| {
+            index
+                .accounts
+                .iter()
+                .find(|s| s.email.trim().eq_ignore_ascii_case(&email))
+                .map(|s| s.id.clone())
+        });
 
-    let existing_account_id = find_matching_account_id(&index, &email, &token)?;
-
-    if let Some(account_id) = existing_account_id {
-        match load_account(&account_id) {
-            Ok(mut account) => {
-                account.token = token;
-                account.name = name.clone();
-                if account.disabled {
-                    account.disabled = false;
-                    account.disabled_reason = None;
-                    account.disabled_at = None;
+    // Existing IDs are referenced by instances, wakeup tasks and groups. Reimport
+    // updates credentials in place; deterministic IDs apply only to new accounts.
+    let mut is_new = false;
+    let mut account = if let Some(account_id) = existing_account_id {
+        let mut account = match load_account_if_present(&account_id)? {
+            Some(account) => account,
+            None => {
+                is_new = true;
+                let mut account = Account::new(account_id.clone(), email.clone(), token.clone());
+                if let Some(item) = index.accounts.iter().find(|item| item.id == account_id) {
+                    account.name = item.name.clone();
+                    account.created_at = item.created_at;
                 }
-                account.update_last_used();
-                save_account(&account)?;
-
-                if let Some(idx_summary) = index.accounts.iter_mut().find(|s| s.id == account_id) {
-                    idx_summary.name = name;
-                    save_account_index(&index)?;
-                }
-
-                return Ok(account);
+                account
             }
-            Err(e) => {
-                modules::logger::log_warn(&format!("账号文件缺失，正在重建: {}", e));
-                let mut account = Account::new(account_id.clone(), email.clone(), token);
-                account.name = name.clone();
-                save_account(&account)?;
-
-                if let Some(idx_summary) = index.accounts.iter_mut().find(|s| s.id == account_id) {
-                    idx_summary.name = name;
-                    save_account_index(&index)?;
-                }
-
-                return Ok(account);
-            }
+        };
+        let mut next_token = token;
+        if next_token.project_id.is_none() {
+            next_token.project_id = account.token.project_id.clone();
         }
+        if next_token.project_id == account.token.project_id && next_token.is_gcp_tos.is_none() {
+            next_token.is_gcp_tos = account.token.is_gcp_tos;
+        }
+        if next_token.refresh_token == account.token.refresh_token && next_token.id_token.is_none()
+        {
+            next_token.id_token = account.token.id_token.clone();
+        }
+        if next_token.session_id.is_none() {
+            next_token.session_id = account.token.session_id.clone();
+        }
+        account.token = next_token;
+        account.email = email.clone();
+        if account.disabled {
+            account.disabled = false;
+            account.disabled_reason = None;
+            account.disabled_at = None;
+        } else if account.disabled_reason.as_deref() == Some("verification_required") {
+            account.disabled_reason = None;
+        }
+        account.quota_error = None;
+        account.update_last_used();
+        account
+    } else {
+        is_new = true;
+        Account::new(build_account_storage_id(&email), email.clone(), token)
+    };
+    account.pending_oauth = false;
+    if name.is_some() {
+        account.name = name;
     }
-
-    drop(_lock);
-    add_account(email, name, token)
+    if is_new {
+        save_new_account(&account)?;
+    } else {
+        save_account(&account)?;
+    }
+    if let Some(summary) = index.accounts.iter_mut().find(|item| item.id == account.id) {
+        summary.email = account.email.clone();
+        summary.name = account.name.clone();
+        summary.last_used = account.last_used;
+    } else {
+        index.accounts.push(AccountSummary {
+            id: account.id.clone(),
+            email: account.email.clone(),
+            name: account.name.clone(),
+            created_at: account.created_at,
+            last_used: account.last_used,
+        });
+    }
+    if index.current_account_id.is_none() {
+        index.current_account_id = Some(account.id.clone());
+    }
+    save_account_index_locked(&index)?;
+    Ok(account)
 }
 
-/// 删除账号
+/// 删除账号，先将账号详情移入回收站。
 pub fn delete_account(account_id: &str) -> Result<(), String> {
-    let _lock = ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|e| format!("获取锁失败: {}", e))?;
-    let mut index = load_account_index()?;
-
-    let original_len = index.accounts.len();
-    index.accounts.retain(|s| s.id != account_id);
-
-    if index.accounts.len() == original_len {
-        return Err(format!("找不到账号 ID: {}", account_id));
-    }
-
-    if index.current_account_id.as_deref() == Some(account_id) {
-        index.current_account_id = None;
-    }
-
-    save_account_index(&index)?;
-
-    let accounts_dir = get_accounts_dir()?;
-    let account_path = accounts_dir.join(format!("{}.json", account_id));
-
-    if account_path.exists() {
-        crate::modules::atomic_write::remove_file_locked(&account_path)
-            .map_err(|e| format!("删除账号文件失败: {}", e))?;
-    }
-
-    Ok(())
+    recycle_bin::move_account(account_id, true)
 }
 
-/// 批量删除账号
+/// 批量移入回收站；每条记录独立提交，避免长时间占用账号索引。
 pub fn delete_accounts(account_ids: &[String]) -> Result<(), String> {
-    let _lock = ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|e| format!("获取锁失败: {}", e))?;
-    let mut index = load_account_index()?;
-
-    let accounts_dir = get_accounts_dir()?;
-
+    let mut first_error = None;
     for account_id in account_ids {
-        index.accounts.retain(|s| &s.id != account_id);
-
-        if index.current_account_id.as_deref() == Some(account_id) {
-            index.current_account_id = None;
-        }
-
-        let account_path = accounts_dir.join(format!("{}.json", account_id));
-        if account_path.exists() {
-            let _ = crate::modules::atomic_write::remove_file_locked(&account_path);
+        if let Err(error) = recycle_bin::move_account(account_id, false) {
+            first_error.get_or_insert(error);
         }
     }
-
-    save_account_index(&index)
+    first_error.map_or(Ok(()), Err)
 }
 
 /// 重新排序账号列表
 pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
-    let _lock = ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|e| format!("获取锁失败: {}", e))?;
-    let mut index = load_account_index()?;
+    let _lock = lock_account_index()?;
+    let mut index = load_account_index_locked()?;
 
     let id_to_summary: std::collections::HashMap<_, _> = index
         .accounts
@@ -764,13 +1023,15 @@ pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
 
     index.accounts = new_accounts;
 
-    save_account_index(&index)
+    save_account_index_locked(&index)
 }
 
 /// 获取当前账号 ID
 pub fn get_current_account_id() -> Result<Option<String>, String> {
-    let index = load_account_index()?;
-    Ok(index.current_account_id)
+    if let Some(current) = index_store()?.active_current()? {
+        return Ok(current);
+    }
+    Ok(load_account_index()?.current_account_id)
 }
 
 /// 获取当前激活账号
@@ -786,12 +1047,17 @@ pub fn get_current_account() -> Result<Option<Account>, String> {
 
 /// 设置当前激活账号 ID
 pub fn set_current_account_id(account_id: &str) -> Result<(), String> {
-    let _lock = ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|e| format!("获取锁失败: {}", e))?;
-    let mut index = load_account_index()?;
-    index.current_account_id = Some(account_id.to_string());
-    save_account_index(&index)?;
+    let _lock = lock_account_index()?;
+    if index_store()?.set_active_current(account_id)? {
+        invalidate_list_accounts_cache();
+    } else {
+        let mut index = load_account_index_locked()?;
+        if !index.accounts.iter().any(|account| account.id == account_id) {
+            return Err(format!("找不到账号 ID: {account_id}"));
+        }
+        index.current_account_id = Some(account_id.to_string());
+        save_account_index_locked(&index)?;
+    }
 
     // 同时写入 current_account.json 供扩展读取
     if let Ok(account) = load_account(account_id) {
@@ -824,14 +1090,46 @@ fn save_current_account_file(email: &str) -> Result<(), String> {
     Ok(())
 }
 
+const QUOTA_REFRESH_ACCOUNT_REIMPORTED: &str = "刷新期间账号已重新导入，请重试";
+
 /// 更新账号配额
-pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), String> {
-    let mut account = load_account(account_id)?;
+pub fn update_account_quota(queried: &Account, quota: QuotaData) -> Result<(), String> {
+    let _lock = lock_account_index()?;
+    let account = load_account(&queried.id)?;
+    if account.created_at != queried.created_at
+        || account.storage_generation != queried.storage_generation
+    {
+        return Err(QUOTA_REFRESH_ACCOUNT_REIMPORTED.to_string());
+    }
+    if !same_oauth_credentials(&account.token, &queried.token) {
+        return Err("Antigravity OAuth credentials changed during quota refresh".to_owned());
+    }
+    if account
+        .quota
+        .as_ref()
+        .is_some_and(|stored| stored.last_updated > quota.last_updated)
+    {
+        return Ok(());
+    }
+    save_account_quota(account, quota)
+}
+
+fn save_account_quota(mut account: Account, mut quota: QuotaData) -> Result<(), String> {
+    use modules::platform_quota_history::{self, Platform};
+
+    let history = platform_quota_history::antigravity_metrics(&quota);
+    let observed_at = quota.last_updated.saturating_mul(1000);
+    modules::quota::preserve_failed_quota_summary(&mut quota, account.quota.as_ref());
 
     // 容错：如果新获取的 models 为空，但之前有数据，保留原来的 models
-    if quota.models.is_empty() {
+    if quota.models.is_empty() && quota.quota_summary_updated_at.is_none() {
         if let Some(ref existing_quota) = account.quota {
-            if !existing_quota.models.is_empty() {
+            if !existing_quota.models.is_empty()
+                && !quota.is_forbidden
+                && !existing_quota.is_forbidden
+                && existing_quota.project_id == quota.project_id
+                && existing_quota.subscription_tier == quota.subscription_tier
+            {
                 modules::logger::log_warn(&format!(
                     "⚠️ 新配额 models 为空，保留原有 {} 个模型数据",
                     existing_quota.models.len()
@@ -841,6 +1139,12 @@ pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), St
                 merged_quota.subscription_tier = quota.subscription_tier.clone();
                 merged_quota.is_forbidden = quota.is_forbidden;
                 merged_quota.last_updated = quota.last_updated;
+                merged_quota.quota_data_stale = true;
+                merged_quota.quota_summary_stale = true;
+                merged_quota.quota_summary_updated_at =
+                    existing_quota.quota_summary_updated_at.or_else(|| {
+                        (!existing_quota.quota_summary_stale).then_some(existing_quota.last_updated)
+                    });
                 account.update_quota(merged_quota);
                 account.usage_updated_at = Some(chrono::Utc::now().timestamp());
                 save_account(&account)?;
@@ -852,11 +1156,48 @@ pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), St
     account.update_quota(quota);
     account.usage_updated_at = Some(chrono::Utc::now().timestamp());
     save_account(&account)?;
+    platform_quota_history::record(
+        Platform::Antigravity,
+        &account.id,
+        account.created_at,
+        observed_at,
+        &history,
+    );
     if let Some(ref quota) = account.quota {
         let _ = modules::quota_cache::write_quota_cache("authorized", &account.email, quota);
     }
     Ok(())
 }
+
+pub(super) async fn refresh_account_quota_in_background(account_id: String) -> Result<(), String> {
+    let mut account = tokio::task::spawn_blocking(move || load_account(&account_id))
+        .await
+        .map_err(|error| error.to_string())??;
+    let quota = fetch_quota_with_fresh_token(&mut account, true)
+        .await
+        .map_err(|error| error.to_string())?;
+    tokio::task::spawn_blocking(move || save_quota_after_wakeup(&account, quota))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn save_quota_after_wakeup(queried: &Account, quota: QuotaData) -> Result<(), String> {
+    let _lock = lock_account_index()?;
+    let latest = load_account(&queried.id)?;
+    if latest.created_at != queried.created_at
+        || latest.storage_generation != queried.storage_generation
+        || !same_oauth_credentials(&latest.token, &queried.token)
+        || latest.token.project_id != queried.token.project_id
+        || latest.quota.as_ref().is_some_and(|stored| stored.last_updated > quota.last_updated)
+    {
+        return Ok(());
+    }
+    save_account_quota(latest, quota)
+}
+
+#[path = "account_cdp_sync.rs"]
+mod cdp_sync;
+pub(crate) use cdp_sync::*;
 
 #[derive(Serialize)]
 pub struct RefreshStats {
@@ -870,6 +1211,12 @@ pub struct RefreshStats {
 pub enum QuotaRefreshTrigger {
     ManualBatch,
     Auto,
+}
+
+impl QuotaRefreshTrigger {
+    fn skip_cache(self) -> bool {
+        matches!(self, Self::ManualBatch)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -916,13 +1263,90 @@ struct AutoSwitchGroupDefinition {
     id: String,
     name: String,
     models: Vec<String>,
+    summary_family: SummaryBucketFamily,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct AutoSwitchGroupQuota {
     id: String,
     name: String,
+    /// 综合值：min(5h, 周, 模型平均)，未启用分窗口阈值时使用
     percentage: i32,
+    five_hour: Option<i32>,
+    weekly: Option<i32>,
+    other_window: Option<i32>,
+    model_average: Option<i32>,
+}
+
+/// 分窗口阈值（类似 Codex 的 5h / 周 双阈值）；None 表示沿用单一阈值逻辑
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutoSwitchWindowThresholds {
+    five_hour: i32,
+    weekly: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SummaryWindow {
+    FiveHour,
+    Weekly,
+}
+
+pub(super) fn summary_bucket_window(name: &str) -> Option<SummaryWindow> {
+    let normalized = name.trim().to_lowercase();
+    if normalized.ends_with("5h") {
+        Some(SummaryWindow::FiveHour)
+    } else if normalized.ends_with("weekly") {
+        Some(SummaryWindow::Weekly)
+    } else {
+        None
+    }
+}
+
+fn resolve_auto_switch_window_thresholds(
+    cfg: &crate::modules::config::UserConfig,
+) -> Option<AutoSwitchWindowThresholds> {
+    cfg.auto_switch_window_thresholds_enabled
+        .then(|| AutoSwitchWindowThresholds {
+            five_hour: normalize_auto_switch_threshold(cfg.auto_switch_five_hour_threshold),
+            weekly: normalize_auto_switch_threshold(cfg.auto_switch_weekly_threshold),
+        })
+}
+
+/// 返回命中阈值的最低百分比；未命中返回 None
+fn group_hit_percentage(
+    group: &AutoSwitchGroupQuota,
+    threshold: i32,
+    windows: Option<AutoSwitchWindowThresholds>,
+) -> Option<i32> {
+    let Some(windows) = windows else {
+        return (group.percentage <= threshold).then_some(group.percentage);
+    };
+    [
+        group.five_hour.filter(|p| *p <= windows.five_hour),
+        group.weekly.filter(|p| *p <= windows.weekly),
+        group.other_window.filter(|p| *p <= threshold),
+        group.model_average.filter(|p| *p <= threshold),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
+fn group_is_switch_ready(
+    group: &AutoSwitchGroupQuota,
+    threshold: i32,
+    windows: Option<AutoSwitchWindowThresholds>,
+) -> bool {
+    // A candidate must be outside the trigger range to avoid switching back
+    // and forth between accounts that sit exactly at the configured threshold.
+    let Some(windows) = windows else {
+        return group.percentage > 0 && group.percentage > threshold;
+    };
+    let ready = |value: Option<i32>, limit: i32| value.map_or(true, |p| p > 0 && p > limit);
+    ready(group.five_hour, windows.five_hour)
+        && ready(group.weekly, windows.weekly)
+        && ready(group.other_window, threshold)
+        && ready(group.model_average, threshold)
 }
 
 #[derive(Debug, Clone)]
@@ -974,9 +1398,29 @@ fn available_ai_credits(account: &Account) -> Option<f64> {
 fn default_auto_switch_groups() -> Vec<AutoSwitchGroupDefinition> {
     vec![
         AutoSwitchGroupDefinition {
+            id: "g4_carbon".into(),
+            name: "Gemini 4 Carbon".into(),
+            summary_family: SummaryBucketFamily::Carbon,
+            models: vec![
+                "gemini-4-carbon".into(),
+                "gemini-4-carbon-low".into(),
+                "gemini-4-carbon-medium".into(),
+                "gemini-4-carbon-high".into(),
+                "carbon:weekly".into(),
+                "gemini-carbon-wtu-weekly".into(),
+            ],
+        },
+        AutoSwitchGroupDefinition {
             id: "claude_45".to_string(),
             name: "Claude".to_string(),
+            summary_family: SummaryBucketFamily::Claude,
             models: vec![
+                "claude-opus-5-5".into(),
+                "claude-opus-5-5-medium".into(),
+                "claude-opus-5-5-high".into(),
+                "claude-sonnet-5-5".into(),
+                "claude-sonnet-5-5-medium".into(),
+                "claude-sonnet-5-5-high".into(),
                 "claude-opus-4-6-thinking".to_string(),
                 "claude-opus-4-6".to_string(),
                 "claude-opus-4-5-thinking".to_string(),
@@ -996,6 +1440,7 @@ fn default_auto_switch_groups() -> Vec<AutoSwitchGroupDefinition> {
         AutoSwitchGroupDefinition {
             id: "g3_pro".to_string(),
             name: "Gemini Pro".to_string(),
+            summary_family: SummaryBucketFamily::Gemini,
             models: vec![
                 "gemini-3.1-pro-high".to_string(),
                 "gemini-3.1-pro-low".to_string(),
@@ -1012,7 +1457,22 @@ fn default_auto_switch_groups() -> Vec<AutoSwitchGroupDefinition> {
         AutoSwitchGroupDefinition {
             id: "g3_flash".to_string(),
             name: "Gemini Flash".to_string(),
+            summary_family: SummaryBucketFamily::Gemini,
             models: vec![
+                "gemini-3.8-flash".into(),
+                "gemini-3.8-flash-low".into(),
+                "gemini-3.8-flash-medium".into(),
+                "gemini-3.8-flash-high".into(),
+                "MODEL_PLACEHOLDER_M318".into(),
+                "gemini-4-hydrogen".into(),
+                "gemini-4-hydrogen-low".into(),
+                "gemini-4-hydrogen-medium".into(),
+                "gemini-4-hydrogen-high".into(),
+                "gemini-4-hydrogen-xhigh".into(),
+                "MODEL_PLACEHOLDER_M525".into(),
+                "MODEL_PLACEHOLDER_M526".into(),
+                "MODEL_PLACEHOLDER_M527".into(),
+                "MODEL_PLACEHOLDER_M528".into(),
                 "gemini-3-flash".to_string(),
                 "gemini-3.1-flash".to_string(),
                 "gemini-3-flash-image".to_string(),
@@ -1123,6 +1583,29 @@ fn resolve_monitored_auto_switch_groups(
 
 fn normalize_model_for_group_match(value: &str) -> String {
     let normalized = value.trim().to_lowercase();
+    if normalized.starts_with("gemini-4-carbon")
+        || matches!(
+            normalized.as_str(),
+            "carbon:weekly" | "gemini-carbon-wtu-weekly"
+        )
+    {
+        return "gemini-4-carbon".into();
+    }
+    if normalized.starts_with("gemini-4-argon") {
+        return "gemini-4-argon".into();
+    }
+    if normalized.starts_with("gemini-3.8-flash") {
+        return "gemini-3.8-flash".into();
+    }
+    if normalized.starts_with("gemini-4-hydrogen") {
+        return "gemini-4-hydrogen".into();
+    }
+    if normalized.starts_with("claude-sonnet-5-5") {
+        return "claude-sonnet-5-5".into();
+    }
+    if normalized.starts_with("claude-opus-5-5") {
+        return "claude-opus-5-5".into();
+    }
     if normalized.is_empty() {
         return normalized;
     }
@@ -1148,6 +1631,13 @@ fn model_matches_group_model(model_name: &str, group_model_id: &str) -> bool {
     left.starts_with(&(right.clone() + "-")) || right.starts_with(&(left + "-"))
 }
 
+pub(super) fn model_summary_family(model: &str) -> Option<SummaryBucketFamily> {
+    default_auto_switch_groups()
+        .into_iter()
+        .find(|group| group.models.iter().any(|id| model_matches_group_model(model, id)))
+        .map(|group| group.summary_family)
+}
+
 fn collect_group_quotas(
     account: &Account,
     groups: &[AutoSwitchGroupDefinition],
@@ -1164,7 +1654,26 @@ fn collect_group_quotas(
         .filter_map(|group| {
             let mut sum = 0i32;
             let mut count = 0usize;
+            let mut summary_min: Option<i32> = None;
+            let mut five_hour: Option<i32> = None;
+            let mut weekly: Option<i32> = None;
+            let take_min = |slot: &mut Option<i32>, value: i32| {
+                *slot = Some(slot.map_or(value, |current| current.min(value)));
+            };
             for model in &quota.models {
+                if let Some(family) = summary_bucket_family(&model.name) {
+                    if family == group.summary_family && !quota.quota_summary_stale {
+                        take_min(&mut summary_min, model.percentage);
+                        match summary_bucket_window(&model.name) {
+                            Some(SummaryWindow::FiveHour) => {
+                                take_min(&mut five_hour, model.percentage)
+                            }
+                            Some(SummaryWindow::Weekly) => take_min(&mut weekly, model.percentage),
+                            None => {}
+                        }
+                    }
+                    continue;
+                }
                 if group
                     .models
                     .iter()
@@ -1174,39 +1683,59 @@ fn collect_group_quotas(
                     count += 1;
                 }
             }
-            if count == 0 {
-                return None;
-            }
-            let average = ((sum as f64) / (count as f64)).round() as i32;
+            let model_average = (count > 0).then(|| ((sum as f64) / (count as f64)).round() as i32);
+            let percentage = summary_min.into_iter().chain(model_average).min()?;
             Some(AutoSwitchGroupQuota {
                 id: group.id.clone(),
                 name: group.name.clone(),
-                percentage: average,
+                percentage,
+                five_hour,
+                weekly,
+                other_window: None,
+                model_average,
             })
         })
         .collect()
+}
+
+// Newly added default groups must not exclude accounts whose current client
+// does not report that model family. Explicit selected-group rules stay strict.
+fn reported_auto_switch_groups(
+    scope: &str,
+    groups: Vec<AutoSwitchGroupDefinition>,
+    reported: &[AutoSwitchGroupQuota],
+) -> Vec<AutoSwitchGroupDefinition> {
+    if scope != AUTO_SWITCH_SCOPE_ANY_GROUP || reported.is_empty() {
+        return groups;
+    }
+    groups
+        .into_iter()
+        .filter(|group| reported.iter().any(|quota| quota.id == group.id))
+        .collect()
+}
+
+pub(super) fn account_with_effective_quota_now(account: &Account) -> Account {
+    if account.disabled {
+        return account.clone();
+    }
+    let Some(quota) = account.quota.as_ref() else {
+        return account.clone();
+    };
+    let mut effective = account.clone();
+    effective.quota = Some(quota.effective_now());
+    effective
 }
 
 fn evaluate_auto_switch_trigger(
     account: &Account,
     threshold: i32,
     scope_mode: &str,
-    monitored_groups: &[AutoSwitchGroupDefinition],
+    monitored_groups: &AutoSwitchGroups,
     credits_enabled: bool,
     credits_threshold: i32,
+    windows: Option<AutoSwitchWindowThresholds>,
 ) -> Option<AutoSwitchTriggerContext> {
-    if monitored_groups.is_empty() {
-        return None;
-    }
-
-    let selected_group_ids: Vec<String> = monitored_groups
-        .iter()
-        .map(|group| group.id.clone())
-        .collect();
-    let selected_group_names: Vec<String> = monitored_groups
-        .iter()
-        .map(|group| group.name.clone())
-        .collect();
+    let (selected_group_ids, selected_group_names) = monitored_groups.labels();
 
     if account.disabled {
         return Some(AutoSwitchTriggerContext {
@@ -1224,6 +1753,9 @@ fn evaluate_auto_switch_trigger(
                 .flatten(),
         });
     }
+
+    let effective_account = account_with_effective_quota_now(account);
+    let account = &effective_account;
 
     let Some(quota) = account.quota.as_ref() else {
         return None;
@@ -1246,18 +1778,22 @@ fn evaluate_auto_switch_trigger(
         });
     }
 
-    let group_quotas = collect_group_quotas(account, monitored_groups);
+    if quota.quota_data_stale {
+        return None;
+    }
+
+    let group_quotas = monitored_groups.collect_quotas(account);
     let hit_groups: Vec<modules::antigravity_switch_history::AntigravityAutoSwitchHitGroup> =
         group_quotas
             .into_iter()
-            .filter(|group| group.percentage <= threshold)
-            .map(
-                |group| modules::antigravity_switch_history::AntigravityAutoSwitchHitGroup {
+            .filter_map(|group| {
+                let percentage = group_hit_percentage(&group, threshold, windows)?;
+                Some(modules::antigravity_switch_history::AntigravityAutoSwitchHitGroup {
                     group_id: group.id,
                     group_name: group.name,
-                    percentage: group.percentage,
-                },
-            )
+                    percentage,
+                })
+            })
             .collect();
     let current_credits_remaining = if credits_enabled {
         available_ai_credits(account)
@@ -1298,29 +1834,33 @@ fn can_be_auto_switch_candidate(
     account: &Account,
     current_id: &str,
     threshold: i32,
-    monitored_groups: &[AutoSwitchGroupDefinition],
+    monitored_groups: &AutoSwitchGroups,
     credits_enabled: bool,
     credits_threshold: i32,
+    windows: Option<AutoSwitchWindowThresholds>,
 ) -> bool {
     if account.id == current_id || account.disabled {
         return false;
     }
 
+    let effective_account = account_with_effective_quota_now(account);
+    let account = &effective_account;
+
     let Some(quota) = account.quota.as_ref() else {
         return false;
     };
 
-    if quota.is_forbidden || quota.models.is_empty() {
+    if quota.is_forbidden || quota.quota_data_stale || quota.models.is_empty() {
         return false;
     }
 
-    let group_quotas = collect_group_quotas(account, monitored_groups);
+    let group_quotas = monitored_groups.collect_quotas(account);
     if group_quotas.len() < monitored_groups.len() {
         return false;
     }
     if !group_quotas
         .iter()
-        .all(|group| group.percentage >= threshold)
+        .all(|group| group_is_switch_ready(group, threshold, windows))
     {
         return false;
     }
@@ -1329,7 +1869,7 @@ fn can_be_auto_switch_candidate(
         let Some(remaining) = available_ai_credits(account) else {
             return false;
         };
-        if remaining < credits_threshold as f64 {
+        if remaining <= credits_threshold as f64 {
             return false;
         }
     }
@@ -1354,7 +1894,8 @@ fn can_be_quota_alert_candidate(account: &Account, current_id: &str) -> bool {
 }
 
 fn average_quota_percentage(account: &Account) -> f64 {
-    let Some(quota) = account.quota.as_ref() else {
+    let effective_account = account_with_effective_quota_now(account);
+    let Some(quota) = effective_account.quota.as_ref() else {
         return 0.0;
     };
     if quota.models.is_empty() {
@@ -1433,8 +1974,8 @@ pub(crate) fn pick_quota_alert_recommendation(
 ) -> Option<Account> {
     let mut candidates: Vec<Account> = accounts
         .iter()
+        .map(account_with_effective_quota_now)
         .filter(|a| can_be_quota_alert_candidate(a, current_id))
-        .cloned()
         .collect();
 
     if candidates.is_empty() {
@@ -1453,6 +1994,27 @@ pub(crate) fn pick_quota_alert_recommendation(
     candidates.into_iter().next()
 }
 
+/// Display name of the platform a quota alert came from. Every platform that can
+/// raise one needs its own arm: the fallback is Antigravity, and a Qoder alert
+/// titled "Antigravity IDE" is worse than no title at all.
+fn quota_alert_platform_label(platform: &str) -> &'static str {
+    match platform {
+        "codex" => "Codex",
+        "github_copilot" => "GitHub Copilot",
+        "windsurf" => "Windsurf",
+        "kiro" => "Kiro",
+        "cursor" => "Cursor",
+        "grok" => "Grok CLI",
+        "codebuddy" => "CodeBuddy",
+        "codebuddy_cn" => "CodeBuddy CN",
+        "qoder" => "Qoder",
+        "qoder_cn" => "Qoder CN",
+        "zcode" => "ZCode",
+        "zed" => "Zed",
+        _ => "Antigravity IDE",
+    }
+}
+
 fn build_quota_alert_notification_text(payload: &QuotaAlertPayload) -> (String, String) {
     let locale = crate::modules::config::get_user_config().language;
     let threshold_text = payload.threshold.to_string();
@@ -1463,17 +2025,7 @@ fn build_quota_alert_notification_text(payload: &QuotaAlertPayload) -> (String, 
         payload.low_models.join(", ")
     };
 
-    let platform_label = match payload.platform.as_str() {
-        "codex" => "Codex",
-        "github_copilot" => "GitHub Copilot",
-        "windsurf" => "Windsurf",
-        "kiro" => "Kiro",
-        "cursor" => "Cursor",
-        "grok" => "Grok CLI",
-        "codebuddy" => "CodeBuddy",
-        "zed" => "Zed",
-        _ => "Antigravity IDE",
-    };
+    let platform_label = quota_alert_platform_label(payload.platform.as_str());
     let title = format!(
         "{} {}",
         platform_label,
@@ -1576,7 +2128,10 @@ pub fn run_quota_alert_if_needed() -> Result<Option<QuotaAlertPayload>, String> 
         None => return Ok(None),
     };
 
-    let accounts = list_accounts()?;
+    let accounts: Vec<Account> = list_accounts()?
+        .into_iter()
+        .map(|account| account_with_effective_quota_now(&account))
+        .collect();
     let current = match accounts.iter().find(|a| a.id == current_id) {
         Some(acc) => acc,
         None => return Ok(None),
@@ -1632,7 +2187,14 @@ pub fn run_quota_alert_if_needed() -> Result<Option<QuotaAlertPayload>, String> 
     Ok(Some(payload))
 }
 
-async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
+async fn run_auto_switch_if_needed_inner<F, Fut>(
+    current_account_id: Option<String>,
+    switch: F,
+) -> Result<Option<Account>, String>
+where
+    F: FnOnce(String, modules::antigravity_switch_history::AntigravityAutoSwitchReason) -> Fut,
+    Fut: std::future::Future<Output = Result<Account, String>>,
+{
     let cfg = crate::modules::config::get_user_config();
     if !cfg.auto_switch_enabled {
         return Ok(None);
@@ -1642,6 +2204,7 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
     let credits_enabled = cfg.auto_switch_credits_enabled;
     let credits_threshold =
         normalize_auto_switch_credits_threshold(cfg.auto_switch_credits_threshold);
+    let windows = resolve_auto_switch_window_thresholds(&cfg);
     let scope_mode = normalize_auto_switch_scope_mode(&cfg.auto_switch_scope_mode);
     let account_scope_mode =
         normalize_auto_switch_account_scope_mode(&cfg.auto_switch_account_scope_mode);
@@ -1655,12 +2218,15 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
         modules::logger::log_warn("[AutoSwitch] 可监控模型分组为空，跳过自动切号");
         return Ok(None);
     }
-    let current_id = match get_current_account_id()? {
+    let current_id = match current_account_id {
         Some(id) => id,
         None => return Ok(None),
     };
 
-    let accounts = list_accounts()?;
+    let accounts: Vec<Account> = list_accounts()?
+        .into_iter()
+        .map(|account| account_with_effective_quota_now(&account))
+        .collect();
     let monitored_account_ids = resolve_monitored_auto_switch_account_ids(
         &account_scope_mode,
         &cfg.auto_switch_selected_account_ids,
@@ -1686,6 +2252,8 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
         None => return Ok(None),
     };
 
+    let monitored_groups = AutoSwitchGroups::resolve(&scope_mode, monitored_groups, current);
+
     let Some(trigger_context) = evaluate_auto_switch_trigger(
         current,
         threshold,
@@ -1693,12 +2261,13 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
         &monitored_groups,
         credits_enabled,
         credits_threshold,
+        windows,
     ) else {
         return Ok(None);
     };
 
-    let mut candidates: Vec<Account> = accounts
-        .into_iter()
+    let mut candidates: Vec<&Account> = accounts
+        .iter()
         .filter(|a| monitored_account_ids.contains(&a.id))
         .filter(|a| {
             can_be_auto_switch_candidate(
@@ -1708,6 +2277,7 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
                 &monitored_groups,
                 credits_enabled,
                 credits_threshold,
+                windows,
             )
         })
         .collect();
@@ -1726,14 +2296,15 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
 
     let reason_snapshot = build_auto_switch_reason(&trigger_context, candidates.len());
 
-    candidates.sort_by(compare_auto_switch_candidates);
+    candidates.sort_by(|a, b| compare_auto_switch_candidates(a, b));
 
     let target = &candidates[0];
     modules::logger::log_info(&format!(
-        "[AutoSwitch] 触发自动切号: current_id={}, target_id={}, threshold={}%, credits_enabled={}, credits_threshold={}, current_credits={:?}, scope={}, rule={}",
+        "[AutoSwitch] 触发自动切号: current_id={}, target_id={}, threshold={}%, windows={:?}, credits_enabled={}, credits_threshold={}, current_credits={:?}, scope={}, rule={}",
         current_id,
         target.id,
         threshold,
+        windows,
         credits_enabled,
         credits_threshold,
         trigger_context.current_credits_remaining,
@@ -1741,33 +2312,57 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
         trigger_context.rule
     ));
 
-    let switched = if cfg.antigravity_dual_switch_no_restart_enabled {
-        switch_account_dual_no_restart(
-            &target.id,
-            "auto",
-            "tools.account.auto_switch",
-            "auto_switch",
-            Some(reason_snapshot),
-        )
-        .await?
-    } else {
-        let switched = switch_account_internal(&target.id).await?;
-        modules::websocket::broadcast_account_switched(&switched.id, &switched.email);
-        switched
-    };
+    let switched = switch(target.id.clone(), reason_snapshot).await?;
+    let effective_switched = account_with_effective_quota_now(&switched);
     modules::websocket::broadcast_data_changed("auto_switch");
-    Ok(Some(switched))
+    antigravity_auto_switch_notify::dispatch(
+        &cfg.language,
+        current,
+        &effective_switched,
+        &monitored_groups,
+        &trigger_context,
+    );
+    Ok(Some(effective_switched))
 }
 
-pub async fn run_auto_switch_if_needed() -> Result<Option<Account>, String> {
-    if AUTO_SWITCH_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+pub(crate) async fn execute_ide_auto_switch(
+    account_id: String,
+    reason_snapshot: modules::antigravity_switch_history::AntigravityAutoSwitchReason,
+) -> Result<Account, String> {
+    let cfg = crate::modules::config::get_user_config();
+    let switched =
+        if cfg.antigravity_launch_on_switch && cfg.antigravity_dual_switch_no_restart_enabled {
+            switch_account_dual_no_restart(
+                &account_id,
+                "auto",
+                "tools.account.auto_switch",
+                "auto_switch",
+                Some(reason_snapshot),
+            )
+            .await?
+        } else {
+            let switched = switch_account_internal(&account_id).await?;
+            modules::websocket::broadcast_account_switched(&switched.id, &switched.email);
+            switched
+        };
+    Ok(switched)
+}
+
+pub(crate) async fn run_auto_switch_if_needed<F, Fut>(
+    current_account_id: Option<String>,
+    switch: F,
+) -> Result<Option<Account>, String>
+where
+    F: FnOnce(String, modules::antigravity_switch_history::AntigravityAutoSwitchReason) -> Fut,
+    Fut: std::future::Future<Output = Result<Account, String>>,
+{
+    let Some(_guard) = AutoSwitchGuard::acquire(&AUTO_SWITCH_IN_PROGRESS) else {
         modules::logger::log_info("[AutoSwitch] 自动切号进行中，跳过本次检查");
         return Ok(None);
-    }
+    };
 
-    let result = run_auto_switch_if_needed_inner().await;
-    AUTO_SWITCH_IN_PROGRESS.store(false, Ordering::SeqCst);
-    result
+    // Cancellation must release single-flight ownership as well as success/error.
+    run_auto_switch_if_needed_inner(current_account_id, switch).await
 }
 
 /// 批量刷新所有账号配额
@@ -1778,20 +2373,29 @@ pub async fn refresh_all_quotas_logic(
     use std::sync::Arc;
     use tokio::sync::Semaphore;
 
-    const MAX_CONCURRENT: usize = 5;
+    // 自动刷新与手动单账号刷新保持相同的请求节奏，避免多个账号同时触发
+    // loadCodeAssist/fetchAvailableModels/retrieveUserQuotaSummary，导致服务端
+    // 短时限流或网络连接争用。手动批量刷新仍保留较高并发，避免改变用户主动
+    // 操作的响应速度。
+    const MANUAL_MAX_CONCURRENT: usize = 5;
+    const AUTO_MAX_CONCURRENT: usize = 1;
     let start = std::time::Instant::now();
     let trigger_label = match trigger {
         QuotaRefreshTrigger::ManualBatch => "manual_batch",
         QuotaRefreshTrigger::Auto => "auto",
     };
 
+    let max_concurrent = match trigger {
+        QuotaRefreshTrigger::ManualBatch => MANUAL_MAX_CONCURRENT,
+        QuotaRefreshTrigger::Auto => AUTO_MAX_CONCURRENT,
+    };
     modules::logger::log_info(&format!(
         "开始批量刷新所有账号配额 (trigger={}, 并发模式, 最大并发: {})",
-        trigger_label, MAX_CONCURRENT
+        trigger_label, max_concurrent
     ));
     let accounts = list_accounts()?;
 
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
+    let semaphore = Arc::new(Semaphore::new(max_concurrent));
 
     let tasks: Vec<_> = accounts
         .into_iter()
@@ -1801,8 +2405,24 @@ pub async fn refresh_all_quotas_logic(
                     modules::logger::log_info("  - Skipping Disabled account (auto)");
                     return false;
                 }
+                if modules::antigravity_composer_status::is_quota_capsule_sync_active_for_account(
+                    &account.id,
+                ) {
+                    modules::logger::log_info(
+                        "  - Skipping Quota Capsule live-synced account (auto)",
+                    );
+                    return false;
+                }
                 if let Some(ref q) = account.quota {
-                    if q.is_forbidden {
+                    if q.is_forbidden
+                        && q.queried_with_agy != Some(true)
+                        && account.quota_error.as_ref().is_some_and(|error| {
+                            modules::quota::is_explicit_quota_denial(
+                                error.reason.as_deref(),
+                                error.validation_url.as_deref(),
+                            )
+                        })
+                    {
                         modules::logger::log_info("  - Skipping Forbidden account (auto)");
                         return false;
                     }
@@ -1812,13 +2432,12 @@ pub async fn refresh_all_quotas_logic(
         })
         .map(|mut account| {
             let email = account.email.clone();
-            let account_id = account.id.clone();
             let permit = semaphore.clone();
             async move {
                 let _guard = permit.acquire().await.unwrap();
-                match fetch_quota_with_fresh_token(&mut account, false).await {
+                match fetch_quota_with_fresh_token(&mut account, trigger.skip_cache()).await {
                     Ok(quota) => {
-                        if let Err(e) = update_account_quota(&account_id, quota) {
+                        if let Err(e) = update_account_quota(&account, quota) {
                             let msg = format!("Account {}: Save quota failed - {}", email, e);
                             Err(msg)
                         } else {
@@ -1867,70 +2486,75 @@ pub async fn refresh_all_quotas_logic(
     })
 }
 
-/// 配额查询，并在查询前确保 Token 有效
-/// skip_cache: 是否跳过缓存，单个账号刷新应传 true
+fn same_oauth_credentials(left: &TokenData, right: &TokenData) -> bool {
+    left.access_token == right.access_token
+        && left.refresh_token == right.refresh_token
+        && left.expiry_timestamp == right.expiry_timestamp
+        && left.id_token == right.id_token
+        && left.oauth_client_key == right.oauth_client_key
+}
+
+async fn merge_quota_refresh_state(
+    account: &mut Account,
+    expected_token: &TokenData,
+) -> crate::error::AppResult<()> {
+    let mut pending = account.clone();
+    let expected = expected_token.clone();
+    *account = tokio::task::spawn_blocking(move || {
+        merge_quota_refresh_state_blocking(&mut pending, &expected)?;
+        Ok::<_, crate::error::AppError>(pending)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::Account(error.to_string()))??;
+    Ok(())
+}
+
+fn merge_quota_refresh_state_blocking(
+    account: &mut Account,
+    expected_token: &TokenData,
+) -> crate::error::AppResult<()> {
+    use crate::error::AppError;
+
+    let _lock = lock_account_index().map_err(AppError::Account)?;
+    let mut latest = load_account(&account.id).map_err(AppError::Account)?;
+    if latest.created_at != account.created_at
+        || latest.storage_generation != account.storage_generation
+    {
+        return Err(AppError::Account(QUOTA_REFRESH_ACCOUNT_REIMPORTED.to_string()));
+    }
+    if !same_oauth_credentials(&latest.token, expected_token) {
+        return Err(AppError::Account(
+            "Antigravity OAuth credentials changed during quota refresh".to_owned(),
+        ));
+    }
+    if latest.token.project_id != expected_token.project_id {
+        account.token.project_id = latest.token.project_id.clone();
+    }
+    if latest.token.is_gcp_tos != expected_token.is_gcp_tos {
+        account.token.is_gcp_tos = latest.token.is_gcp_tos;
+    }
+    latest.token = account.token.clone();
+    latest.quota_error = account.quota_error.clone();
+    latest.disabled = account.disabled;
+    latest.disabled_at = account.disabled_at;
+    latest.disabled_reason = account.disabled_reason.clone();
+    save_account(&latest).map_err(AppError::Account)?;
+    *account = latest;
+    Ok(())
+}
+
+#[path = "account_legacy_quota.rs"]
+mod legacy_quota;
+
+/// 使用已保存的账号授权，通过旧版接口刷新 Antigravity 额度。
 pub async fn fetch_quota_with_fresh_token(
     account: &mut Account,
     skip_cache: bool,
 ) -> crate::error::AppResult<QuotaData> {
-    use crate::error::AppError;
-    use crate::modules::oauth;
-
-    let token = match oauth::ensure_fresh_token(&account.token).await {
-        Ok(t) => t,
-        Err(e) => {
-            if e.contains("invalid_grant") {
-                account.disabled = true;
-                account.disabled_at = Some(chrono::Utc::now().timestamp());
-                account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                let _ = save_account(account);
-            }
-            account.quota_error = Some(QuotaErrorInfo {
-                code: None,
-                message: format!("OAuth error: {}", e),
-                timestamp: chrono::Utc::now().timestamp(),
-            });
-            let _ = save_account(account);
-            return Err(AppError::OAuth(e));
-        }
-    };
-
-    if token.access_token != account.token.access_token {
-        account.token = token.clone();
-        let _ = upsert_account(account.email.clone(), account.name.clone(), token.clone());
-    }
-
-    let result =
-        modules::quota::fetch_quota_for_token(&account.token, &account.email, skip_cache).await;
-    match result {
-        Ok(payload) => {
-            // 配额获取成功，Token 有效
-            // 只解除 invalid_grant 类禁用，其他（verification_required / tos_violation / unknown）不解除
-            if account.is_invalid_grant_disabled() {
-                modules::logger::log_info(&format!(
-                    "账号配额获取成功，自动解除禁用状态: {}",
-                    account.email
-                ));
-                account.clear_disabled();
-            }
-            account.quota_error = payload.error.map(|err| QuotaErrorInfo {
-                code: err.code,
-                message: err.message,
-                timestamp: chrono::Utc::now().timestamp(),
-            });
-            let _ = save_account(account);
-            Ok(payload.quota)
-        }
-        Err(err) => {
-            account.quota_error = Some(QuotaErrorInfo {
-                code: None,
-                message: err.to_string(),
-                timestamp: chrono::Utc::now().timestamp(),
-            });
-            let _ = save_account(account);
-            Err(err)
-        }
-    }
+    let client = modules::antigravity_proxy::http_client(&account.id, 15)
+        .await
+        .map_err(crate::error::AppError::Account)?;
+    legacy_quota::fetch(account, skip_cache, &client).await
 }
 
 /// 内部切换账号函数（供 WebSocket 调用）
@@ -1945,64 +2569,34 @@ pub async fn switch_account_internal(account_id: &str) -> Result<Account, String
         return switch_account_local_no_restart(account_id).await;
     }
 
-    // 路径缺失时不执行关闭/注入，避免破坏当前运行态。
-    modules::process::ensure_antigravity_launch_path_configured()?;
-
-    // 1. 加载并验证账号存在
-    let mut account = prepare_account_for_injection(account_id).await?;
-    modules::logger::log_info("[Switch] 正在切换到账号");
-
-    // 3. 更新工具内部状态
-    set_current_account_id(account_id)?;
-    account.update_last_used();
-    save_account(&account)?;
-
-    // 5. 同步更新默认实例绑定账号，确保默认实例注入目标明确
-    if let Err(e) = modules::instance::update_default_settings(
-        Some(Some(account_id.to_string())),
-        None,
-        Some(false),
-    ) {
-        modules::logger::log_warn(&format!("[Switch] 更新默认实例绑定账号失败: {}", e));
-    }
-
-    // 6. 对齐默认实例启动逻辑：按默认实例目录关闭受管进程，再注入默认实例目录
-    let default_dir = modules::instance::get_default_user_data_dir()?;
-    let default_dir_str = default_dir.to_string_lossy().to_string();
-    modules::process::close_antigravity_instances(&[default_dir_str], 20)?;
-    let _ = modules::instance::update_default_pid(None);
-    modules::instance::inject_account_to_profile(&default_dir, account_id)?;
-
-    // 7. 启动 Antigravity IDE（带默认实例自定义启动参数；启动失败不阻断切号，保持原行为）
-    modules::logger::log_info("[Switch] 正在启动 Antigravity IDE 默认实例...");
-    let default_settings = modules::instance::load_default_settings()?;
-    let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
-    let launch_result = if extra_args.is_empty() {
-        modules::process::start_antigravity()
-    } else {
-        modules::process::start_antigravity_with_args("", &extra_args)
-    };
-    match launch_result {
-        Ok(pid) => {
-            let _ = modules::instance::update_default_pid(Some(pid));
+    let result = perform_ide_switch(account_id, true, false).await?;
+    let IdeSwitchResult {
+        account,
+        launch_error,
+        shared,
+        ..
+    } = result;
+    if let Some(error) = launch_error {
+        if shared {
+            modules::websocket::broadcast_account_switched(&account.id, &account.email);
+            return Err(format!("账号已切换，但启动 Antigravity IDE 失败: {error}"));
         }
-        Err(e) => {
-            modules::logger::log_warn(&format!("[Switch] Antigravity IDE 启动失败: {}", e));
-            // 不中断流程，允许用户手动启动
-        }
+        modules::logger::log_warn(&format!("[Switch] Antigravity IDE 启动失败: {error}"));
     }
-
-    modules::logger::log_info("[Switch] 账号切换完成");
     Ok(account)
 }
 
 fn persist_switch_history(item: modules::antigravity_switch_history::AntigravitySwitchHistoryItem) {
-    if let Err(err) = modules::antigravity_switch_history::add_history_item(item) {
-        modules::logger::log_warn(&format!("写入 Antigravity IDE 切号记录失败: {}", err));
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = modules::antigravity_switch_history::add_history_item(item) {
+            modules::logger::log_warn(&format!("保存 Antigravity 切号记录失败: {error}"));
+        }
+    });
 }
 
-fn ensure_antigravity_running_for_no_restart_switch() -> Result<bool, String> {
+fn ensure_antigravity_running_for_no_restart_switch(
+    launch_proxy: &modules::antigravity_proxy::LaunchProxy,
+) -> Result<bool, String> {
     let default_settings = modules::instance::load_default_settings()?;
     let resolved_pid = modules::process::resolve_antigravity_pid(default_settings.last_pid, None);
     if let Some(pid) = resolved_pid {
@@ -2018,11 +2612,8 @@ fn ensure_antigravity_running_for_no_restart_switch() -> Result<bool, String> {
 
     modules::logger::log_info("[Switch][NoRestart] Antigravity IDE 未运行，尝试自动启动");
     let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
-    let launch_result = if extra_args.is_empty() {
-        modules::process::start_antigravity()
-    } else {
-        modules::process::start_antigravity_with_args("", &extra_args)
-    };
+    let launch_result =
+        modules::process::start_antigravity_with_args_proxy("", &extra_args, launch_proxy);
     match launch_result {
         Ok(pid) => {
             if let Err(err) = modules::instance::update_default_pid(Some(pid)) {
@@ -2066,11 +2657,23 @@ pub async fn switch_account_dual_no_restart(
         .unwrap_or_else(|_| account_id.to_string());
 
     let local_started = Instant::now();
-    let local_result = switch_account_local_no_restart(account_id).await;
+    let local_result = perform_ide_switch(account_id, false, true).await;
     let local_duration_ms = local_started.elapsed().as_millis() as u64;
 
-    let account = match local_result {
-        Ok(account) => account,
+    let (account, _permit) = match local_result {
+        Ok(IdeSwitchResult {
+            account,
+            launch_error,
+            shared: true,
+            ..
+        }) => {
+            modules::websocket::broadcast_account_switched(&account.id, &account.email);
+            if let Some(error) = launch_error {
+                return Err(format!("账号已切换，但启动 Antigravity IDE 失败: {error}"));
+            }
+            return Ok(account);
+        }
+        Ok(result) => (result.account, result.permit),
         Err(error) => {
             persist_switch_history(
                 modules::antigravity_switch_history::AntigravitySwitchHistoryItem {
@@ -2101,7 +2704,10 @@ pub async fn switch_account_dual_no_restart(
         }
     };
 
-    let was_started = match ensure_antigravity_running_for_no_restart_switch() {
+    let launch_proxy = modules::antigravity_proxy::launch_proxy(&account.id).await?;
+    let was_started =
+        match ensure_antigravity_running_for_no_restart_switch(&launch_proxy)
+        {
         Ok(started_now) => started_now,
         Err(error) => {
             modules::websocket::broadcast_account_switched(&account.id, &account.email);
@@ -2253,51 +2859,297 @@ pub async fn switch_account_dual_no_restart(
     }
 }
 
-/// 本地切号（不关闭/不重启 Antigravity IDE）
-/// 流程：Token刷新 + 本地状态更新 + 默认实例注入
-pub async fn switch_account_local_no_restart(account_id: &str) -> Result<Account, String> {
-    modules::logger::log_info(&format!(
-        "[Switch][NoRestart] 开始本地切号: account_id={}",
-        account_id
-    ));
+/// A running process keeps the entry inherited at startup. A seamless account
+/// switch cannot safely adopt another account's managed route without a restart.
+fn antigravity_proxy_restart_required(
+    current_id: Option<&str>,
+    target_id: &str,
+    current_managed: bool,
+    target_managed: bool,
+) -> bool {
+    current_id != Some(target_id) && (current_managed || target_managed)
+}
 
-    let mut account = prepare_account_for_injection(account_id).await?;
-    account.update_last_used();
-    save_account(&account)?;
-
-    set_current_account_id(account_id)?;
-
-    if let Err(e) = modules::instance::update_default_settings(
-        Some(Some(account_id.to_string())),
-        None,
-        Some(false),
-    ) {
-        modules::logger::log_warn(&format!(
-            "[Switch][NoRestart] 更新默认实例绑定账号失败: {}",
-            e
-        ));
+pub(crate) async fn ensure_antigravity_proxy_no_restart_switch(
+    target_id: &str,
+) -> Result<(), String> {
+    let current_id = tokio::task::spawn_blocking(get_current_account_id)
+        .await
+        .map_err(|error| error.to_string())??;
+    if current_id.as_deref() == Some(target_id) {
+        return Ok(());
     }
+    let target_managed = modules::antigravity_proxy::has_managed_binding(target_id).await?;
+    let current_managed = match current_id.as_deref() {
+        Some(id) => modules::antigravity_proxy::has_managed_binding(id).await?,
+        None => false,
+    };
+    if antigravity_proxy_restart_required(current_id.as_deref(), target_id, current_managed, target_managed) {
+        return Err("ANTIGRAVITY_PROXY_RESTART_REQUIRED".into());
+    }
+    Ok(())
+}
 
-    let default_dir = modules::instance::get_default_user_data_dir()?;
-    modules::instance::inject_account_to_profile(&default_dir, account_id)?;
+/// 本地切号（不关闭/不重启 Antigravity IDE）
+pub async fn switch_account_local_no_restart(account_id: &str) -> Result<Account, String> {
+    perform_ide_switch(account_id, false, false)
+        .await
+        .map(|result| result.account)
+}
 
-    modules::logger::log_info(&format!(
-        "[Switch][NoRestart] 本地切号完成: {}",
-        account.email
-    ));
+pub(crate) struct IdeSwitchResult {
+    pub(crate) account: Account,
+    pub(crate) launch_error: Option<String>,
+    pub(crate) permit: tokio::sync::OwnedSemaphorePermit,
+    shared: bool,
+}
+
+pub(crate) async fn perform_ide_switch(
+    account_id: &str,
+    launch: bool,
+    dual_no_restart: bool,
+) -> Result<IdeSwitchResult, String> {
+    let permit = try_begin_antigravity_switch(&ANTIGRAVITY_SWITCH_GATE)?;
+    if !launch {
+        ensure_antigravity_proxy_no_restart_switch(account_id).await?;
+    }
+    // Prepare the account route before initialization can launch a client, or any
+    // credentials are injected. Never block_on an async engine from this worker.
+    let launch_proxy = modules::antigravity_proxy::launch_proxy(account_id).await?;
+    let initialization_proxy = launch_proxy.clone();
+    let (local_profile, initialization) = tokio::task::spawn_blocking(move || {
+        if crate::commands::system::antigravity_ide_uses_shared_credentials() {
+            return Ok((None, None));
+        }
+        let profile = modules::instance::get_default_user_data_dir()?;
+        let initialization = if launch {
+            let settings = modules::instance::load_default_settings()?;
+            modules::client_initialization::prepare(
+                "antigravity_ide", "__default__",
+                || modules::client_initialization::state_db_ready(&profile),
+                || {
+                    if modules::process::resolve_antigravity_pid(settings.last_pid, None).is_none() {
+                        let args = modules::process::parse_extra_args(&settings.extra_args);
+                        modules::process::start_antigravity_with_args_proxy(
+                            "", &args, &initialization_proxy,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?
+        } else {
+            modules::instance::require_ide_switch_database(&profile, None)?;
+            None
+        };
+        Ok::<_, String>((Some(profile), initialization))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let account = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        prepare_account_for_injection(account_id),
+    )
+    .await
+    .map_err(|_| "ANTIGRAVITY_SWITCH_PREPARATION_TIMEOUT".to_string())??;
+
+    tokio::task::spawn_blocking(move || {
+        let _initialization = initialization;
+        let Some(default_dir) = local_profile else {
+            let (account, launch_error) = modules::antigravity_shared_switch::switch(
+                &account,
+                modules::antigravity_shared_switch::SwitchTarget::Ide,
+                launch || dual_no_restart,
+                true,
+                &launch_proxy,
+            )?;
+            return Ok(IdeSwitchResult {
+                account,
+                launch_error,
+                permit,
+                shared: true,
+            });
+        };
+        let preserved_debug_args = if launch {
+            modules::process::ensure_antigravity_launch_path_configured()?;
+            let default_dir_str = default_dir.to_string_lossy().into_owned();
+            let preserved = modules::process::capture_antigravity_restart_debug_args(
+                modules::process::AntigravityRestartClient::Ide,
+                &default_dir_str,
+            );
+            modules::process::close_antigravity_instances(
+                &[default_dir_str],
+                20,
+                modules::process::AntigravityCloseMode::Restart,
+            )?;
+            let _ = modules::instance::update_default_pid(None);
+            preserved
+        } else {
+            Vec::new()
+        };
+        modules::instance::inject_account_to_profile_with_account(&default_dir, &account)?;
+        for target_dir in modules::instance::get_all_antigravity_user_data_dirs() {
+            if target_dir != default_dir {
+                if let Err(error) =
+                    modules::instance::inject_account_to_profile_with_account(&target_dir, &account)
+                {
+                    modules::logger::log_warn(&format!(
+                        "[Switch] 注入目录 {} 失败: {error}",
+                        target_dir.display()
+                    ));
+                }
+            }
+        }
+
+        let account = commit_switched_account(&account.id)
+            .map_err(|error| format!("ANTIGRAVITY_SWITCH_STATE_SAVE_FAILED: {error}"))?;
+        if let Err(error) = modules::instance::update_default_settings(
+            Some(Some(account.id.clone())),
+            None,
+            Some(false),
+        ) {
+            modules::logger::log_warn(&format!("[Switch] 更新默认实例绑定账号失败: {error}"));
+        }
+
+        let launch_error = if launch {
+            let result = modules::instance::load_default_settings().and_then(|settings| {
+                let args = modules::process::merge_antigravity_restart_debug_args(
+                    modules::process::parse_extra_args(&settings.extra_args),
+                    preserved_debug_args,
+                );
+                modules::process::start_antigravity_with_args_proxy("", &args, &launch_proxy)
+            });
+            match result {
+                Ok(pid) => {
+                    if let Err(error) = modules::instance::update_default_pid(Some(pid)) {
+                        modules::logger::log_warn(&format!("[Switch] 更新 IDE PID 失败: {error}"));
+                    }
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        };
+        Ok(IdeSwitchResult {
+            account,
+            launch_error,
+            permit,
+            shared: false,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+pub(crate) fn commit_switched_account(account_id: &str) -> Result<Account, String> {
+    let _lock = lock_account_index()?;
+    let mut index = load_account_index_locked()?;
+    if !index.accounts.iter().any(|account| account.id == account_id) {
+        return Err(format!("找不到账号 ID: {account_id}"));
+    }
+    let mut account = load_account(account_id)?;
+    account.update_last_used();
+    account.last_switched_at = Some(account.last_used);
+    save_account(&account)?;
+    index.current_account_id = Some(account_id.to_string());
+    save_account_index_locked(&index)?;
+    let _ = save_current_account_file(&account.email);
     Ok(account)
 }
 
-/// 准备账号注入：确保 Token 新鲜并落盘
+/// 准备账号注入：确保 Token 新鲜并补齐必要元数据后落盘
 pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, String> {
-    let mut account = load_account(account_id)?;
-    let fresh_token = modules::oauth::ensure_fresh_token(&account.token)
+    let account_id = account_id.to_owned();
+    let mut account = {
+        let account_id = account_id.clone();
+        tokio::task::spawn_blocking(move || load_account(&account_id))
+            .await
+            .map_err(|error| error.to_string())??
+    };
+    let original_token = account.token.clone();
+    // Token refresh and metadata probes are host-side requests: they follow the account exit
+    // and fail closed on a stale binding, like the launch that follows.
+    let client = modules::antigravity_proxy::http_client(&account.id, 15).await?;
+    let fresh_token = modules::oauth::ensure_fresh_token_with_http_client(&original_token, &client)
         .await
         .map_err(|e| format!("Token 刷新失败: {}", e))?;
-    if fresh_token.access_token != account.token.access_token {
-        modules::logger::log_info("[Account] Token 已刷新");
-        account.token = fresh_token.clone();
-        save_account(&account)?;
+    let refreshed = !same_oauth_credentials(&fresh_token, &original_token)
+        || fresh_token.granted_scopes != original_token.granted_scopes;
+    account.token = fresh_token;
+    if account.token.lacks_aicode_scope() {
+        modules::logger::log_warn(&format!(
+            "[Account] 账号 {} 的 refresh_token 缺少 https://www.googleapis.com/auth/aicode 权限，Antigravity 2.35+ 桌面端启动后可能会自动登出，请使用 OAuth 重新授权该账号",
+            account.email
+        ));
     }
-    Ok(account)
+    let mut token_changed = refreshed;
+
+    // 全链路确保 is_gcp_tos 与 project_id 已被探测和沉淀
+    let needs_probe = account.token.is_gcp_tos.is_none()
+        || (account.token.is_gcp_tos == Some(true) && account.token.project_id.is_none());
+    if needs_probe {
+        modules::logger::log_info(&format!(
+            "[Account] 准备注入时发现缺少 GCP ToS 或 ProjectId 元数据，执行自动探测: {}",
+            account.email
+        ));
+        let meta = modules::quota::fetch_project_metadata_for_token_with_client(
+            &account.token,
+            &account.email,
+            &client,
+        )
+        .await;
+        token_changed |= apply_project_metadata(&mut account.token, &meta);
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock_account_index()?;
+        let mut latest = load_account(&account_id)?;
+        if latest.storage_generation != account.storage_generation {
+            return Err(QUOTA_REFRESH_ACCOUNT_REIMPORTED.to_string());
+        }
+        if token_changed && same_oauth_credentials(&latest.token, &original_token) {
+            if refreshed {
+                latest.token.access_token = account.token.access_token;
+                latest.token.refresh_token = account.token.refresh_token;
+                latest.token.expires_in = account.token.expires_in;
+                latest.token.expiry_timestamp = account.token.expiry_timestamp;
+                latest.token.oauth_client_key = account.token.oauth_client_key;
+                latest.token.id_token = account.token.id_token;
+                latest.token.granted_scopes = account.token.granted_scopes;
+            }
+            if latest.token.project_id == original_token.project_id {
+                latest.token.project_id = account.token.project_id;
+            }
+            if latest.token.is_gcp_tos == original_token.is_gcp_tos {
+                latest.token.is_gcp_tos = account.token.is_gcp_tos;
+            }
+            save_account(&latest)?;
+        }
+        Ok(latest)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn apply_project_metadata(
+    token: &mut TokenData,
+    metadata: &modules::quota::ProjectMetadataResult,
+) -> bool {
+    let mut changed = false;
+    if let Some(project_id) = metadata.project_id.as_deref().map(str::trim) {
+        if !project_id.is_empty()
+            && project_id != "aicode-consumers"
+            && token.project_id.as_deref() != Some(project_id)
+        {
+            token.project_id = Some(project_id.to_owned());
+            changed = true;
+        }
+    }
+    if let Some(is_gcp_tos) = metadata.is_gcp_tos {
+        if token.is_gcp_tos != Some(is_gcp_tos) {
+            token.is_gcp_tos = Some(is_gcp_tos);
+            changed = true;
+        }
+    }
+    changed
 }

@@ -5,7 +5,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
+
+#[path = "../../../crates/cockpit-core/src/modules/antigravity_launch_preferences.rs"]
+mod antigravity_launch_preferences;
+pub use antigravity_launch_preferences::{AntigravityDesktopLayout, AntigravityDesktopPermission};
+
+pub(crate) fn deserialize_enum_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    Ok(parse_persisted_enum(String::deserialize(deserializer)?).unwrap_or_default())
+}
+
+pub(crate) fn parse_persisted_enum<T: serde::de::DeserializeOwned>(value: String) -> Option<T> {
+    let deserializer = serde::de::value::StringDeserializer::<serde::de::value::Error>::new(value);
+    match T::deserialize(deserializer) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            crate::modules::logger::log_warn(&format!(
+                "持久化数据包含未知枚举值，使用字段默认值: type={}",
+                std::any::type_name::<T>()
+            ));
+            None
+        }
+    }
+}
 
 /// 默认 WebSocket 端口
 pub const DEFAULT_WS_PORT: u16 = 19528;
@@ -22,6 +48,15 @@ const SERVER_STATUS_FILE: &str = "server.json";
 const USER_CONFIG_FILE: &str = "config.json";
 const USER_CONFIG_LOCK_FILE: &str = "config.json.lock";
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexAutomaticSessionRepair {
+    Off,
+    IndexOnly,
+    #[default]
+    Quick,
+}
+
 /// 服务状态（写入共享文件供其他客户端读取）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerStatus {
@@ -36,9 +71,27 @@ pub struct ServerStatus {
     /// 当前进程 WebSocket 会话鉴权 token（高危操作必填，#1104）
     #[serde(default)]
     pub auth_token: String,
+    #[serde(default)]
+    pub automation_version: u32,
+    /// Switch targets beyond the account platforms supported by the base protocol.
+    #[serde(default)]
+    pub automation_switch_targets: Vec<String>,
+    #[serde(default)]
+    pub automation_query_targets: Vec<String>,
 }
 
 /// 用户配置（持久化存储）
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct PlatformProxyConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub no_proxy: String,
+}
+
+pub(crate) const PLATFORM_PROXY_IDS: [&str; 7] = [
+    "codex", "antigravity", "claude", "cursor", "windsurf", "kiro", "zed",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
     /// WebSocket 服务是否启用
@@ -65,6 +118,13 @@ pub struct UserConfig {
     /// NO_PROXY 白名单（逗号分隔）
     #[serde(default = "default_global_proxy_no_proxy")]
     pub global_proxy_no_proxy: String,
+    /// None retains the original application-wide proxy. Some limits it to named platforms.
+    #[serde(default)]
+    pub global_proxy_platforms: Option<Vec<String>>,
+    #[serde(default)]
+    pub platform_proxies: std::collections::BTreeMap<String, PlatformProxyConfig>,
+    #[serde(default)]
+    pub codex_proxy_direct_hosts: Vec<String>,
     /// 是否启用匿名错误诊断上报
     #[serde(default = "default_diagnostics_error_reporting_enabled")]
     pub diagnostics_error_reporting_enabled: bool,
@@ -101,15 +161,30 @@ pub struct UserConfig {
     /// Codex 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_codex_auto_refresh")]
     pub codex_auto_refresh_minutes: i32,
+    /// OAuth 套餐范围；旧配置默认全部，显式空数组关闭套餐额度轮询。
+    #[serde(default = "default_codex_auto_refresh_plan_types")]
+    pub codex_auto_refresh_plan_types: Vec<String>,
     /// Codex 切号时是否同步覆盖 WSL 配置 (Windows Only)
     #[serde(default = "default_codex_sync_wsl")]
     pub codex_sync_wsl: bool,
     /// 是否启用 Codex 客户端中的 API 服务额度显示注入
     #[serde(default = "default_codex_app_ui_injection_enabled")]
     pub codex_app_ui_injection_enabled: bool,
+    /// 官方客户端增强，仅在重启目标实例后应用。
+    #[serde(default = "default_codex_app_enhancements_enabled")]
+    pub codex_app_api_quota_compat_enabled: bool,
+    /// 本地 API 模式下的原生下一步预测；额外消耗供应商额度，默认开启。
+    #[serde(default = "default_codex_app_native_predictions_enabled")]
+    pub codex_app_native_predictions_enabled: bool,
+    /// 旧配置首次升级后开启预测，之后保留用户偏好。
+    #[serde(default)]
+    pub(crate) codex_app_native_predictions_default_on_migrated: bool,
     /// Codex WSL 配置目录 (Windows Only)
     #[serde(default = "default_codex_wsl_config_dir")]
     pub codex_wsl_config_dir: String,
+    /// Gemini 桌面端自动刷新间隔（分钟），-1 表示禁用
+    #[serde(default = "default_gemini_desktop_auto_refresh")]
+    pub gemini_desktop_auto_refresh_minutes: i32,
     /// Zed 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_zed_auto_refresh")]
     pub zed_auto_refresh_minutes: i32,
@@ -131,6 +206,12 @@ pub struct UserConfig {
     /// 默认实例切号时是否同步写入官方 ~/.grok/auth.json
     #[serde(default)]
     pub grok_sync_official_auth_on_switch: bool,
+    /// 切换 Grok 时是否自动重启 OpenCode
+    #[serde(default = "default_grok_opencode_sync_on_switch")]
+    pub grok_opencode_sync_on_switch: bool,
+    /// 切换 Grok 时是否覆盖 OpenCode 登录信息
+    #[serde(default = "default_grok_opencode_auth_overwrite_on_switch")]
+    pub grok_opencode_auth_overwrite_on_switch: bool,
     /// Claude 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_claude_auto_refresh")]
     pub claude_auto_refresh_minutes: i32,
@@ -143,12 +224,24 @@ pub struct UserConfig {
     /// WorkBuddy 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_workbuddy_auto_refresh")]
     pub workbuddy_auto_refresh_minutes: i32,
+    /// MiniMax Code 自动刷新间隔（分钟），-1 表示禁用
+    #[serde(default = "default_minimax_code_auto_refresh")]
+    pub minimax_code_auto_refresh_minutes: i32,
     /// Qoder 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_qoder_auto_refresh")]
     pub qoder_auto_refresh_minutes: i32,
+    /// Qoder CN 自动刷新间隔（分钟），-1 表示禁用
+    #[serde(default = "default_qoder_auto_refresh")]
+    pub qoder_cn_auto_refresh_minutes: i32,
     /// ZCode 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_zcode_auto_refresh")]
     pub zcode_auto_refresh_minutes: i32,
+    /// T3 Code 自动刷新间隔（分钟），-1 表示禁用
+    #[serde(default = "default_t3code_auto_refresh")]
+    pub t3code_auto_refresh_minutes: i32,
+    /// 是否启用 T3 Code 聊天底部 Composer 栏常驻额度胶囊注入
+    #[serde(default = "default_t3code_app_ui_injection_enabled")]
+    pub t3code_app_ui_injection_enabled: bool,
     /// Trae 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_trae_auto_refresh")]
     pub trae_auto_refresh_minutes: i32,
@@ -159,32 +252,48 @@ pub struct UserConfig {
     #[serde(default = "default_trae_auto_refresh")]
     pub trae_solo_cn_auto_refresh_minutes: i32,
     /// 窗口关闭行为
-    #[serde(default = "default_close_behavior")]
+    #[serde(default = "default_close_behavior", deserialize_with = "deserialize_enum_or_default")]
     pub close_behavior: CloseWindowBehavior,
     /// 窗口最小化行为（macOS）
-    #[serde(default = "default_minimize_behavior")]
+    #[serde(
+        default = "default_minimize_behavior",
+        deserialize_with = "deserialize_enum_or_default",
+    )]
     pub minimize_behavior: MinimizeWindowBehavior,
     /// 是否隐藏 Dock 图标（macOS）
     #[serde(default = "default_hide_dock_icon")]
     pub hide_dock_icon: bool,
+    #[serde(default = "default_show_tray_icon")]
+    pub show_tray_icon: bool,
     /// 菜单栏图标样式（macOS）
-    #[serde(default = "default_tray_icon_style")]
+    #[serde(default = "default_tray_icon_style", deserialize_with = "deserialize_enum_or_default")]
     pub tray_icon_style: TrayIconStyle,
+    #[serde(default)]
+    pub menu_bar_left_click_opens_main_window: bool,
     /// 是否在 macOS 菜单栏图标旁显示当前账号剩余额度
     #[serde(default = "default_menu_bar_quota_enabled")]
     pub menu_bar_quota_enabled: bool,
+    /// macOS 菜单栏额度布局：horizontal（默认）或 stacked（紧凑双行）。
+    #[serde(default = "default_menu_bar_quota_layout")]
+    pub menu_bar_quota_layout: String,
     /// 是否在 macOS 菜单栏额度前显示账号标识前 4 位
     #[serde(default = "default_menu_bar_show_account_prefix")]
     pub menu_bar_show_account_prefix: bool,
     /// macOS 菜单栏额度监控平台
     #[serde(default = "default_menu_bar_quota_platform")]
     pub menu_bar_quota_platform: String,
+    /// Antigravity 模型或配额窗口；空值沿用最低剩余额度。
+    #[serde(default)]
+    pub menu_bar_antigravity_metric: String,
     /// 是否在启动后自动显示悬浮卡片
     #[serde(default = "default_floating_card_show_on_startup")]
     pub floating_card_show_on_startup: bool,
     /// 是否在启动后自动最小化主窗口
     #[serde(default = "default_startup_minimized")]
     pub startup_minimized: bool,
+    /// 是否已将「启动后自动最小化」一次性默认关闭
+    #[serde(default = "default_startup_minimized_default_off_migrated")]
+    pub startup_minimized_default_off_migrated: bool,
     /// 是否记住主窗口尺寸和位置
     #[serde(default = "default_remember_main_window_state")]
     pub remember_main_window_state: bool,
@@ -194,6 +303,10 @@ pub struct UserConfig {
     /// 悬浮卡片是否默认置顶
     #[serde(default = "default_floating_card_always_on_top")]
     pub floating_card_always_on_top: bool,
+    #[serde(default)]
+    pub floating_card_minimal: bool,
+    #[serde(default = "default_floating_card_background_opacity")]
+    pub floating_card_background_opacity: f64,
     /// 是否启用应用开机自启动
     #[serde(default = "default_app_auto_launch_enabled")]
     pub app_auto_launch_enabled: bool,
@@ -236,6 +349,9 @@ pub struct UserConfig {
     /// 最近一次自动备份时间（ISO 8601）
     #[serde(default)]
     pub auto_backup_last_backup_at: Option<String>,
+    /// Cockpit 生成的本地备份根目录；为空时使用数据目录下的 backups
+    #[serde(default)]
+    pub backup_directory: String,
     /// WebDAV 备份同步是否启用
     #[serde(default = "default_webdav_sync_enabled")]
     pub webdav_sync_enabled: bool,
@@ -278,17 +394,30 @@ pub struct UserConfig {
     /// Antigravity IDE 启动路径（为空则使用默认路径）
     #[serde(default = "default_antigravity_app_path")]
     pub antigravity_app_path: String,
+    #[serde(default)]
+    pub antigravity_legacy_app_path: String,
     /// Codex 启动路径（为空则使用默认路径）
     #[serde(default = "default_codex_app_path")]
     pub codex_app_path: String,
+    /// OAuth hosted login 使用的官方桌面版本（为空则跟随远端默认值）
+    #[serde(default)]
+    pub codex_oauth_app_version: String,
     /// Grok CLI 路径（为空则自动检测）
     #[serde(default)]
     pub grok_cli_path: Option<String>,
     /// Claude 桌面应用启动路径（为空则使用默认路径）
     #[serde(default = "default_claude_app_path")]
     pub claude_app_path: String,
+    #[serde(default)]
+    pub claude_cli_path: String,
+    #[serde(default)]
+    pub antigravity_cli_path: String,
+    #[serde(default)]
+    pub codebuddy_cli_path: String,
     #[serde(default = "default_claude_app_scan_roots")]
     pub claude_app_scan_roots: String,
+    #[serde(default)]
+    pub claude_share_code_sessions_on_switch: bool,
     /// 切换 Codex 后需联动重启的指定应用路径
     #[serde(default = "default_codex_specified_app_path")]
     pub codex_specified_app_path: String,
@@ -322,9 +451,23 @@ pub struct UserConfig {
     /// Qoder 启动路径（为空则使用默认路径）
     #[serde(default = "default_qoder_app_path")]
     pub qoder_app_path: String,
+    #[serde(default)]
+    pub qoder_desktop_app_path: String,
+    /// Qoder CN 启动路径（为空则使用自动探测）
+    #[serde(default = "default_qoder_cn_app_path")]
+    pub qoder_cn_app_path: String,
+    #[serde(default)]
+    pub qoder_cn_ide_path: String,
+    #[serde(default)]
+    pub qoder_cn_cli_path: String,
+    #[serde(default)]
+    pub qoder_cli_path: String,
     /// ZCode 启动路径（为空则使用默认路径）
     #[serde(default = "default_zcode_app_path")]
     pub zcode_app_path: String,
+    /// T3 Code 启动路径（为空则使用默认路径）
+    #[serde(default = "default_t3code_app_path")]
+    pub t3code_app_path: String,
     /// Trae 启动路径（为空则使用默认路径）
     #[serde(default = "default_trae_app_path")]
     pub trae_app_path: String,
@@ -355,9 +498,19 @@ pub struct UserConfig {
     /// WorkBuddy 启动路径（为空则使用默认路径）
     #[serde(default = "default_workbuddy_app_path")]
     pub workbuddy_app_path: String,
+    #[serde(default)]
+    pub workbuddy_ai_app_path: String,
+    /// MiniMax Code 启动路径（为空则使用默认路径）
+    #[serde(default = "default_minimax_code_app_path")]
+    pub minimax_code_app_path: String,
+    /// MiniMax Code 区域
+    #[serde(default = "default_minimax_code_region")]
+    pub minimax_code_region: String,
     /// 切换 WorkBuddy 账号时是否在本机账号间合并本地会话
     #[serde(default = "default_workbuddy_share_sessions_on_switch")]
     pub workbuddy_share_sessions_on_switch: bool,
+    #[serde(default = "default_workbuddy_ai_share_sessions_on_switch")]
+    pub workbuddy_ai_share_sessions_on_switch: bool,
     /// 切换 Codex 时是否自动重启 OpenCode
     #[serde(default = "default_opencode_sync_on_switch")]
     pub opencode_sync_on_switch: bool,
@@ -382,9 +535,24 @@ pub struct UserConfig {
     /// 切换 Codex 时是否自动启动/重启 Codex App
     #[serde(default = "default_codex_launch_on_switch")]
     pub codex_launch_on_switch: bool,
-    /// 切换 Antigravity IDE 时是否自动启动/重启应用
+    #[serde(default)]
+    pub codex_cli_auto_refresh_on_switch: bool,
+    #[serde(default, deserialize_with = "deserialize_enum_or_default")]
+    pub codex_automatic_session_repair: CodexAutomaticSessionRepair,
+    /// 启动时是否自动恢复 Codex 代理接管状态
+    #[serde(default = "default_codex_auto_restore_takeover_on_launch")]
+    pub codex_auto_restore_takeover_on_launch: bool,
+    /// 保留旧版 IDE 隐式切号偏好，账号弹框的显式选择优先。
     #[serde(default = "default_antigravity_launch_on_switch")]
     pub antigravity_launch_on_switch: bool,
+    #[serde(default)]
+    pub antigravity_desktop_chinese_enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_enum_or_default")]
+    pub antigravity_desktop_layout: AntigravityDesktopLayout,
+    #[serde(default, deserialize_with = "deserialize_enum_or_default")]
+    pub antigravity_desktop_permission: AntigravityDesktopPermission,
+    #[serde(default = "default_antigravity_desktop_quota_capsule_enabled")]
+    pub antigravity_desktop_quota_capsule_enabled: bool,
     /// 切换 Codex 时是否自动重启指定应用
     #[serde(default = "default_codex_restart_specified_app_on_switch")]
     pub codex_restart_specified_app_on_switch: bool,
@@ -412,6 +580,15 @@ pub struct UserConfig {
     /// Credits 自动切号阈值（剩余值）
     #[serde(default = "default_auto_switch_credits_threshold")]
     pub auto_switch_credits_threshold: i32,
+    /// 是否按 5h / 周 配额窗口分别设置切号阈值（类似 Codex）
+    #[serde(default = "default_auto_switch_window_thresholds_enabled")]
+    pub auto_switch_window_thresholds_enabled: bool,
+    /// 5h 配额窗口切号阈值（百分比）
+    #[serde(default = "default_auto_switch_window_threshold")]
+    pub auto_switch_five_hour_threshold: i32,
+    /// 周配额窗口切号阈值（百分比）
+    #[serde(default = "default_auto_switch_window_threshold")]
+    pub auto_switch_weekly_threshold: i32,
     /// 自动切号触发模式：any_group | selected_groups
     #[serde(default = "default_auto_switch_scope_mode")]
     pub auto_switch_scope_mode: String,
@@ -427,10 +604,10 @@ pub struct UserConfig {
     /// 是否启用 Codex 自动切号
     #[serde(default = "default_codex_auto_switch_enabled")]
     pub codex_auto_switch_enabled: bool,
-    /// Codex primary_window 自动切号阈值（百分比）
+    /// Codex 短周期自动切号阈值；缺少时长时用于 primary_window（百分比）
     #[serde(default = "default_codex_auto_switch_primary_threshold")]
     pub codex_auto_switch_primary_threshold: i32,
-    /// Codex secondary_window 自动切号阈值（百分比）
+    /// Codex 周额度自动切号阈值；缺少时长时用于 secondary_window（百分比）
     #[serde(default = "default_codex_auto_switch_secondary_threshold")]
     pub codex_auto_switch_secondary_threshold: i32,
     /// Codex 自动切号账号范围模式：all_accounts | selected_accounts
@@ -457,10 +634,10 @@ pub struct UserConfig {
     /// Zed 配额预警阈值（百分比）
     #[serde(default = "default_zed_quota_alert_threshold")]
     pub zed_quota_alert_threshold: i32,
-    /// Codex primary_window 配额预警阈值（百分比）
+    /// Codex 短周期预警阈值；缺少时长时用于 primary_window（百分比）
     #[serde(default = "default_codex_quota_alert_primary_threshold")]
     pub codex_quota_alert_primary_threshold: i32,
-    /// Codex secondary_window 配额预警阈值（百分比）
+    /// Codex 周额度预警阈值；缺少时长时用于 secondary_window（百分比）
     #[serde(default = "default_codex_quota_alert_secondary_threshold")]
     pub codex_quota_alert_secondary_threshold: i32,
     /// 是否启用 GitHub Copilot 配额预警通知
@@ -520,6 +697,12 @@ pub struct UserConfig {
     /// Qoder 配额预警阈值（百分比）
     #[serde(default = "default_qoder_quota_alert_threshold")]
     pub qoder_quota_alert_threshold: i32,
+    /// 是否启用 Qoder CN 配额预警通知
+    #[serde(default = "default_qoder_cn_quota_alert_enabled")]
+    pub qoder_cn_quota_alert_enabled: bool,
+    /// Qoder CN 配额预警阈值（百分比）
+    #[serde(default = "default_qoder_cn_quota_alert_threshold")]
+    pub qoder_cn_quota_alert_threshold: i32,
     /// 是否启用 Trae 配额预警通知
     #[serde(default = "default_trae_quota_alert_enabled")]
     pub trae_quota_alert_enabled: bool,
@@ -544,6 +727,12 @@ pub struct UserConfig {
     /// WorkBuddy 配额预警阈值（百分比）
     #[serde(default = "default_workbuddy_quota_alert_threshold")]
     pub workbuddy_quota_alert_threshold: i32,
+    /// 是否启用 MiniMax Code 配额预警通知
+    #[serde(default = "default_minimax_code_quota_alert_enabled")]
+    pub minimax_code_quota_alert_enabled: bool,
+    /// MiniMax Code 配额预警阈值（百分比）
+    #[serde(default = "default_minimax_code_quota_alert_threshold")]
+    pub minimax_code_quota_alert_threshold: i32,
 }
 
 /// 窗口关闭行为
@@ -672,7 +861,7 @@ pub fn normalize_theme_color(raw: &str) -> String {
                 v
             }
         }
-        "catppuccin" | "gruvbox" | "everforest" | "ayu" | "one-dark" | "onedark" => {
+        "catppuccin" | "gruvbox" | "everforest" | "oled" | "ayu" | "one-dark" | "onedark" => {
             if v == "onedark" {
                 "one-dark".to_string()
             } else {
@@ -695,14 +884,30 @@ fn default_auto_refresh() -> i32 {
 fn default_codex_auto_refresh() -> i32 {
     10
 } // 默认 10 分钟
+fn default_codex_auto_refresh_plan_types() -> Vec<String> {
+    ["free", "go", "plus", "pro", "team", "business", "enterprise", "edu_k12", "unknown"]
+        .into_iter().map(str::to_string).collect()
+}
 fn default_codex_sync_wsl() -> bool {
     false
 }
 fn default_codex_app_ui_injection_enabled() -> bool {
     true
 }
+
+fn default_codex_app_enhancements_enabled() -> bool {
+    true
+}
+
+fn default_codex_app_native_predictions_enabled() -> bool {
+    true
+}
+
 fn default_codex_wsl_config_dir() -> String {
     String::new()
+}
+fn default_gemini_desktop_auto_refresh() -> i32 {
+    -1
 }
 fn default_zed_auto_refresh() -> i32 {
     10
@@ -734,11 +939,20 @@ fn default_codebuddy_cn_auto_refresh() -> i32 {
 fn default_workbuddy_auto_refresh() -> i32 {
     10
 }
+fn default_minimax_code_auto_refresh() -> i32 {
+    -1
+}
 fn default_qoder_auto_refresh() -> i32 {
     10
 }
 fn default_zcode_auto_refresh() -> i32 {
     10
+}
+fn default_t3code_auto_refresh() -> i32 {
+    10
+}
+fn default_t3code_app_ui_injection_enabled() -> bool {
+    true
 }
 fn default_trae_auto_refresh() -> i32 {
     10
@@ -749,6 +963,10 @@ fn default_close_behavior() -> CloseWindowBehavior {
 fn default_minimize_behavior() -> MinimizeWindowBehavior {
     MinimizeWindowBehavior::DockAndTray
 }
+fn default_show_tray_icon() -> bool {
+    true
+}
+
 fn default_hide_dock_icon() -> bool {
     false
 }
@@ -758,9 +976,14 @@ fn default_tray_icon_style() -> TrayIconStyle {
 fn default_menu_bar_quota_enabled() -> bool {
     false
 }
+fn default_menu_bar_quota_layout() -> String {
+    "horizontal".to_string()
+}
 fn default_menu_bar_show_account_prefix() -> bool {
     true
 }
+pub(crate) const MENU_BAR_QUOTA_CLAUDE_CLI: &str = "claude_cli";
+
 fn default_menu_bar_quota_platform() -> String {
     "codex".to_string()
 }
@@ -770,11 +993,22 @@ fn default_floating_card_show_on_startup() -> bool {
 fn default_startup_minimized() -> bool {
     false
 }
+fn default_startup_minimized_default_off_migrated() -> bool {
+    true
+}
 fn default_remember_main_window_state() -> bool {
     false
 }
 fn default_startup_page() -> String {
     "last".to_string()
+}
+
+/// 规范化 MiniMax Code 区域；仅支持 `cn` / `en`，非法值回退为 `cn`。
+pub fn normalize_minimax_code_region(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "en" | "global" | "us" => "en".to_string(),
+        _ => "cn".to_string(),
+    }
 }
 
 /// 规范化启动页配置；非法值回退为 `last`。
@@ -787,6 +1021,10 @@ pub fn normalize_startup_page(value: &str) -> String {
         "dashboard",
         "api-relay",
         "overview",
+        "antigravity",
+        "antigravity-ide",
+        #[cfg(target_os = "macos")]
+        "gemini-desktop",
         "codex",
         "claude",
         "claude-cli",
@@ -799,12 +1037,15 @@ pub fn normalize_startup_page(value: &str) -> String {
         "codebuddy",
         "codebuddy-cn",
         "qoder",
+        "qoder-cn",
         "zcode",
+        "t3code",
         "trae",
         "trae-solo",
         "trae-cn",
         "trae-solo-cn",
         "workbuddy",
+        "minimaxcode",
         "zed",
         "instances",
         "wakeup",
@@ -821,6 +1062,11 @@ pub fn normalize_startup_page(value: &str) -> String {
 }
 fn default_floating_card_always_on_top() -> bool {
     false
+}
+fn default_floating_card_background_opacity() -> f64 { 1.0 }
+
+pub fn normalize_floating_card_background_opacity(value: f64) -> f64 {
+    if value.is_finite() { value.clamp(0.0, 1.0) } else { 1.0 }
 }
 fn default_app_auto_launch_enabled() -> bool {
     false
@@ -946,7 +1192,13 @@ fn default_codebuddy_cn_share_sessions_on_switch() -> bool {
 fn default_qoder_app_path() -> String {
     String::new()
 }
+fn default_qoder_cn_app_path() -> String {
+    String::new()
+}
 fn default_zcode_app_path() -> String {
+    String::new()
+}
+fn default_t3code_app_path() -> String {
     String::new()
 }
 fn default_trae_app_path() -> String {
@@ -958,8 +1210,17 @@ fn default_trae_app_scan_roots() -> String {
 fn default_workbuddy_app_path() -> String {
     String::new()
 }
+fn default_minimax_code_app_path() -> String {
+    String::new()
+}
+fn default_minimax_code_region() -> String {
+    "cn".to_string()
+}
 fn default_workbuddy_share_sessions_on_switch() -> bool {
-    false
+    true
+}
+fn default_workbuddy_ai_share_sessions_on_switch() -> bool {
+    true
 }
 fn default_opencode_sync_on_switch() -> bool {
     false
@@ -971,6 +1232,12 @@ fn default_ghcp_opencode_sync_on_switch() -> bool {
     false
 }
 fn default_ghcp_opencode_auth_overwrite_on_switch() -> bool {
+    false
+}
+fn default_grok_opencode_sync_on_switch() -> bool {
+    false
+}
+fn default_grok_opencode_auth_overwrite_on_switch() -> bool {
     false
 }
 fn default_ghcp_launch_on_switch() -> bool {
@@ -985,7 +1252,14 @@ fn default_hermes_auth_overwrite_on_switch() -> bool {
 fn default_codex_launch_on_switch() -> bool {
     true
 }
+fn default_codex_auto_restore_takeover_on_launch() -> bool {
+    true
+}
 fn default_antigravity_launch_on_switch() -> bool {
+    true
+}
+
+fn default_antigravity_desktop_quota_capsule_enabled() -> bool {
     true
 }
 fn default_codex_restart_specified_app_on_switch() -> bool {
@@ -1013,6 +1287,12 @@ fn default_auto_switch_credits_enabled() -> bool {
     false
 }
 fn default_auto_switch_credits_threshold() -> i32 {
+    5
+}
+fn default_auto_switch_window_thresholds_enabled() -> bool {
+    false
+}
+fn default_auto_switch_window_threshold() -> i32 {
     5
 }
 fn default_auto_switch_scope_mode() -> String {
@@ -1123,6 +1403,12 @@ fn default_qoder_quota_alert_enabled() -> bool {
 fn default_qoder_quota_alert_threshold() -> i32 {
     20
 }
+fn default_qoder_cn_quota_alert_enabled() -> bool {
+    false
+}
+fn default_qoder_cn_quota_alert_threshold() -> i32 {
+    20
+}
 fn default_trae_quota_alert_enabled() -> bool {
     false
 }
@@ -1134,6 +1420,12 @@ fn default_workbuddy_quota_alert_enabled() -> bool {
 }
 fn default_workbuddy_quota_alert_threshold() -> i32 {
     20
+}
+fn default_minimax_code_quota_alert_enabled() -> bool {
+    false
+}
+fn default_minimax_code_quota_alert_threshold() -> i32 {
+    200
 }
 
 impl Default for UserConfig {
@@ -1147,6 +1439,9 @@ impl Default for UserConfig {
             global_proxy_enabled: default_global_proxy_enabled(),
             global_proxy_url: default_global_proxy_url(),
             global_proxy_no_proxy: default_global_proxy_no_proxy(),
+            global_proxy_platforms: None,
+            platform_proxies: Default::default(),
+            codex_proxy_direct_hosts: Vec::new(),
             diagnostics_error_reporting_enabled: default_diagnostics_error_reporting_enabled(),
             diagnostics_error_reporting_debug: default_diagnostics_error_reporting_debug(),
             language: default_language(),
@@ -1159,9 +1454,14 @@ impl Default for UserConfig {
             ui_scale: default_ui_scale(),
             auto_refresh_minutes: default_auto_refresh(),
             codex_auto_refresh_minutes: default_codex_auto_refresh(),
+            codex_auto_refresh_plan_types: default_codex_auto_refresh_plan_types(),
             codex_sync_wsl: default_codex_sync_wsl(),
             codex_app_ui_injection_enabled: default_codex_app_ui_injection_enabled(),
+            codex_app_api_quota_compat_enabled: default_codex_app_enhancements_enabled(),
+            codex_app_native_predictions_enabled: default_codex_app_native_predictions_enabled(),
+            codex_app_native_predictions_default_on_migrated: true,
             codex_wsl_config_dir: default_codex_wsl_config_dir(),
+            gemini_desktop_auto_refresh_minutes: default_gemini_desktop_auto_refresh(),
             zed_auto_refresh_minutes: default_zed_auto_refresh(),
             ghcp_auto_refresh_minutes: default_ghcp_auto_refresh(),
             windsurf_auto_refresh_minutes: default_windsurf_auto_refresh(),
@@ -1169,12 +1469,19 @@ impl Default for UserConfig {
             cursor_auto_refresh_minutes: default_cursor_auto_refresh(),
             grok_auto_refresh_minutes: default_grok_auto_refresh(),
             grok_sync_official_auth_on_switch: false,
+            grok_opencode_sync_on_switch: default_grok_opencode_sync_on_switch(),
+            grok_opencode_auth_overwrite_on_switch: default_grok_opencode_auth_overwrite_on_switch(
+            ),
             claude_auto_refresh_minutes: default_claude_auto_refresh(),
             codebuddy_auto_refresh_minutes: default_codebuddy_auto_refresh(),
             codebuddy_cn_auto_refresh_minutes: default_codebuddy_cn_auto_refresh(),
             workbuddy_auto_refresh_minutes: default_workbuddy_auto_refresh(),
+            minimax_code_auto_refresh_minutes: default_minimax_code_auto_refresh(),
             qoder_auto_refresh_minutes: default_qoder_auto_refresh(),
+            qoder_cn_auto_refresh_minutes: default_qoder_auto_refresh(),
             zcode_auto_refresh_minutes: default_zcode_auto_refresh(),
+            t3code_auto_refresh_minutes: default_t3code_auto_refresh(),
+            t3code_app_ui_injection_enabled: default_t3code_app_ui_injection_enabled(),
             trae_auto_refresh_minutes: default_trae_auto_refresh(),
             trae_solo_auto_refresh_minutes: default_trae_auto_refresh(),
             trae_cn_auto_refresh_minutes: default_trae_auto_refresh(),
@@ -1182,15 +1489,23 @@ impl Default for UserConfig {
             close_behavior: default_close_behavior(),
             minimize_behavior: default_minimize_behavior(),
             hide_dock_icon: default_hide_dock_icon(),
+            show_tray_icon: default_show_tray_icon(),
             tray_icon_style: default_tray_icon_style(),
+            menu_bar_left_click_opens_main_window: false,
             menu_bar_quota_enabled: default_menu_bar_quota_enabled(),
+            menu_bar_quota_layout: default_menu_bar_quota_layout(),
             menu_bar_show_account_prefix: default_menu_bar_show_account_prefix(),
             menu_bar_quota_platform: default_menu_bar_quota_platform(),
+            menu_bar_antigravity_metric: String::new(),
             floating_card_show_on_startup: default_floating_card_show_on_startup(),
             startup_minimized: default_startup_minimized(),
+            startup_minimized_default_off_migrated:
+                default_startup_minimized_default_off_migrated(),
             remember_main_window_state: default_remember_main_window_state(),
             startup_page: default_startup_page(),
             floating_card_always_on_top: default_floating_card_always_on_top(),
+            floating_card_minimal: false,
+            floating_card_background_opacity: default_floating_card_background_opacity(),
             app_auto_launch_enabled: default_app_auto_launch_enabled(),
             token_keeper_enabled: default_token_keeper_enabled(),
             auto_import_from_local_enabled: default_auto_import_from_local_enabled(),
@@ -1206,6 +1521,7 @@ impl Default for UserConfig {
             auto_backup_retention_days: default_auto_backup_retention_days(),
             auto_backup_retention_days_migrated: default_auto_backup_retention_days_migrated(),
             auto_backup_last_backup_at: None,
+            backup_directory: String::new(),
             webdav_sync_enabled: default_webdav_sync_enabled(),
             webdav_sync_url: default_webdav_sync_url(),
             webdav_sync_username: default_webdav_sync_username(),
@@ -1220,10 +1536,16 @@ impl Default for UserConfig {
             floating_card_position_y: None,
             opencode_app_path: default_opencode_app_path(),
             antigravity_app_path: default_antigravity_app_path(),
+            antigravity_legacy_app_path: String::new(),
             codex_app_path: default_codex_app_path(),
+            codex_oauth_app_version: String::new(),
             grok_cli_path: None,
             claude_app_path: default_claude_app_path(),
+            claude_cli_path: String::new(),
+            antigravity_cli_path: String::new(),
+            codebuddy_cli_path: String::new(),
             claude_app_scan_roots: default_claude_app_scan_roots(),
+            claude_share_code_sessions_on_switch: false,
             codex_specified_app_path: default_codex_specified_app_path(),
             zed_app_path: default_zed_app_path(),
             vscode_app_path: default_vscode_app_path(),
@@ -1235,7 +1557,13 @@ impl Default for UserConfig {
             codebuddy_cn_app_path: default_codebuddy_cn_app_path(),
             codebuddy_cn_share_sessions_on_switch: default_codebuddy_cn_share_sessions_on_switch(),
             qoder_app_path: default_qoder_app_path(),
+            qoder_desktop_app_path: String::new(),
+            qoder_cn_app_path: default_qoder_cn_app_path(),
+            qoder_cn_ide_path: String::new(),
+            qoder_cn_cli_path: String::new(),
+            qoder_cli_path: String::new(),
             zcode_app_path: default_zcode_app_path(),
+            t3code_app_path: default_t3code_app_path(),
             trae_app_path: default_trae_app_path(),
             trae_solo_app_path: default_trae_app_path(),
             trae_cn_app_path: default_trae_app_path(),
@@ -1249,7 +1577,11 @@ impl Default for UserConfig {
             trae_cn_app_scan_roots: default_trae_app_scan_roots(),
             trae_solo_cn_app_scan_roots: default_trae_app_scan_roots(),
             workbuddy_app_path: default_workbuddy_app_path(),
+            workbuddy_ai_app_path: String::new(),
+            minimax_code_app_path: default_minimax_code_app_path(),
+            minimax_code_region: default_minimax_code_region(),
             workbuddy_share_sessions_on_switch: default_workbuddy_share_sessions_on_switch(),
+            workbuddy_ai_share_sessions_on_switch: default_workbuddy_ai_share_sessions_on_switch(),
             opencode_sync_on_switch: default_opencode_sync_on_switch(),
             opencode_auth_overwrite_on_switch: default_opencode_auth_overwrite_on_switch(),
             ghcp_opencode_sync_on_switch: default_ghcp_opencode_sync_on_switch(),
@@ -1259,7 +1591,16 @@ impl Default for UserConfig {
             openclaw_auth_overwrite_on_switch: default_openclaw_auth_overwrite_on_switch(),
             hermes_auth_overwrite_on_switch: default_hermes_auth_overwrite_on_switch(),
             codex_launch_on_switch: default_codex_launch_on_switch(),
+            codex_cli_auto_refresh_on_switch: false,
+            codex_automatic_session_repair: CodexAutomaticSessionRepair::default(),
+            codex_auto_restore_takeover_on_launch:
+                default_codex_auto_restore_takeover_on_launch(),
             antigravity_launch_on_switch: default_antigravity_launch_on_switch(),
+            antigravity_desktop_chinese_enabled: false,
+            antigravity_desktop_layout: AntigravityDesktopLayout::default(),
+            antigravity_desktop_permission: AntigravityDesktopPermission::default(),
+            antigravity_desktop_quota_capsule_enabled:
+                default_antigravity_desktop_quota_capsule_enabled(),
             codex_restart_specified_app_on_switch: default_codex_restart_specified_app_on_switch(),
             codex_local_access_entry_visible: default_codex_local_access_entry_visible(),
             codex_hide_relay_quota: default_codex_hide_relay_quota(),
@@ -1270,6 +1611,9 @@ impl Default for UserConfig {
             auto_switch_threshold: default_auto_switch_threshold(),
             auto_switch_credits_enabled: default_auto_switch_credits_enabled(),
             auto_switch_credits_threshold: default_auto_switch_credits_threshold(),
+            auto_switch_window_thresholds_enabled: default_auto_switch_window_thresholds_enabled(),
+            auto_switch_five_hour_threshold: default_auto_switch_window_threshold(),
+            auto_switch_weekly_threshold: default_auto_switch_window_threshold(),
             auto_switch_scope_mode: default_auto_switch_scope_mode(),
             auto_switch_selected_group_ids: default_auto_switch_selected_group_ids(),
             auto_switch_account_scope_mode: default_auto_switch_account_scope_mode(),
@@ -1307,6 +1651,8 @@ impl Default for UserConfig {
             codebuddy_cn_quota_alert_threshold: default_codebuddy_cn_quota_alert_threshold(),
             qoder_quota_alert_enabled: default_qoder_quota_alert_enabled(),
             qoder_quota_alert_threshold: default_qoder_quota_alert_threshold(),
+            qoder_cn_quota_alert_enabled: default_qoder_cn_quota_alert_enabled(),
+            qoder_cn_quota_alert_threshold: default_qoder_cn_quota_alert_threshold(),
             trae_quota_alert_enabled: default_trae_quota_alert_enabled(),
             trae_quota_alert_threshold: default_trae_quota_alert_threshold(),
             trae_solo_quota_alert_enabled: default_trae_quota_alert_enabled(),
@@ -1317,6 +1663,8 @@ impl Default for UserConfig {
             trae_solo_cn_quota_alert_threshold: default_trae_quota_alert_threshold(),
             workbuddy_quota_alert_enabled: default_workbuddy_quota_alert_enabled(),
             workbuddy_quota_alert_threshold: default_workbuddy_quota_alert_threshold(),
+            minimax_code_quota_alert_enabled: default_minimax_code_quota_alert_enabled(),
+            minimax_code_quota_alert_threshold: default_minimax_code_quota_alert_threshold(),
         }
     }
 }
@@ -1366,8 +1714,31 @@ fn inherited_proxy_env() -> &'static Vec<(&'static str, Option<String>)> {
     })
 }
 
+pub(crate) fn global_proxy_applies(config: &UserConfig, platform: Option<&str>) -> bool {
+    config.global_proxy_enabled && config.global_proxy_platforms.as_ref().is_none_or(|platforms| {
+        platform.is_some_and(|id| platforms.iter().any(|value| value == id))
+    })
+}
+
+impl UserConfig {
+    pub(crate) fn platform_proxy_override(&self, platform: &str) -> Option<&PlatformProxyConfig> {
+        self.platform_proxies.get(platform).filter(|proxy| proxy.enabled)
+    }
+
+    pub(crate) fn effective_managed_proxy(
+        &self,
+        platform: Option<&str>,
+    ) -> Option<(&str, &str)> {
+        if let Some(proxy) = platform.and_then(|id| self.platform_proxy_override(id)) {
+            return Some((&proxy.url, &proxy.no_proxy));
+        }
+        global_proxy_applies(self, platform)
+            .then_some((&self.global_proxy_url, &self.global_proxy_no_proxy))
+    }
+}
+
 fn managed_proxy_env_pairs(config: &UserConfig) -> Vec<(&'static str, String)> {
-    if !config.global_proxy_enabled {
+    if !global_proxy_applies(config, None) {
         return Vec::new();
     }
 
@@ -1426,6 +1797,9 @@ fn restore_inherited_proxy_env() {
 }
 
 pub fn sync_global_proxy_env(config: &UserConfig) {
+    // Capture the startup values before either branch clears or replaces them.
+    // The first call may already have the application proxy enabled.
+    let _ = inherited_proxy_env();
     let pairs = managed_proxy_env_pairs(config);
     if pairs.is_empty() {
         restore_inherited_proxy_env();
@@ -1455,7 +1829,7 @@ pub fn get_data_dir() -> Result<PathBuf, String> {
 /// 与 get_data_dir 相同，但不返回 Result
 pub fn get_shared_dir() -> PathBuf {
     crate::modules::account::resolve_data_dir()
-        .unwrap_or_else(|_| PathBuf::from(".antigravity_cockpit"))
+        .unwrap_or_else(|_| crate::modules::data_paths::fallback_data_dir())
 }
 
 /// 获取服务状态文件路径
@@ -1468,6 +1842,28 @@ pub fn get_server_status_path() -> Result<PathBuf, String> {
 pub fn get_user_config_path() -> Result<PathBuf, String> {
     let data_dir = get_data_dir()?;
     Ok(data_dir.join(USER_CONFIG_FILE))
+}
+
+fn split_legacy_antigravity_app_path(config: &mut serde_json::Map<String, serde_json::Value>) {
+    if config.contains_key("antigravity_legacy_app_path") {
+        return;
+    }
+    let Some(path) = config.get("antigravity_app_path").and_then(|value| value.as_str()) else {
+        return;
+    };
+    let normalized = path.trim().trim_matches('"').replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let desktop_bundle = lower.split('/').any(|part| part == "antigravity.app");
+    let windows_desktop = lower.as_bytes().get(1) == Some(&b':')
+        && lower.split('/').any(|part| part == "antigravity")
+        && !lower.contains("antigravity ide")
+        && !lower.contains("antigravity-ide");
+    let linux_desktop = normalized.trim_end_matches('/') == "/opt/Antigravity"
+        || normalized.starts_with("/opt/Antigravity/");
+    if desktop_bundle || windows_desktop || linux_desktop {
+        let desktop_path = config.remove("antigravity_app_path").unwrap_or_default();
+        config.insert("antigravity_legacy_app_path".to_string(), desktop_path);
+    }
 }
 
 /// 加载用户配置
@@ -1509,6 +1905,7 @@ pub fn load_user_config() -> Result<UserConfig, String> {
 
     // 兼容旧配置：平台独立预警字段不存在时，继承历史全局预警配置
     if let Some(obj) = value.as_object_mut() {
+        split_legacy_antigravity_app_path(obj);
         if !obj.contains_key("kiro_auto_refresh_minutes") {
             let inherited_refresh = obj
                 .get("windsurf_auto_refresh_minutes")
@@ -1610,6 +2007,20 @@ pub fn load_user_config() -> Result<UserConfig, String> {
             );
         }
 
+        if !obj.contains_key("minimax_code_auto_refresh_minutes") {
+            let inherited_refresh = obj
+                .get("workbuddy_auto_refresh_minutes")
+                .or_else(|| obj.get("codebuddy_cn_auto_refresh_minutes"))
+                .or_else(|| obj.get("codebuddy_auto_refresh_minutes"))
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32)
+                .unwrap_or_else(default_minimax_code_auto_refresh);
+            obj.insert(
+                "minimax_code_auto_refresh_minutes".to_string(),
+                json!(inherited_refresh),
+            );
+        }
+
         if !obj.contains_key("trae_auto_refresh_minutes") {
             let inherited_refresh = obj
                 .get("qoder_auto_refresh_minutes")
@@ -1634,18 +2045,6 @@ pub fn load_user_config() -> Result<UserConfig, String> {
             if !obj.contains_key(key) {
                 obj.insert(key.to_string(), json!(inherited_trae_refresh));
             }
-        }
-
-        if !obj.contains_key("hide_dock_icon") {
-            let inherited_hide_dock_icon = obj
-                .get("minimize_behavior")
-                .and_then(|v| v.as_str())
-                .map(|v| v == "tray_only")
-                .unwrap_or_else(default_hide_dock_icon);
-            obj.insert(
-                "hide_dock_icon".to_string(),
-                json!(inherited_hide_dock_icon),
-            );
         }
 
         if !obj.contains_key("tray_icon_style") {
@@ -1687,6 +2086,13 @@ pub fn load_user_config() -> Result<UserConfig, String> {
             obj.insert(
                 "startup_minimized".to_string(),
                 json!(default_startup_minimized()),
+            );
+        }
+        if !obj.contains_key("startup_minimized_default_off_migrated") {
+            // 老配置没有该标记时，默认视为“尚未迁移”，以便执行一次默认关闭。
+            obj.insert(
+                "startup_minimized_default_off_migrated".to_string(),
+                json!(false),
             );
         }
 
@@ -2164,6 +2570,18 @@ pub fn load_user_config() -> Result<UserConfig, String> {
                 json!(legacy_threshold),
             );
         }
+        if !obj.contains_key("qoder_cn_quota_alert_enabled") {
+            obj.insert(
+                "qoder_cn_quota_alert_enabled".to_string(),
+                json!(default_qoder_cn_quota_alert_enabled()),
+            );
+        }
+        if !obj.contains_key("qoder_cn_quota_alert_threshold") {
+            obj.insert(
+                "qoder_cn_quota_alert_threshold".to_string(),
+                json!(default_qoder_cn_quota_alert_threshold()),
+            );
+        }
         if !obj.contains_key("trae_quota_alert_enabled") {
             obj.insert(
                 "trae_quota_alert_enabled".to_string(),
@@ -2215,6 +2633,18 @@ pub fn load_user_config() -> Result<UserConfig, String> {
                 json!(legacy_threshold),
             );
         }
+        if !obj.contains_key("minimax_code_quota_alert_enabled") {
+            obj.insert(
+                "minimax_code_quota_alert_enabled".to_string(),
+                json!(legacy_enabled),
+            );
+        }
+        if !obj.contains_key("minimax_code_quota_alert_threshold") {
+            obj.insert(
+                "minimax_code_quota_alert_threshold".to_string(),
+                json!(legacy_threshold),
+            );
+        }
     }
 
     let mut config: UserConfig = match serde_json::from_value(value) {
@@ -2242,6 +2672,9 @@ pub fn load_user_config() -> Result<UserConfig, String> {
             return Ok(UserConfig::default());
         }
     };
+    if !config.codex_app_native_predictions_default_on_migrated {
+        config.codex_app_native_predictions_enabled = default_codex_app_native_predictions_enabled();
+    }
     let (include_accounts, include_config) = normalize_auto_backup_selection(
         config.auto_backup_include_accounts,
         config.auto_backup_include_config,
@@ -2255,6 +2688,7 @@ pub fn load_user_config() -> Result<UserConfig, String> {
         }
         config.auto_backup_retention_days_migrated = true;
     }
+    let startup_minimized_migrated = apply_startup_minimized_default_off_migration(&mut config);
     config.auto_backup_retention_days =
         sanitize_auto_backup_retention_days(config.auto_backup_retention_days);
     config.webdav_sync_retention_days =
@@ -2268,7 +2702,25 @@ pub fn load_user_config() -> Result<UserConfig, String> {
         }
     });
 
+    if startup_minimized_migrated {
+        if let Err(error) = persist_user_config(&config) {
+            crate::modules::logger::log_warn(&format!(
+                "关闭启动后自动最小化失败，已在本次运行生效，下次启动将重试: {}",
+                error
+            ));
+        }
+    }
+
     Ok(config)
+}
+
+fn apply_startup_minimized_default_off_migration(config: &mut UserConfig) -> bool {
+    if config.startup_minimized_default_off_migrated {
+        return false;
+    }
+    config.startup_minimized = false;
+    config.startup_minimized_default_off_migrated = true;
+    true
 }
 
 /// 保存用户配置
@@ -2300,8 +2752,15 @@ fn acquire_config_file_lock(path: &Path) -> Result<fs::File, String> {
         .create(true)
         .open(path)
         .map_err(|error| format!("打开配置锁文件失败: {}", error))?;
-    file.lock()
-        .map_err(|error| format!("锁定配置文件失败: {}", error))?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(std::fs::TryLockError::WouldBlock) => return Err("common.configSaveTimeout".into()),
+            Err(error) => return Err(format!("锁定配置文件失败: {}", error)),
+        }
+    }
     Ok(file)
 }
 
@@ -2327,15 +2786,31 @@ where
     P: FnOnce(&UserConfig) -> Result<(), String>,
     C: FnOnce(&UserConfig),
 {
-    let mut state = state
-        .write()
+    // Serialize writers independently of the cache lock. Disk/file-lock waits
+    // must never block account/startup readers of the last committed config.
+    static TRANSACTION_LOCK: Mutex<()> = Mutex::new(());
+    let started = std::time::Instant::now();
+    let _transaction = loop {
+        match TRANSACTION_LOCK.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::WouldBlock) if started.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(std::sync::TryLockError::WouldBlock) => return Err("common.configSaveTimeout".into()),
+            Err(_) => return Err("用户配置事务锁已损坏".into()),
+        }
+    };
+    let cached = state
+        .read()
         .map_err(|_| "用户配置状态锁已损坏".to_string())?;
-    let (mut next_config, _file_lock_guard) = load_latest(&state.user_config)?;
+    let cached_config = cached.user_config.clone();
+    drop(cached);
+    let (mut next_config, _file_lock_guard) = load_latest(&cached_config)?;
     patch(&mut next_config)?;
+    next_config.codex_app_native_predictions_default_on_migrated = true;
 
-    // 同时持有运行态写锁与跨进程文件锁，保证重读、落盘、内存提交和副作用顺序一致。
+    // Keep the writer transaction and cross-process file lock through commit,
+    // while only holding the cache write lock for the in-memory assignment.
     persist(&next_config)?;
-    state.user_config = next_config.clone();
+    state.write().map_err(|_| "用户配置状态锁已损坏".to_string())?.user_config = next_config.clone();
     commit(&next_config);
 
     Ok(next_config)
@@ -2352,7 +2827,7 @@ fn finish_user_config_update(config: &UserConfig) {
 
 /// 基于最新运行态原子修改并保存用户配置。
 ///
-/// patch 在配置写锁内执行。调用方应只修改自己负责的字段，避免用读取到的旧快照覆盖
+/// patch 在写入事务内执行，磁盘操作不占用配置读取锁。调用方应只修改自己负责的字段，避免用读取到的旧快照覆盖
 /// 其他并发设置更新。
 pub fn patch_user_config<F>(patch: F) -> Result<UserConfig, String>
 where
@@ -2365,6 +2840,18 @@ where
         finish_user_config_update,
         patch,
     )
+}
+
+pub(crate) fn persist_codex_native_predictions_default() {
+    if get_user_config().codex_app_native_predictions_default_on_migrated {
+        return;
+    }
+    // Reuse the settings transaction so a concurrent user change is preserved.
+    if let Err(error) = patch_user_config(|_| Ok(())) {
+        crate::modules::logger::log_warn(&format!(
+            "[Config] 保存 Codex 下一步预测默认值失败，下次启动将重试: {error}"
+        ));
+    }
 }
 
 /// 保存完整用户配置。
@@ -2393,6 +2880,20 @@ pub fn get_user_config() -> UserConfig {
     get_runtime_state()
         .read()
         .map(|state| state.user_config.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn menu_bar_left_click_opens_main_window() -> bool {
+    get_runtime_state()
+        .read()
+        .is_ok_and(|state| state.user_config.menu_bar_left_click_opens_main_window)
+}
+
+pub(crate) fn get_codex_proxy_direct_hosts() -> Vec<String> {
+    get_runtime_state()
+        .read()
+        .map(|state| state.user_config.codex_proxy_direct_hosts.clone())
         .unwrap_or_default()
 }
 
@@ -2436,7 +2937,7 @@ pub fn save_server_status(status: &ServerStatus) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(status).map_err(|e| format!("序列化状态失败: {}", e))?;
 
-    crate::modules::atomic_write::write_string_atomic(&status_path, &json)
+    crate::modules::atomic_write::write_secret_string_atomic(&status_path, &json)
         .map_err(|e| format!("写入状态文件失败: {}", e))?;
 
     crate::modules::logger::log_info(&format!(
@@ -2460,381 +2961,12 @@ pub fn init_server_status(actual_port: u16, auth_token: String) -> Result<(), St
         pid: std::process::id(),
         started_at: chrono::Utc::now().timestamp(),
         auth_token,
+        automation_version: super::automation_protocol::VERSION,
+        automation_switch_targets: vec![super::automation_protocol::CODEBUDDY_CN_CLI_TARGET.into()],
+        automation_query_targets: vec![super::automation_protocol::CODEBUDDY_CN_CLI_TARGET.into()],
     };
 
     save_server_status(&status)?;
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn normalize_theme_color_maps_aliases() {
-        assert_eq!(super::normalize_theme_color("TokyoNight"), "tokyo-night");
-        assert_eq!(super::normalize_theme_color("onedark"), "one-dark");
-        assert_eq!(super::normalize_theme_color("nope"), "default");
-    }
-    use super::{acquire_config_file_lock, patch_runtime_state, RuntimeState, UserConfig};
-    use std::fs;
-    use std::path::Path;
-    use std::sync::{Arc, Barrier, RwLock};
-    use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn make_temp_dir(prefix: &str) -> std::path::PathBuf {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system time should be after unix epoch")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), unique));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
-
-    fn make_runtime_state() -> RwLock<RuntimeState> {
-        RwLock::new(RuntimeState {
-            actual_port: None,
-            user_config: UserConfig::default(),
-        })
-    }
-
-    fn persist_test_config(path: &Path, config: &UserConfig) -> Result<(), String> {
-        let content = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
-        crate::modules::atomic_write::write_string_atomic(path, &content)
-    }
-
-    fn load_test_config(path: &Path) -> UserConfig {
-        let content = fs::read_to_string(path).expect("read persisted config");
-        serde_json::from_str(&content).expect("parse persisted config")
-    }
-
-    fn load_test_config_with_lock(
-        config_path: &Path,
-        lock_path: &Path,
-        cached: &UserConfig,
-    ) -> Result<(UserConfig, fs::File), String> {
-        let guard = acquire_config_file_lock(lock_path)?;
-        let latest = if config_path.exists() {
-            load_test_config(config_path)
-        } else {
-            cached.clone()
-        };
-        Ok((latest, guard))
-    }
-
-    #[test]
-    fn openclaw_auth_overwrite_default_is_disabled() {
-        let cfg = UserConfig::default();
-        assert!(!cfg.openclaw_auth_overwrite_on_switch);
-    }
-
-    #[test]
-    fn openclaw_auth_overwrite_missing_field_falls_back_to_disabled() {
-        let cfg: UserConfig =
-            serde_json::from_value(serde_json::json!({})).expect("反序列化默认配置应成功");
-        assert!(!cfg.openclaw_auth_overwrite_on_switch);
-    }
-
-    #[test]
-    fn grok_official_auth_sync_defaults_to_disabled() {
-        let default_cfg = UserConfig::default();
-        assert!(!default_cfg.grok_sync_official_auth_on_switch);
-
-        let migrated_cfg: UserConfig =
-            serde_json::from_value(serde_json::json!({})).expect("旧配置反序列化应成功");
-        assert!(!migrated_cfg.grok_sync_official_auth_on_switch);
-    }
-
-    #[test]
-    fn codex_api_service_quota_display_defaults_to_enabled() {
-        let default_cfg = UserConfig::default();
-        assert!(default_cfg.codex_app_ui_injection_enabled);
-
-        let upgraded_cfg: UserConfig =
-            serde_json::from_value(serde_json::json!({})).expect("旧配置反序列化应成功");
-        assert!(upgraded_cfg.codex_app_ui_injection_enabled);
-
-        let disabled_cfg: UserConfig = serde_json::from_value(serde_json::json!({
-            "codex_app_ui_injection_enabled": false
-        }))
-        .expect("显式关闭配置反序列化应成功");
-        assert!(!disabled_cfg.codex_app_ui_injection_enabled);
-    }
-
-    #[test]
-    fn webdav_sync_defaults_are_safe_for_jianguoyun_backup_sync() {
-        let cfg = UserConfig::default();
-        assert!(cfg.webdav_sync_enabled);
-        assert_eq!(cfg.webdav_sync_url, "https://dav.jianguoyun.com/dav/");
-        assert_eq!(cfg.webdav_sync_username, "");
-        assert_eq!(cfg.webdav_sync_password, "");
-        assert_eq!(cfg.webdav_sync_remote_dir, "cockpit-tools");
-        assert_eq!(cfg.webdav_sync_last_upload_at, None);
-        assert_eq!(cfg.webdav_sync_last_upload_file_name, None);
-        assert_eq!(cfg.webdav_sync_last_download_at, None);
-        assert_eq!(cfg.webdav_sync_last_download_file_name, None);
-    }
-
-    #[test]
-    fn webdav_sync_missing_fields_fall_back_to_defaults() {
-        let cfg: UserConfig =
-            serde_json::from_value(serde_json::json!({})).expect("反序列化默认配置应成功");
-        assert!(cfg.webdav_sync_enabled);
-        assert_eq!(cfg.webdav_sync_url, "https://dav.jianguoyun.com/dav/");
-        assert_eq!(cfg.webdav_sync_remote_dir, "cockpit-tools");
-    }
-
-    #[test]
-    fn concurrent_patches_merge_without_lost_updates() {
-        let dir = make_temp_dir("config_concurrent_patch");
-        let path = Arc::new(dir.join("config.json"));
-        let state = Arc::new(make_runtime_state());
-        let barrier = Arc::new(Barrier::new(3));
-
-        let language_thread = {
-            let path = Arc::clone(&path);
-            let state = Arc::clone(&state);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                patch_runtime_state(
-                    &state,
-                    |cached| Ok((cached.clone(), ())),
-                    |config| persist_test_config(path.as_path(), config),
-                    |_| {},
-                    |config| {
-                        config.language = "en-us".to_string();
-                        Ok(())
-                    },
-                )
-                .expect("patch language");
-            })
-        };
-        let theme_thread = {
-            let path = Arc::clone(&path);
-            let state = Arc::clone(&state);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                patch_runtime_state(
-                    &state,
-                    |cached| Ok((cached.clone(), ())),
-                    |config| persist_test_config(path.as_path(), config),
-                    |_| {},
-                    |config| {
-                        config.theme = "light".to_string();
-                        Ok(())
-                    },
-                )
-                .expect("patch theme");
-            })
-        };
-
-        barrier.wait();
-        language_thread.join().expect("join language patch");
-        theme_thread.join().expect("join theme patch");
-
-        let memory = state
-            .read()
-            .expect("read runtime state")
-            .user_config
-            .clone();
-        let disk = load_test_config(path.as_path());
-        assert_eq!(memory.language, "en-us");
-        assert_eq!(memory.theme, "light");
-        assert_eq!(disk.language, memory.language);
-        assert_eq!(disk.theme, memory.theme);
-
-        fs::remove_dir_all(dir).expect("remove temp dir");
-    }
-
-    #[test]
-    fn separate_runtime_states_merge_through_shared_file_lock() {
-        let dir = make_temp_dir("config_cross_runtime_patch");
-        let path = Arc::new(dir.join("config.json"));
-        let lock_path = Arc::new(dir.join("config.json.lock"));
-        persist_test_config(path.as_path(), &UserConfig::default()).expect("seed config");
-
-        let language_state = Arc::new(make_runtime_state());
-        let theme_state = Arc::new(make_runtime_state());
-        let barrier = Arc::new(Barrier::new(3));
-
-        let language_thread = {
-            let path = Arc::clone(&path);
-            let lock_path = Arc::clone(&lock_path);
-            let state = Arc::clone(&language_state);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                patch_runtime_state(
-                    &state,
-                    |cached| {
-                        load_test_config_with_lock(path.as_path(), lock_path.as_path(), cached)
-                    },
-                    |config| persist_test_config(path.as_path(), config),
-                    |_| {},
-                    |config| {
-                        config.language = "en-us".to_string();
-                        Ok(())
-                    },
-                )
-                .expect("patch language from first runtime");
-            })
-        };
-        let theme_thread = {
-            let path = Arc::clone(&path);
-            let lock_path = Arc::clone(&lock_path);
-            let state = Arc::clone(&theme_state);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                patch_runtime_state(
-                    &state,
-                    |cached| {
-                        load_test_config_with_lock(path.as_path(), lock_path.as_path(), cached)
-                    },
-                    |config| persist_test_config(path.as_path(), config),
-                    |_| {},
-                    |config| {
-                        config.theme = "light".to_string();
-                        Ok(())
-                    },
-                )
-                .expect("patch theme from second runtime");
-            })
-        };
-
-        barrier.wait();
-        language_thread.join().expect("join language runtime");
-        theme_thread.join().expect("join theme runtime");
-
-        let disk = load_test_config(path.as_path());
-        assert_eq!(disk.language, "en-us");
-        assert_eq!(disk.theme, "light");
-
-        fs::remove_dir_all(dir).expect("remove temp dir");
-    }
-
-    #[test]
-    fn three_way_patch_merges_account_scope_webdav_and_floating_position() {
-        let dir = make_temp_dir("config_three_way_patch");
-        let path = Arc::new(dir.join("config.json"));
-        let state = Arc::new(make_runtime_state());
-        let barrier = Arc::new(Barrier::new(4));
-
-        let account_scope_thread = {
-            let path = Arc::clone(&path);
-            let state = Arc::clone(&state);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                patch_runtime_state(
-                    &state,
-                    |cached| Ok((cached.clone(), ())),
-                    |config| persist_test_config(path.as_path(), config),
-                    |_| {},
-                    |config| {
-                        config.auto_switch_account_scope_mode = "selected_accounts".to_string();
-                        config.auto_switch_selected_account_ids =
-                            vec!["account-a".to_string(), "account-b".to_string()];
-                        Ok(())
-                    },
-                )
-                .expect("patch account scope");
-            })
-        };
-        let webdav_thread = {
-            let path = Arc::clone(&path);
-            let state = Arc::clone(&state);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                patch_runtime_state(
-                    &state,
-                    |cached| Ok((cached.clone(), ())),
-                    |config| persist_test_config(path.as_path(), config),
-                    |_| {},
-                    |config| {
-                        config.webdav_sync_last_upload_at =
-                            Some("2026-07-12T08:00:00Z".to_string());
-                        Ok(())
-                    },
-                )
-                .expect("patch webdav timestamp");
-            })
-        };
-        let floating_position_thread = {
-            let path = Arc::clone(&path);
-            let state = Arc::clone(&state);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                patch_runtime_state(
-                    &state,
-                    |cached| Ok((cached.clone(), ())),
-                    |config| persist_test_config(path.as_path(), config),
-                    |_| {},
-                    |config| {
-                        config.floating_card_position_x = Some(320);
-                        config.floating_card_position_y = Some(180);
-                        Ok(())
-                    },
-                )
-                .expect("patch floating position");
-            })
-        };
-
-        barrier.wait();
-        account_scope_thread
-            .join()
-            .expect("join account scope patch");
-        webdav_thread.join().expect("join webdav patch");
-        floating_position_thread
-            .join()
-            .expect("join floating position patch");
-
-        let memory = state
-            .read()
-            .expect("read runtime state")
-            .user_config
-            .clone();
-        let disk = load_test_config(path.as_path());
-        assert_eq!(memory.auto_switch_account_scope_mode, "selected_accounts");
-        assert_eq!(
-            memory.auto_switch_selected_account_ids,
-            vec!["account-a".to_string(), "account-b".to_string()]
-        );
-        assert_eq!(
-            memory.webdav_sync_last_upload_at.as_deref(),
-            Some("2026-07-12T08:00:00Z")
-        );
-        assert_eq!(memory.floating_card_position_x, Some(320));
-        assert_eq!(memory.floating_card_position_y, Some(180));
-        assert_eq!(
-            disk.auto_switch_account_scope_mode,
-            memory.auto_switch_account_scope_mode
-        );
-        assert_eq!(
-            disk.auto_switch_selected_account_ids,
-            memory.auto_switch_selected_account_ids
-        );
-        assert_eq!(
-            disk.webdav_sync_last_upload_at,
-            memory.webdav_sync_last_upload_at
-        );
-        assert_eq!(
-            disk.floating_card_position_x,
-            memory.floating_card_position_x
-        );
-        assert_eq!(
-            disk.floating_card_position_y,
-            memory.floating_card_position_y
-        );
-        assert_eq!(disk.ws_port, super::DEFAULT_WS_PORT);
-
-        fs::remove_dir_all(dir).expect("remove temp dir");
-    }
 }

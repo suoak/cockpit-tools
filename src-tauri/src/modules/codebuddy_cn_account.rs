@@ -44,7 +44,8 @@ fn get_accounts_index_path() -> Result<PathBuf, String> {
 }
 
 pub fn accounts_index_path_string() -> Result<String, String> {
-    Ok(get_accounts_index_path()?.to_string_lossy().to_string())
+    Ok(crate::modules::provider_account_index::storage_path::<CodebuddyAccountIndex>(&get_accounts_index_path()?)?
+        .to_string_lossy().into_owned())
 }
 
 fn normalize_account_id(account_id: &str) -> Result<String, String> {
@@ -103,10 +104,22 @@ pub fn load_account(account_id: &str) -> Option<CodebuddyAccount> {
 
 fn save_account_file(account: &CodebuddyAccount) -> Result<(), String> {
     let path = resolve_account_file_path(account.id.as_str())?;
-    let content =
-        crate::modules::secure_account_storage::serialize_account_file("codebuddy_cn", account)?;
-    crate::modules::atomic_write::write_string_atomic(&path, &content)
+    crate::modules::secure_account_storage::write_account_preserving_switch_time(&path, "codebuddy_cn", account)
         .map_err(|e| format!("保存账号失败: {}", e))
+}
+
+// Records the last switch time for a CodeBuddy CN account (used by the
+// inject/switch command). ponytail: O(n) load+save of a single account file.
+pub fn touch_last_used(account_id: &str) -> Result<(), String> {
+    let mut account = load_account(account_id)
+        .ok_or_else(|| format!("CodeBuddy CN account not found: {}", account_id))?;
+    account.last_switched_at = Some(now_ts());
+    save_account_file(&account)?;
+    logger::log_info(&format!(
+        "[CN DIAG] touch_last_used: account_id={} -> last_used={}",
+        account_id, account.last_used
+    ));
+    Ok(())
 }
 
 fn delete_account_file(account_id: &str) -> Result<(), String> {
@@ -119,99 +132,26 @@ fn delete_account_file(account_id: &str) -> Result<(), String> {
 }
 
 fn load_account_index() -> CodebuddyAccountIndex {
-    let path = match get_accounts_index_path() {
-        Ok(p) => p,
-        Err(_) => return CodebuddyAccountIndex::new(),
-    };
-    if !path.exists() {
-        return repair_account_index_from_details("索引文件不存在")
-            .unwrap_or_else(CodebuddyAccountIndex::new);
-    }
-    match fs::read_to_string(&path) {
-        Ok(content) if content.trim().is_empty() => {
-            repair_account_index_from_details("索引文件为空")
-                .unwrap_or_else(CodebuddyAccountIndex::new)
-        }
-        Ok(content) => match crate::modules::atomic_write::parse_json_with_auto_restore::<
-            CodebuddyAccountIndex,
-        >(&path, &content)
-        {
-            Ok(index) if !index.accounts.is_empty() => index,
-            Ok(_) => repair_account_index_from_details("索引账号列表为空")
-                .unwrap_or_else(CodebuddyAccountIndex::new),
-            Err(err) => {
-                logger::log_warn(&format!(
-                    "[CodeBuddy CN Account] 账号索引解析失败，尝试按详情文件自动修复: path={}, error={}",
-                    path.display(),
-                    err
-                ));
-                repair_account_index_from_details("索引文件损坏")
-                    .unwrap_or_else(CodebuddyAccountIndex::new)
-            }
-        },
-        Err(_) => CodebuddyAccountIndex::new(),
-    }
+    load_account_index_checked().unwrap_or_else(|error| {
+        logger::log_warn(&format!("[Codebuddy Account] {error}"));
+        CodebuddyAccountIndex::new()
+    })
 }
 
 fn load_account_index_checked() -> Result<CodebuddyAccountIndex, String> {
-    let path = get_accounts_index_path()?;
-    if !path.exists() {
-        if let Some(index) = repair_account_index_from_details("索引文件不存在") {
-            return Ok(index);
-        }
-        return Ok(CodebuddyAccountIndex::new());
-    }
-
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(err) => {
-            if let Some(index) = repair_account_index_from_details("索引文件读取失败") {
-                return Ok(index);
-            }
-            return Err(format!("读取账号索引失败: {}", err));
-        }
-    };
-
-    if content.trim().is_empty() {
-        if let Some(index) = repair_account_index_from_details("索引文件为空") {
-            return Ok(index);
-        }
-        return Ok(CodebuddyAccountIndex::new());
-    }
-
-    match crate::modules::atomic_write::parse_json_with_auto_restore::<CodebuddyAccountIndex>(
-        &path, &content,
-    ) {
-        Ok(index) if !index.accounts.is_empty() => Ok(index),
-        Ok(index) => {
-            if let Some(repaired) = repair_account_index_from_details("索引账号列表为空") {
-                return Ok(repaired);
-            }
-            Ok(index)
-        }
-        Err(err) => {
-            if let Some(index) = repair_account_index_from_details("索引文件损坏") {
-                return Ok(index);
-            }
-            Err(crate::error::file_corrupted_error(
-                ACCOUNTS_INDEX_FILE,
-                &path.to_string_lossy(),
-                &err.to_string(),
-            ))
-        }
-    }
+    crate::modules::provider_account_index::checked(
+        &get_accounts_index_path()?,
+        crate::modules::provider_index_maintenance::schedule,
+        repair_account_index_from_details,
+        |index| index.accounts.is_empty(),
+    )
 }
 
 fn save_account_index(index: &CodebuddyAccountIndex) -> Result<(), String> {
-    let path = get_accounts_index_path()?;
-    let content =
-        serde_json::to_string_pretty(index).map_err(|e| format!("序列化账号索引失败: {}", e))?;
-    crate::modules::atomic_write::write_string_atomic(&path, &content)
-        .map_err(|e| format!("写入账号索引失败: {}", e))
+    crate::modules::provider_account_index::save(&get_accounts_index_path()?, index)
 }
 
 fn repair_account_index_from_details(reason: &str) -> Option<CodebuddyAccountIndex> {
-    let index_path = get_accounts_index_path().ok()?;
     let accounts_dir = get_accounts_dir().ok()?;
     let mut accounts = crate::modules::account_index_repair::load_accounts_from_details(
         &accounts_dir,
@@ -233,35 +173,14 @@ fn repair_account_index_from_details(reason: &str) -> Option<CodebuddyAccountInd
     let mut index = CodebuddyAccountIndex::new();
     index.accounts = accounts.iter().map(|account| account.summary()).collect();
 
-    let backup_path = crate::modules::account_index_repair::backup_existing_index(&index_path)
-        .unwrap_or_else(|err| {
-            logger::log_warn(&format!(
-                "[CodeBuddy CN Account] 自动修复前备份索引失败，继续尝试重建: path={}, error={}",
-                index_path.display(),
-                err
-            ));
-            None
-        });
-
-    if let Err(err) = save_account_index(&index) {
-        logger::log_warn(&format!(
-            "[CodeBuddy CN Account] 自动修复索引保存失败，将以内存结果继续运行: reason={}, recovered_accounts={}, error={}",
-            reason,
-            index.accounts.len(),
-            err
-        ));
+    if let Err(error) = save_account_index(&index) {
+        logger::log_warn(&format!("[Codebuddy Account] 保存恢复索引失败: reason={reason}, error={error}"));
+        return None;
     }
-
-    logger::log_warn(&format!(
-        "[CodeBuddy CN Account] 检测到账号索引异常，已根据详情文件自动重建: reason={}, recovered_accounts={}, backup_path={}",
-        reason,
-        index.accounts.len(),
-        backup_path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "-".to_string())
+    logger::log_info(&format!(
+        "[Codebuddy Account] 已恢复账号索引: reason={reason}, accounts={}",
+        index.accounts.len()
     ));
-
     Some(index)
 }
 
@@ -448,6 +367,7 @@ fn merge_duplicate_account(primary: &mut CodebuddyAccount, dup: &CodebuddyAccoun
     primary.tags = merge_string_list(primary.tags.clone(), dup.tags.clone());
     primary.created_at = primary.created_at.min(dup.created_at);
     primary.last_used = primary.last_used.max(dup.last_used);
+    primary.last_switched_at = primary.last_switched_at.max(dup.last_switched_at);
 }
 
 fn choose_primary_account_index(group: &[usize], accounts: &[CodebuddyAccount]) -> usize {
@@ -692,6 +612,7 @@ pub fn upsert_account(payload: CodebuddyOAuthCompletePayload) -> Result<Codebudd
     let created_at = existing.as_ref().map(|a| a.created_at).unwrap_or(now);
 
     let mut account = existing.unwrap_or(CodebuddyAccount {
+        last_switched_at: None,
         id: account_id.clone(),
         email: payload.email.clone(),
         uid: payload.uid.clone(),
@@ -744,45 +665,77 @@ pub fn upsert_account(payload: CodebuddyOAuthCompletePayload) -> Result<Codebudd
     Ok(account)
 }
 
+/// 判断配额/刷新错误是否属于「鉴权失败」（需要重新登录）。
+///
+/// 只认明确的失效信号；500、超时、网络抖动等可重试错误不算，
+/// 避免把暂时失败误标成账号失效。
+pub(crate) fn quota_error_is_auth_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "http=401",
+        "invalid_grant",
+        "refresh token revoked",
+        "code=12153",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 async fn refresh_account_token_once(account_id: &str) -> Result<CodebuddyAccount, String> {
-    let started_at = Instant::now();
-    let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
-    logger::log_info(&format!(
-        "[CodeBuddy Refresh] 开始刷新账号: id={}, email={}",
-        account.id, account.email
-    ));
+    crate::modules::platform_account_proxy::with_route("codebuddy_cn", account_id, async {
+        let started_at = Instant::now();
+        let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
+        logger::log_info(&format!(
+            "[CodeBuddy Refresh] 开始刷新账号: id={}, email={}",
+            account.id, account.email
+        ));
 
-    let (payload, quota_refresh_error) =
-        codebuddy_cn_oauth::refresh_payload_for_account(&account).await?;
-    let usage_refreshed = quota_refresh_error.is_none()
-        && (payload.quota_raw.is_some() || payload.usage_raw.is_some());
-    let tags = account.tags.clone();
-    let created_at = account.created_at;
-    apply_payload(&mut account, payload);
-    if let Some(err) = quota_refresh_error {
-        account.quota_query_last_error = Some(err);
-        account.quota_query_last_error_at = Some(chrono::Utc::now().timestamp_millis());
-    } else {
-        account.quota_query_last_error = None;
-        account.quota_query_last_error_at = None;
-    }
-    account.tags = tags;
-    account.created_at = created_at;
-    let refreshed_at = now_ts();
-    if usage_refreshed {
-        account.usage_updated_at = Some(refreshed_at);
-    }
-    account.last_used = refreshed_at;
+        let (payload, quota_refresh_error) =
+            codebuddy_cn_oauth::refresh_payload_for_account(&account).await?;
+        let usage_refreshed = quota_refresh_error.is_none()
+            && (payload.quota_raw.is_some() || payload.usage_raw.is_some());
+        let tags = account.tags.clone();
+        let created_at = account.created_at;
+        apply_payload(&mut account, payload);
+        if let Some(err) = quota_refresh_error {
+            // 鉴权失败（token/refresh 被吊销）与「服务端偶发错误」要区分：
+            // 前者账号已不可用，卡片不能继续显示「用量状态 正常」。
+            if quota_error_is_auth_failure(&err) {
+                account.status = Some("expired".to_string());
+                account.status_reason = Some(
+                    "登录态已失效（refresh token 被吊销），需要在 CodeBuddy 中重新登录该账号"
+                        .to_string(),
+                );
+            }
+            account.quota_query_last_error = Some(err);
+            account.quota_query_last_error_at = Some(chrono::Utc::now().timestamp_millis());
+        } else {
+            account.quota_query_last_error = None;
+            account.quota_query_last_error_at = None;
+            // 刷新成功后清掉之前标记的失效状态（其余状态由服务端 payload 决定，不覆盖）。
+            if account.status.as_deref() == Some("expired") {
+                account.status = Some("normal".to_string());
+                account.status_reason = None;
+            }
+        }
+        account.tags = tags;
+        account.created_at = created_at;
+        let refreshed_at = now_ts();
+        if usage_refreshed {
+            account.usage_updated_at = Some(refreshed_at);
+        }
+        account.last_used = refreshed_at;
 
-    let updated = account.clone();
-    upsert_account_record(account)?;
-    logger::log_info(&format!(
-        "[CodeBuddy Refresh] 刷新完成: id={}, email={}, elapsed={}ms",
-        updated.id,
-        updated.email,
-        started_at.elapsed().as_millis()
-    ));
-    Ok(updated)
+        let updated = account.clone();
+        upsert_account_record(account)?;
+        logger::log_info(&format!(
+            "[CodeBuddy Refresh] 刷新完成: id={}, email={}, elapsed={}ms",
+            updated.id,
+            updated.email,
+            started_at.elapsed().as_millis()
+        ));
+        Ok(updated)
+    }).await
 }
 
 pub async fn refresh_account_token(account_id: &str) -> Result<CodebuddyAccount, String> {
@@ -940,6 +893,7 @@ fn upsert_account_record_from_payload(
     let generated_id = format!("codebuddy_cn_{:x}", md5::compute(identity_seed.as_bytes()));
 
     let account = CodebuddyAccount {
+        last_switched_at: None,
         id: generated_id,
         email: payload.email,
         uid: payload.uid,
@@ -1034,6 +988,8 @@ fn payload_from_import_value(raw: Value) -> Result<CodebuddyOAuthCompletePayload
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    let expires_at = json_object_i64_field(obj, &["expires_at", "expiresAt"]);
+
     Ok(CodebuddyOAuthCompletePayload {
         email,
         uid,
@@ -1043,7 +999,7 @@ fn payload_from_import_value(raw: Value) -> Result<CodebuddyOAuthCompletePayload
         access_token,
         refresh_token,
         token_type: Some("Bearer".to_string()),
-        expires_at: None,
+        expires_at,
         domain,
         plan_type: None,
         dosage_notify_code: None,
@@ -1143,6 +1099,7 @@ fn parse_local_access_token(value: &Value) -> Option<String> {
         _ => None,
     }
 }
+
 
 fn normalize_local_codebuddy_cn_token(token: &str) -> Option<String> {
     let trimmed = token.trim();

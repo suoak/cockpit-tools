@@ -1,6 +1,6 @@
 /**
  * Codex 账号分组服务
- * 数据通过 Tauri 命令持久化到磁盘 (~/.antigravity_cockpit/codex_account_groups.json)
+ * 分组与成员通过 Tauri 命令持久化到本地数据库
  * 内存中维护一份缓存避免频繁 IO
  *
  * 结构与 accountGroupService 相同，但使用独立的后端存储，
@@ -8,6 +8,7 @@
  */
 
 import { invoke } from '@tauri-apps/api/core'
+import { isGroupRevisionConflict, parseAccountGroups, type AccountGroupSnapshot } from './accountGroupService';
 
 let idCounter = 0;
 function generateId(): string {
@@ -141,6 +142,7 @@ function normalizeCodexGroup(
   },
 ): CodexAccountGroup {
   return {
+    ...raw,
     id: String(raw.id ?? ''),
     name: String(raw.name ?? ''),
     sortOrder: typeof raw.sortOrder === 'number' ? raw.sortOrder : 0,
@@ -154,6 +156,24 @@ function normalizeCodexGroup(
 
 // ─── 内存缓存 ───────────────────────────────────────
 let cachedGroups: CodexAccountGroup[] | null = null;
+let cachedRevision: number | undefined;
+
+// All legacy and shared UI entry points serialize the entire read-modify-write.
+let groupsOperation: Promise<unknown> = Promise.resolve();
+function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+  const run = async () => {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isGroupRevisionConflict(error)) throw error;
+      cachedGroups = null;
+      return operation();
+    }
+  };
+  const next = groupsOperation.then(run, run);
+  groupsOperation = next.then(() => undefined, () => undefined);
+  return next;
+}
 
 function cloneGroups(groups: CodexAccountGroup[]): CodexAccountGroup[] {
   return groups.map((group) => ({
@@ -163,31 +183,29 @@ function cloneGroups(groups: CodexAccountGroup[]): CodexAccountGroup[] {
 }
 
 async function loadGroupsFromDisk(): Promise<CodexAccountGroup[]> {
-  try {
-    const raw: string = await invoke('load_codex_account_groups');
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return cloneGroups(parsed.map((item) => normalizeCodexGroup(item ?? {})));
-  } catch {
-    return [];
-  }
+  const { data, revision } = await invoke<AccountGroupSnapshot>('load_account_group_snapshot', {
+    platform: 'codex',
+  });
+  const groups = cloneGroups(parseAccountGroups(data).map((group) => normalizeCodexGroup(group)));
+  cachedRevision = revision;
+  return groups;
 }
 
 async function saveGroupsToDisk(groups: CodexAccountGroup[]): Promise<void> {
   try {
     // 落盘只写新字段；不再写旧 boolean，避免语义分叉
-    const payload = groups.map((group) => ({
-      id: group.id,
-      name: group.name,
-      sortOrder: group.sortOrder,
-      accountIds: [...group.accountIds],
-      createdAt: group.createdAt,
-      quotaAutoRefreshMinutes: group.quotaAutoRefreshMinutes,
-    }));
-    await invoke('save_codex_account_groups', {
+    const payload = groups.map((group) => {
+      const { quotaRefreshEnabled: _legacy, ...retained } = group as CodexAccountGroup & {
+        quotaRefreshEnabled?: unknown;
+      };
+      return { ...retained, accountIds: [...group.accountIds] };
+    });
+    cachedRevision = await invoke<number>('save_codex_account_groups', {
       data: JSON.stringify(payload, null, 2),
+      expectedRevision: cachedRevision,
     });
   } catch (e) {
+    if (isGroupRevisionConflict(e)) cachedGroups = null;
     console.error('[CodexAccountGroups] Failed to save to disk:', e);
     throw e;
   }
@@ -208,47 +226,57 @@ async function saveGroups(groups: CodexAccountGroup[]): Promise<void> {
 // ─── 公开 API ───────────────────────────────────────
 
 export async function getCodexAccountGroups(): Promise<CodexAccountGroup[]> {
-  const groups = await loadGroups();
-  return groups.sort((a, b) => a.sortOrder - b.sortOrder);
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    return groups.sort((a, b) => a.sortOrder - b.sortOrder);
+  });
 }
 
 export async function createCodexGroup(name: string, sortOrder?: number): Promise<CodexAccountGroup> {
-  const groups = await loadGroups();
-  const maxOrder = groups.length > 0 ? Math.max(...groups.map(g => g.sortOrder)) : 0;
-  const group: CodexAccountGroup = {
-    id: generateId(),
-    name: name.trim(),
-    sortOrder: sortOrder ?? maxOrder + 1,
-    accountIds: [],
-    createdAt: Date.now(),
-    quotaAutoRefreshMinutes: null,
-  };
-  groups.push(group);
-  await saveGroups(groups);
-  return group;
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const maxOrder = groups.length > 0 ? Math.max(...groups.map(g => g.sortOrder)) : 0;
+    const group: CodexAccountGroup = {
+      id: generateId(),
+      name: name.trim(),
+      sortOrder: sortOrder ?? maxOrder + 1,
+      accountIds: [],
+      createdAt: Date.now(),
+      quotaAutoRefreshMinutes: null,
+    };
+    groups.push(group);
+    await saveGroups(groups);
+    return group;
+  });
 }
 
 export async function deleteCodexGroup(groupId: string): Promise<void> {
-  const groups = (await loadGroups()).filter((g) => g.id !== groupId);
-  await saveGroups(groups);
+  return enqueue(async () => {
+    const groups = (await loadGroups()).filter((g) => g.id !== groupId);
+    await saveGroups(groups);
+  });
 }
 
 export async function renameCodexGroup(groupId: string, name: string): Promise<CodexAccountGroup | null> {
-  const groups = await loadGroups();
-  const group = groups.find((g) => g.id === groupId);
-  if (!group) return null;
-  group.name = name.trim();
-  await saveGroups(groups);
-  return group;
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const group = groups.find((g) => g.id === groupId);
+    if (!group) return null;
+    group.name = name.trim();
+    await saveGroups(groups);
+    return group;
+  });
 }
 
 export async function updateCodexGroupSortOrder(groupId: string, sortOrder: number): Promise<CodexAccountGroup | null> {
-  const groups = await loadGroups();
-  const group = groups.find((g) => g.id === groupId);
-  if (!group) return null;
-  group.sortOrder = sortOrder;
-  await saveGroups(groups);
-  return group;
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const group = groups.find((g) => g.id === groupId);
+    if (!group) return null;
+    group.sortOrder = sortOrder;
+    await saveGroups(groups);
+    return group;
+  });
 }
 
 /** 设置分组额度自动刷新策略（null=继承，-1=不刷新，>0=自定义分钟） */
@@ -256,16 +284,18 @@ export async function setCodexGroupQuotaAutoRefreshMinutes(
   groupId: string,
   minutes: CodexGroupQuotaAutoRefreshMinutes,
 ): Promise<CodexAccountGroup | null> {
-  const groups = await loadGroups();
-  const group = groups.find((g) => g.id === groupId);
-  if (!group) return null;
-  group.quotaAutoRefreshMinutes = normalizeCodexGroupQuotaAutoRefreshMinutes(minutes);
-  await saveGroups(groups);
-  // 触发自动刷新调度重建（与设置页变更一致）
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('config-updated'));
-  }
-  return group;
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const group = groups.find((g) => g.id === groupId);
+    if (!group) return null;
+    group.quotaAutoRefreshMinutes = normalizeCodexGroupQuotaAutoRefreshMinutes(minutes);
+    await saveGroups(groups);
+    // 触发自动刷新调度重建（与设置页变更一致）
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('config-updated'));
+    }
+    return group;
+  });
 }
 
 /**
@@ -284,15 +314,17 @@ export async function setCodexGroupQuotaRefreshEnabled(
  * 未分组账号不在集合中（允许刷新）。
  */
 export async function getCodexQuotaRefreshDisabledAccountIds(): Promise<Set<string>> {
-  const groups = await loadGroups();
-  const disabled = new Set<string>();
-  for (const group of groups) {
-    if (isCodexGroupQuotaRefreshEnabled(group)) continue;
-    for (const accountId of group.accountIds) {
-      disabled.add(accountId);
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const disabled = new Set<string>();
+    for (const group of groups) {
+      if (isCodexGroupQuotaRefreshEnabled(group)) continue;
+      for (const accountId of group.accountIds) {
+        disabled.add(accountId);
+      }
     }
-  }
-  return disabled;
+    return disabled;
+  });
 }
 
 /**
@@ -302,37 +334,41 @@ export async function getCodexQuotaRefreshDisabledAccountIds(): Promise<Set<stri
 export async function getCodexCustomQuotaRefreshAccountIdsByMinutes(): Promise<
   Map<number, string[]>
 > {
-  const groups = await loadGroups();
-  const map = new Map<number, string[]>();
-  for (const group of groups) {
-    const minutes = resolveCodexGroupQuotaAutoRefreshMinutes(group);
-    if (typeof minutes !== 'number' || minutes <= 0) continue;
-    const list = map.get(minutes) ?? [];
-    for (const accountId of group.accountIds) {
-      if (accountId && !list.includes(accountId)) {
-        list.push(accountId);
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const map = new Map<number, string[]>();
+    for (const group of groups) {
+      const minutes = resolveCodexGroupQuotaAutoRefreshMinutes(group);
+      if (typeof minutes !== 'number' || minutes <= 0) continue;
+      const list = map.get(minutes) ?? [];
+      for (const accountId of group.accountIds) {
+        if (accountId && !list.includes(accountId)) {
+          list.push(accountId);
+        }
       }
+      map.set(minutes, list);
     }
-    map.set(minutes, list);
-  }
-  return map;
+    return map;
+  });
 }
 
 /** 继承平台策略的账号 ID（含未分组） */
 export async function getCodexInheritPlatformQuotaRefreshAccountIds(
   allAccountIds: string[],
 ): Promise<string[]> {
-  const groups = await loadGroups();
-  const grouped = new Map<string, CodexAccountGroup>();
-  for (const group of groups) {
-    for (const accountId of group.accountIds) {
-      grouped.set(accountId, group);
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const grouped = new Map<string, CodexAccountGroup>();
+    for (const group of groups) {
+      for (const accountId of group.accountIds) {
+        grouped.set(accountId, group);
+      }
     }
-  }
-  return allAccountIds.filter((accountId) => {
-    const group = grouped.get(accountId);
-    if (!group) return true;
-    return resolveCodexGroupQuotaAutoRefreshMinutes(group) === null;
+    return allAccountIds.filter((accountId) => {
+      const group = grouped.get(accountId);
+      if (!group) return true;
+      return resolveCodexGroupQuotaAutoRefreshMinutes(group) === null;
+    });
   });
 }
 
@@ -340,63 +376,131 @@ export async function addAccountsToCodexGroup(groupId: string, accountIds: strin
   return assignAccountsToCodexGroup(groupId, accountIds);
 }
 
+export async function setCodexGroupAccounts(groupId: string, accountIds: string[]): Promise<CodexAccountGroup | null> {
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const group = groups.find((g) => g.id === groupId);
+    if (!group) return null;
+    group.accountIds = Array.from(new Set(accountIds));
+    await saveGroups(groups);
+    return group;
+  });
+}
+
 export async function assignAccountsToCodexGroup(groupId: string, accountIds: string[]): Promise<CodexAccountGroup | null> {
-  const groups = await loadGroups();
-  const group = groups.find((g) => g.id === groupId);
-  if (!group) return null;
-  const targetIds = new Set(accountIds);
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const group = groups.find((g) => g.id === groupId);
+    if (!group) return null;
 
-  // 从其他分组中移除
-  for (const currentGroup of groups) {
-    if (currentGroup.id === groupId) continue;
-    currentGroup.accountIds = currentGroup.accountIds.filter((id) => !targetIds.has(id));
-  }
-
-  // 添加到目标分组
-  const existing = new Set(group.accountIds);
-  for (const id of accountIds) {
-    if (!existing.has(id)) {
-      group.accountIds.push(id);
-      existing.add(id);
+    // 添加到目标分组
+    const existing = new Set(group.accountIds);
+    for (const id of accountIds) {
+      if (!existing.has(id)) {
+        group.accountIds.push(id);
+        existing.add(id);
+      }
     }
-  }
-  await saveGroups(groups);
-  return group;
+    await saveGroups(groups);
+    return group;
+  });
 }
 
 export async function removeAccountsFromCodexGroup(groupId: string, accountIds: string[]): Promise<CodexAccountGroup | null> {
-  const groups = await loadGroups();
-  const group = groups.find((g) => g.id === groupId);
-  if (!group) return null;
-  const toRemove = new Set(accountIds);
-  group.accountIds = group.accountIds.filter((id) => !toRemove.has(id));
-  await saveGroups(groups);
-  return group;
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const group = groups.find((g) => g.id === groupId);
+    if (!group) return null;
+    const toRemove = new Set(accountIds);
+    group.accountIds = group.accountIds.filter((id) => !toRemove.has(id));
+    await saveGroups(groups);
+    return group;
+  });
 }
 
-/** 清理不存在的账号ID（当账号被删除时调用） */
+/** 只移除明确已删除的账号，禁止用空列表把整组清掉。 */
+export async function removeAccountIdsFromAllCodexGroups(
+  accountIds: string[],
+): Promise<void> {
+  return enqueue(async () => {
+    const toRemove = new Set(accountIds.map((id) => id.trim()).filter(Boolean));
+    if (toRemove.size === 0) return;
+    const groups = await loadGroups();
+    let changed = false;
+    for (const group of groups) {
+      const next = group.accountIds.filter((id) => !toRemove.has(id));
+      if (next.length !== group.accountIds.length) {
+        group.accountIds = next;
+        changed = true;
+      }
+    }
+    if (changed) await saveGroups(groups);
+  });
+}
+
+/** 清理不存在的账号ID（仅在确认当前列表完整时使用） */
 export async function cleanupDeletedCodexAccounts(existingAccountIds: Set<string>): Promise<void> {
-  const groups = await loadGroups();
-  let changed = false;
-  for (const group of groups) {
-    const before = group.accountIds.length;
-    group.accountIds = group.accountIds.filter((id) => existingAccountIds.has(id));
-    if (group.accountIds.length !== before) changed = true;
-  }
-  if (changed) await saveGroups(groups);
+  return enqueue(async () => {
+    if (existingAccountIds.size === 0) return;
+    const groups = await loadGroups();
+    let changed = false;
+    for (const group of groups) {
+      const before = group.accountIds.length;
+      group.accountIds = group.accountIds.filter((id) => existingAccountIds.has(id));
+      if (group.accountIds.length !== before) changed = true;
+    }
+    if (changed) await saveGroups(groups);
+  });
 }
 
 /** 将账号从一个分组移动到另一个分组 */
 export async function moveAccountsBetweenCodexGroups(
   fromGroupId: string,
   toGroupId: string,
-  accountIds: string[]
-): Promise<void> {
-  if (fromGroupId === toGroupId) return;
-  await assignAccountsToCodexGroup(toGroupId, accountIds);
+  accountIds: string[],
+): Promise<CodexAccountGroup | null> {
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const source = groups.find((group) => group.id === fromGroupId);
+    const target = groups.find((group) => group.id === toGroupId);
+    if (!source || !target) return null;
+    if (source === target) return target;
+
+    const selected = new Set(accountIds);
+    const moving = source.accountIds.filter((id) => selected.has(id));
+    if (moving.length === 0) return target;
+
+    source.accountIds = source.accountIds.filter((id) => !selected.has(id));
+    target.accountIds = [...new Set([...target.accountIds, ...moving])];
+    await saveGroups(groups);
+    return target;
+  });
+}
+
+/** 手动重排分组顺序并持久化 */
+export async function reorderCodexGroups(orderedGroupIds: string[]): Promise<CodexAccountGroup[]> {
+  return enqueue(async () => {
+    const groups = await loadGroups();
+    const groupMap = new Map(groups.map((g) => [g.id, g]));
+    const reordered: CodexAccountGroup[] = [];
+    for (const id of orderedGroupIds) {
+      const g = groupMap.get(id);
+      if (g) {
+        reordered.push(g);
+        groupMap.delete(id);
+      }
+    }
+    for (const remaining of groupMap.values()) {
+      reordered.push(remaining);
+    }
+    reordered.forEach((group, index) => { group.sortOrder = index; });
+    await saveGroups(reordered);
+    return cloneGroups(reordered);
+  });
 }
 
 /** 使缓存失效，下次 getCodexAccountGroups 时重新从磁盘读取 */
 export function invalidateCodexGroupCache(): void {
   cachedGroups = null;
 }
+

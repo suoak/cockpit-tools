@@ -1,3 +1,8 @@
+import { readMissingLaunchPathApp } from '../utils/appLaunchPath';
+import { useDurableUiBooleanSetting } from './useDurableUiSetting';
+import type { FlowNoticeSettingKey } from '../utils/durableUiSettings';
+import { useAccountsOverviewFilterState } from './useAccountsOverviewFilterState';
+import { applyExplicitApiBaseUrlToExternalImportItems } from '../utils/externalImportRouting';
 /**
  * useProviderAccountsPage
  *
@@ -20,6 +25,7 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
+import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
   isPrivacyModeEnabledByDefault,
@@ -49,11 +55,11 @@ import {
   readAccountsOverviewFilterField,
   readAccountsOverviewFilterPersistenceEnabled,
   readAccountsOverviewFilterStringArray,
-  removeAccountsOverviewFilterField,
   setAccountsOverviewFilterPersistenceEnabled,
-  writeAccountsOverviewFilterField,
 } from '../utils/accountsOverviewFilterPersistence';
 import { normalizeTimestamp } from '../utils/dataExtract';
+import { getLocalOffsetMinutes } from '../utils/localTimeZone';
+import { presentWindowsOperationError } from '../utils/windowsOperationDialog';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -99,7 +105,7 @@ export interface OAuthStartOptions {
 export interface OAuthService {
   startLogin: (options?: OAuthStartOptions) => Promise<OAuthStartResponse>;
   completeLogin: (loginId: string) => Promise<unknown>;
-  cancelLogin: (loginId?: string) => Promise<void>;
+  cancelLogin: (loginId: string) => Promise<void>;
   submitCallbackUrl?: (loginId: string, callbackUrl: string) => Promise<void>;
   openAuthUrl?: (url: string, incognito?: boolean) => Promise<void>;
 }
@@ -119,10 +125,12 @@ export interface OAuthStartResponse {
 /** 各平台需要提供的数据服务函数 */
 export interface ProviderDataService {
   importFromJson: (content: string) => Promise<unknown[]>;
+  importFromFile?: (path: string) => Promise<unknown[]>;
   importFromLocal?: () => Promise<unknown[]>;
   addWithToken?: (token: string) => Promise<unknown>;
   exportAccounts: (ids: string[]) => Promise<string>;
   injectToVSCode?: (accountId: string) => Promise<unknown>;
+  openWebview?: (accountId: string) => Promise<unknown>;
 }
 
 /** 各平台 store 需要提供的操作 */
@@ -135,6 +143,7 @@ export interface ProviderStoreActions<TAccount> {
   setCurrentAccountId?: (accountId: string | null) => void;
   fetchAccounts: () => Promise<void>;
   switchAccount?: (accountId: string) => Promise<unknown>;
+  touchLastUsed?: (accountId: string) => void;
   deleteAccounts: (ids: string[]) => Promise<void>;
   refreshToken: (id: string) => Promise<void>;
   refreshAllTokens: () => Promise<void>;
@@ -148,17 +157,18 @@ export interface ProviderPageConfig<TAccount extends ProviderAccountBase> {
   /** OAuth 日志前缀 */
   oauthLogPrefix: string;
   /** localStorage key：flow notice 折叠状态 */
-  flowNoticeCollapsedKey?: string;
-  /** localStorage key：当前选中账号 */
-  currentAccountIdKey?: string;
+  flowNoticeCollapsedKey?: FlowNoticeSettingKey;
   /** 导出文件名前缀 */
   exportFilePrefix: string;
   /** Store 操作 */
   store: ProviderStoreActions<TAccount>;
   /** OAuth 服务（可选，Codex 等使用自定义 OAuth 流程的平台可不传） */
   oauthService?: OAuthService;
+  secondaryOauth?: OAuthService;
   /** 触发 OAuth 流程的 addTab key，默认 ['oauth'] */
   oauthTabKeys?: string[];
+  /** 打开添加弹框时默认选中的页签，默认 'oauth'。 */
+  defaultAddTab?: string;
   /** 是否在进入 OAuth 标签后自动开始；可用于需要先填写登录参数的平台。 */
   oauthAutoPrepare?: boolean | ((tabKey: string) => boolean);
   /** 数据服务 */
@@ -176,7 +186,7 @@ export interface ProviderPageConfig<TAccount extends ProviderAccountBase> {
   /** 外部浏览器导入完成后的扩展处理（可选） */
   onExternalImportCompleted?: (accountIds: string[]) => void | Promise<void>;
   /** 首次渲染时使用的搜索内容 */
-  initialSearchQuery?: string;
+  searchPersistenceField?: string;
   defaultSortBy?: string;
   /**
    * 自定义删除确认的 Enter 行为（例如 Codex 批量删除）。
@@ -230,30 +240,10 @@ type ExternalImportBundleParseMessages = {
 };
 
 const CODEX_REFRESH_TOKEN_PATTERN = /rt_[A-Za-z0-9._-]+/g;
-const COCKPIT_API_PROVIDER_ID = 'cockpit_api';
-const COCKPIT_API_PROVIDER_NAME = 'Cockpit Api';
-const COCKPIT_TOOLS_IMPORT_PATH_MARKERS = [
-  '/api/cockpit-tools/import/',
-  '/user/api/toolsimport/',
-];
-
 const readBundleMessage = (value: unknown): string | null => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed ? trimmed : null;
-};
-
-const readRecordString = (
-  payload: Record<string, unknown>,
-  keys: string[],
-): string | null => {
-  for (const key of keys) {
-    const value = payload[key];
-    if (typeof value === 'string' && value.trim()) {
-      return value.trim();
-    }
-  }
-  return null;
 };
 
 const parseLineDelimitedJsonObjects = (
@@ -434,109 +424,6 @@ const resolveExternalImportBundleItems = (
   }
 
   throw new Error(messages.noItems);
-};
-
-const normalizeExternalImportApiBaseUrl = (rawValue?: string | null): string | null => {
-  const trimmed = (rawValue || '').trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
-  } catch {
-    return null;
-  }
-};
-
-const deriveApiBaseUrlFromImportUrl = (importUrl?: string | null): string | null => {
-  const trimmed = (importUrl || '').trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return `${parsed.origin}/v1`;
-  } catch {
-    return null;
-  }
-};
-
-const isCockpitToolsImportUrl = (importUrl?: string | null): boolean => {
-  const trimmed = (importUrl || '').trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    const pathname = parsed.pathname.toLowerCase();
-    return COCKPIT_TOOLS_IMPORT_PATH_MARKERS.some((marker) => pathname.includes(marker));
-  } catch {
-    return false;
-  }
-};
-
-const isCockpitApiImportItem = (item: Record<string, unknown>): boolean => {
-  const providerId = readRecordString(item, ['api_provider_id', 'apiProviderId']);
-  if (providerId?.toLowerCase() === COCKPIT_API_PROVIDER_ID) return true;
-
-  const candidates = [
-    readRecordString(item, ['api_provider_name', 'apiProviderName']),
-    readRecordString(item, ['plan_type', 'planType']),
-    readRecordString(item, ['account_note', 'accountNote']),
-  ];
-  const expected = COCKPIT_API_PROVIDER_NAME.toLowerCase();
-  return candidates.some(
-    (value) => value?.trim().toLowerCase().includes(expected),
-  );
-};
-
-const withCockpitApiBaseUrl = (
-  item: unknown,
-  apiBaseUrl: string | null,
-  isCockpitToolsImport: boolean,
-): unknown => {
-  if (!apiBaseUrl || !item || typeof item !== 'object' || Array.isArray(item)) {
-    return item;
-  }
-  const payload = item as Record<string, unknown>;
-  const authMode = readRecordString(payload, ['auth_mode', 'authMode']);
-  const apiKey = readRecordString(payload, ['OPENAI_API_KEY', 'openai_api_key', 'openaiApiKey']);
-  if (authMode?.toLowerCase() !== 'apikey' || !apiKey) {
-    return item;
-  }
-  if (!isCockpitToolsImport && !isCockpitApiImportItem(payload)) {
-    return item;
-  }
-
-  return {
-    ...payload,
-    base_url: apiBaseUrl,
-    api_base_url: apiBaseUrl,
-    api_provider_mode:
-      readRecordString(payload, ['api_provider_mode', 'apiProviderMode']) ?? 'custom',
-    api_provider_id:
-      readRecordString(payload, ['api_provider_id', 'apiProviderId']) ?? COCKPIT_API_PROVIDER_ID,
-    api_provider_name:
-      readRecordString(payload, ['api_provider_name', 'apiProviderName']) ??
-      COCKPIT_API_PROVIDER_NAME,
-    plan_type:
-      readRecordString(payload, ['plan_type', 'planType']) ?? COCKPIT_API_PROVIDER_NAME,
-  };
-};
-
-const applyCockpitApiBaseUrlToExternalImportItems = (
-  items: unknown[],
-  request: ExternalProviderImportPayload,
-): unknown[] => {
-  const apiBaseUrl =
-    normalizeExternalImportApiBaseUrl(request.apiBaseUrl) ??
-    deriveApiBaseUrlFromImportUrl(request.importUrl);
-  if (!apiBaseUrl) return items;
-
-  const isCockpitToolsImport =
-    Boolean(request.apiBaseUrl?.trim()) || isCockpitToolsImportUrl(request.importUrl);
-  return items.map((item) => withCockpitApiBaseUrl(item, apiBaseUrl, isCockpitToolsImport));
 };
 
 const buildInitialExternalImportProgress = (): ExternalImportProgressState => ({
@@ -745,6 +632,8 @@ export interface UseProviderAccountsPageReturn {
   oauthManualCallbackError: string | null;
   oauthSupportsManualCallback: boolean;
   prepareOauthUrl: () => void;
+  oauthMethod: 'primary' | 'secondary';
+  selectOauthMethod: (method: 'primary' | 'secondary') => void;
   handleCopyOauthUrl: () => Promise<void>;
   handleCopyOauthUserCode: () => Promise<void>;
   handleRetryOauth: () => void;
@@ -755,6 +644,10 @@ export interface UseProviderAccountsPageReturn {
 
   // Inject / Switch
   handleInjectToVSCode: ((accountId: string) => Promise<void>) | null;
+
+  // WebView（网页会话）
+  handleOpenWebview: ((accountId: string) => Promise<void>) | null;
+  webviewing: string | null;
 
   // Flow notice
   isFlowNoticeCollapsed: boolean;
@@ -786,18 +679,20 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     platformKey,
     oauthLogPrefix,
     flowNoticeCollapsedKey,
-    currentAccountIdKey,
     exportFilePrefix,
     store,
     oauthService,
+    secondaryOauth,
     oauthTabKeys: oauthTabKeysConfig,
+    defaultAddTab: defaultAddTabConfig,
     oauthAutoPrepare: oauthAutoPrepareConfig,
     dataService,
-    initialSearchQuery: initialSearchQueryConfig,
+    searchPersistenceField,
     defaultSortBy: defaultSortByConfig,
     onExternalImportCompleted,
   } = config;
   const defaultSortBy = defaultSortByConfig?.trim() || DEFAULT_SORT_BY;
+  const defaultAddTab = defaultAddTabConfig?.trim() || 'oauth';
 
   const oauthTabKeys = useMemo(() => {
     const normalized = (oauthTabKeysConfig || [])
@@ -820,6 +715,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     refreshToken,
     refreshAllTokens,
     switchAccount,
+    touchLastUsed,
     setCurrentAccountId: setStoreCurrentAccountId,
     updateAccountTags,
   } = store;
@@ -879,7 +775,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   );
 
   // ─── View Mode ────────────────────────────────────────────────────────
-  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+  const [viewMode, setViewMode] = useAccountsOverviewFilterState<ViewMode>(filterPersistenceScope, FILTER_FIELD_VIEW_MODE, () => {
     if (!readAccountsOverviewFilterPersistenceEnabled(filterPersistenceScope)) {
       return DEFAULT_VIEW_MODE;
     }
@@ -892,10 +788,15 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   });
 
   // ─── Search & Filter ──────────────────────────────────────────────────
-  const [searchQuery, setSearchQuery] = useState(
-    () => initialSearchQueryConfig ?? '',
+  const [searchQuery, setSearchQuery] = useAccountsOverviewFilterState(
+    filterPersistenceScope,
+    searchPersistenceField,
+    () => {
+      if (!searchPersistenceField || !readAccountsOverviewFilterPersistenceEnabled(filterPersistenceScope)) return '';
+      return readAccountsOverviewFilterField(filterPersistenceScope, searchPersistenceField, '');
+    },
   );
-  const [filterType, setFilterType] = useState<string>(() => {
+  const [filterType, setFilterType] = useAccountsOverviewFilterState<string>(filterPersistenceScope, FILTER_FIELD_FILTER_TYPE, () => {
     if (!readAccountsOverviewFilterPersistenceEnabled(filterPersistenceScope)) {
       return 'all';
     }
@@ -908,7 +809,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   });
 
   // ─── Sort ─────────────────────────────────────────────────────────────
-  const [sortBy, setSortBy] = useState<string>(() => {
+  const [sortBy, setSortBy] = useAccountsOverviewFilterState<string>(filterPersistenceScope, FILTER_FIELD_SORT_BY, () => {
     // Explicit default (e.g. Codex custom-sort active flag) wins over stale saved sort (#1123).
     if (defaultSortBy === 'custom') {
       return 'custom';
@@ -923,7 +824,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     );
     return saved?.trim() ? saved : defaultSortBy;
   });
-  const [sortDirection, setSortDirection] = useState<SortDirection>(() => {
+  const [sortDirection, setSortDirection] = useAccountsOverviewFilterState<SortDirection>(filterPersistenceScope, FILTER_FIELD_SORT_DIRECTION, () => {
     if (!readAccountsOverviewFilterPersistenceEnabled(filterPersistenceScope)) {
       return DEFAULT_SORT_DIRECTION;
     }
@@ -934,42 +835,6 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     );
     return normalizeSortDirection(saved);
   });
-
-  useEffect(() => {
-    if (!filterPersistenceEnabled) {
-      removeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_VIEW_MODE);
-      return;
-    }
-    writeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_VIEW_MODE, viewMode);
-  }, [filterPersistenceEnabled, filterPersistenceScope, viewMode]);
-
-  useEffect(() => {
-    if (!filterPersistenceEnabled) {
-      removeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_SORT_BY);
-      return;
-    }
-    writeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_SORT_BY, sortBy);
-  }, [filterPersistenceEnabled, filterPersistenceScope, sortBy]);
-
-  useEffect(() => {
-    if (!filterPersistenceEnabled) {
-      removeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_SORT_DIRECTION);
-      return;
-    }
-    writeAccountsOverviewFilterField(
-      filterPersistenceScope,
-      FILTER_FIELD_SORT_DIRECTION,
-      sortDirection,
-    );
-  }, [filterPersistenceEnabled, filterPersistenceScope, sortDirection]);
-
-  useEffect(() => {
-    if (!filterPersistenceEnabled) {
-      removeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_FILTER_TYPE);
-      return;
-    }
-    writeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_FILTER_TYPE, filterType);
-  }, [filterPersistenceEnabled, filterPersistenceScope, filterType]);
 
   // ─── Selection ────────────────────────────────────────────────────────
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -1004,7 +869,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   );
 
   // ─── Tags ─────────────────────────────────────────────────────────────
-  const [tagFilter, setTagFilter] = useState<string[]>(() => {
+  const [tagFilter, setTagFilter] = useAccountsOverviewFilterState<string[]>(filterPersistenceScope, FILTER_FIELD_TAGS, () => {
     if (!readAccountsOverviewFilterPersistenceEnabled(filterPersistenceScope)) {
       return [];
     }
@@ -1012,7 +877,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
       readAccountsOverviewFilterStringArray(filterPersistenceScope, FILTER_FIELD_TAGS),
     );
   });
-  const [groupByTag, setGroupByTag] = useState<boolean>(() => {
+  const [groupByTag, setGroupByTag] = useAccountsOverviewFilterState<boolean>(filterPersistenceScope, FILTER_FIELD_GROUP_BY_TAG, () => {
     if (!readAccountsOverviewFilterPersistenceEnabled(filterPersistenceScope)) {
       return false;
     }
@@ -1070,26 +935,6 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   const clearTagFilter = useCallback(() => {
     setTagFilter([]);
   }, []);
-
-  useEffect(() => {
-    if (!filterPersistenceEnabled) {
-      removeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_TAGS);
-      return;
-    }
-    writeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_TAGS, tagFilter);
-  }, [filterPersistenceEnabled, filterPersistenceScope, tagFilter]);
-
-  useEffect(() => {
-    if (!filterPersistenceEnabled) {
-      removeAccountsOverviewFilterField(filterPersistenceScope, FILTER_FIELD_GROUP_BY_TAG);
-      return;
-    }
-    writeAccountsOverviewFilterField(
-      filterPersistenceScope,
-      FILTER_FIELD_GROUP_BY_TAG,
-      groupByTag,
-    );
-  }, [filterPersistenceEnabled, filterPersistenceScope, groupByTag]);
 
   const requestDeleteTag = useCallback(
     (tag: string) => {
@@ -1182,6 +1027,15 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   } = useModalErrorState();
   const [deleting, setDeleting] = useState(false);
   const [message, setMessage] = useState<{ text: string; tone?: 'error' | 'success' } | null>(null);
+
+  useEffect(() => {
+    if (platformId !== 'codex' || !message || message.tone === 'error') return;
+    const timer = window.setTimeout(() => {
+      setMessage((current) => current === message ? null : current);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [message, platformId]);
+  const refreshRequestId = useRef(0);
   const setDeleteConfirm = useCallback((value: { ids: string[]; message: string } | null) => {
     setDeleteConfirmError(null);
     rawSetDeleteConfirm(value);
@@ -1209,15 +1063,29 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
 
   const handleRefresh = useCallback(
     async (accountId: string) => {
+      const requestId = ++refreshRequestId.current;
       setRefreshing(accountId);
+      setMessage(null);
       try {
         await refreshToken(accountId);
+        if (requestId === refreshRequestId.current) {
+          setMessage({ text: t('common.shared.refreshSuccess'), tone: 'success' });
+        }
       } catch (e) {
         console.error(e);
+        if (requestId === refreshRequestId.current) {
+          setMessage({
+            text: t('common.shared.refreshFailed', {
+              error: String(e).replace(/^Error:\s*/, '').trim(),
+            }),
+            tone: 'error',
+          });
+        }
+      } finally {
+        if (requestId === refreshRequestId.current) setRefreshing(null);
       }
-      setRefreshing(null);
     },
-    [refreshToken],
+    [refreshToken, t],
   );
 
   const handleRefreshAll = useCallback(async () => {
@@ -1278,6 +1146,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   const handleInjectToVSCode = useMemo(() => {
     if (!dataService.injectToVSCode) return null;
     const injectFn = dataService.injectToVSCode;
+    const resolveCurrent = platformKey === 'grok' || platformKey === 't3code';
     return async (accountId: string) => {
       setMessage(null);
       setInjecting(accountId);
@@ -1285,13 +1154,12 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
       const displayEmail = account ? config.getDisplayEmail(account) : accountId;
       try {
         await injectFn(accountId);
-        // Grok：以后端为准（关闭「切号同步官方登录」时不应有「当前账号」）。
-        // 其他平台仍乐观标记当前账号，避免 resolver 短暂为空导致标识闪烁。
         let resolvedCurrentAccountId: string | null = accountId;
-        if (platformKey === 'grok' && storeFetchCurrentAccountId) {
+        if (resolveCurrent && storeFetchCurrentAccountId) {
           resolvedCurrentAccountId = await storeFetchCurrentAccountId();
         } else {
           setCurrentAccountId(accountId);
+          touchLastUsed?.(accountId);
         }
         if (platformId) {
           await emitCurrentAccountChanged({
@@ -1300,7 +1168,11 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
             reason: 'switch',
           });
         }
-        setMessage({ text: t('messages.switched', { email: maskAccountText(displayEmail) }) });
+        setMessage({
+          text: platformKey === 't3code' && resolvedCurrentAccountId !== accountId
+            ? t('t3code.pendingSyncIdentity')
+            : t('messages.switched', { email: maskAccountText(displayEmail) }),
+        });
         if (config.onInjectSuccess) {
           try {
             await config.onInjectSuccess({
@@ -1312,7 +1184,52 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
             console.error(`[${platformKey}] onInjectSuccess callback failed:`, callbackError);
           }
         }
+        await fetchAccounts();
       } catch (e: unknown) {
+        const missingApp = readMissingLaunchPathApp(e);
+        if (missingApp === 'workbuddy_ai' || missingApp === 'minimaxcode' || missingApp === 'zcode' || missingApp === 't3code' || missingApp === 'qoder') {
+          setInjecting(null);
+          if (String(e).startsWith('APP_PATH_MISSING_AFTER_SWITCH:')) await fetchAccounts();
+          return;
+        }
+        const retrySwitch = async () => {
+          await injectFn(accountId);
+          let resolvedCurrentAccountId: string | null = accountId;
+          if (resolveCurrent && storeFetchCurrentAccountId) {
+            resolvedCurrentAccountId = await storeFetchCurrentAccountId();
+          } else {
+            setCurrentAccountId(accountId);
+            touchLastUsed?.(accountId);
+          }
+          if (platformId) {
+            await emitCurrentAccountChanged({
+              platformId,
+              accountId: resolvedCurrentAccountId,
+              reason: 'switch',
+            });
+          }
+          setMessage({
+            text: platformKey === 't3code' && resolvedCurrentAccountId !== accountId
+              ? t('t3code.pendingSyncIdentity')
+              : t('messages.switched', { email: maskAccountText(displayEmail) }),
+          });
+          await Promise.resolve(config.onInjectSuccess?.({
+            accountId,
+            account,
+            displayEmail,
+          }));
+        };
+        if (
+          presentWindowsOperationError({
+            error: e,
+            operation: 'launch_app',
+            retry: retrySwitch,
+            manualContinue: retrySwitch,
+          })
+        ) {
+          setInjecting(null);
+          return;
+        }
         setMessage({
           text: t('messages.switchFailed', {
             error: String(e) || t('common.failed', 'Failed'),
@@ -1326,12 +1243,44 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     accounts,
     config,
     dataService.injectToVSCode,
+    fetchAccounts,
     maskAccountText,
     platformId,
     platformKey,
     storeFetchCurrentAccountId,
     t,
+    touchLastUsed,
   ]);
+
+  // ─── WebView（网页会话） ───────────────────────────────────────────────
+  const [webviewing, setWebviewing] = useState<string | null>(null);
+  const handleOpenWebview = useMemo(() => {
+    if (!dataService.openWebview) return null;
+    const openFn = dataService.openWebview;
+    return async (accountId: string) => {
+      setMessage(null);
+      setWebviewing(accountId);
+      const account = accounts.find((item) => item.id === accountId);
+      const displayEmail = account ? config.getDisplayEmail(account) : accountId;
+      try {
+        await openFn(accountId);
+        setMessage({
+          text: t('common.shared.webSession.opened', {
+            email: maskAccountText(displayEmail),
+          }),
+          tone: 'success',
+        });
+      } catch (e: unknown) {
+        setMessage({
+          text: t('common.shared.webSession.openFailed', {
+            error: String(e) || t('common.failed', 'Failed'),
+          }),
+          tone: 'error',
+        });
+      }
+      setWebviewing(null);
+    };
+  }, [accounts, config, dataService.openWebview, maskAccountText, t]);
 
   // ─── Export ───────────────────────────────────────────────────────────
   const handleExportError = useCallback(
@@ -1390,7 +1339,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
 
   // ─── Add Modal ────────────────────────────────────────────────────────
   const [showAddModal, setShowAddModal] = useState(false);
-  const [addTab, setAddTab] = useState<string>('oauth');
+  const [addTab, setAddTab] = useState<string>(defaultAddTab);
   const [addStatus, setAddStatusState] = useState<AddModalStatus>('idle');
   const [addMessage, setAddMessage] = useState<string | null>(null);
   const [addErrorScrollKey, setAddErrorScrollKey] = useState(0);
@@ -1405,7 +1354,9 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   const addTabRef = useRef(addTab);
   const addStatusRef = useRef(addStatus);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
-  const oauthServiceRef = useRef(oauthService);
+  const [oauthMethod, setOauthMethod] = useState<'primary' | 'secondary'>('primary');
+  const oauthMethodRef = useRef(oauthMethod);
+  const oauthAttemptServiceRef = useRef<OAuthService | undefined>(undefined);
 
   const setAddStatus = useCallback((nextStatus: AddModalStatus) => {
     setAddStatusState(nextStatus);
@@ -1418,21 +1369,15 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     showAddModalRef.current = showAddModal;
     addTabRef.current = addTab;
     addStatusRef.current = addStatus;
-    oauthServiceRef.current = oauthService;
-  }, [showAddModal, addTab, addStatus, oauthService]);
+  }, [showAddModal, addTab, addStatus]);
 
   const cancelPendingOauthLogin = useCallback(
-    (force = false) => {
-      const loginId = oauthLoginIdRef.current ?? undefined;
-      if (
-        !force
-        && !loginId
-        && !oauthActiveRef.current
-        && !oauthCompletingRef.current
-      ) {
-        return;
-      }
-      oauthServiceRef.current?.cancelLogin(loginId).catch((error) => {
+    () => {
+      const loginId = oauthLoginIdRef.current;
+      // A start still in flight is cleaned up by its own response. An
+      // unscoped cancellation can reach the backend after a newer start.
+      if (!loginId) return;
+      oauthAttemptServiceRef.current?.cancelLogin(loginId).catch((error) => {
         console.error(`[${oauthLogPrefix}] 取消 OAuth 授权失败`, {
           loginId,
           error: String(error),
@@ -1444,6 +1389,8 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
 
   const resetAddModalState = useCallback(() => {
     oauthAttemptSeqRef.current += 1;
+    oauthMethodRef.current = 'primary';
+    setOauthMethod('primary');
     setAddStatus('idle');
     setAddMessage('');
     setTokenInput('');
@@ -1467,16 +1414,17 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
 
   const openAddModal = useCallback(
     (tab: string) => {
+      if (showAddModalRef.current && addTabRef.current === tab && oauthTabKeys.includes(tab)) return;
       cancelPendingOauthLogin();
       setAddTab(tab);
       setShowAddModal(true);
       resetAddModalState();
     },
-    [cancelPendingOauthLogin, resetAddModalState],
+    [cancelPendingOauthLogin, oauthTabKeys, resetAddModalState],
   );
 
   const closeAddModal = useCallback(() => {
-    cancelPendingOauthLogin(true);
+    cancelPendingOauthLogin();
     setShowAddModal(false);
     resetAddModalState();
   }, [cancelPendingOauthLogin, resetAddModalState]);
@@ -1598,7 +1546,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
           });
           const items =
             platformId === 'codex'
-              ? applyCockpitApiBaseUrlToExternalImportItems(resolvedItems, request)
+              ? applyExplicitApiBaseUrlToExternalImportItems(resolvedItems, request, t('codex.modelProviders.validation.baseUrlInvalid'))
               : resolvedItems;
 
           let success = 0;
@@ -1778,20 +1726,15 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     };
   }, [consumeExternalProviderImport, platformId]);
 
-  const handlePickImportFile = useCallback(() => {
-    importFileInputRef.current?.click();
-  }, []);
-
   // ─── Import ───────────────────────────────────────────────────────────
-  const handleImportJsonFile = useCallback(
-    async (file: File) => {
+  const runJsonImport = useCallback(
+    async (importAccounts: () => Promise<unknown[]>) => {
       setImporting(true);
       setAddStatus('loading');
       setAddMessage(t('common.shared.import.importing', '正在导入...'));
 
       try {
-        const content = await file.text();
-        const imported = await dataService.importFromJson(content);
+        const imported = await importAccounts();
         await fetchAccounts();
         if (platformId) {
           await emitAccountsChanged({
@@ -1824,8 +1767,38 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
 
       setImporting(false);
     },
-    [dataService, fetchAccounts, platformId, resetAddModalState, t],
+    [fetchAccounts, platformId, resetAddModalState, t],
   );
+
+  const handleImportJsonFile = useCallback(
+    (file: File) => runJsonImport(async () => dataService.importFromJson(await file.text())),
+    [dataService.importFromJson, runJsonImport],
+  );
+
+  const handlePickImportFile = useCallback(async () => {
+    const importFromFile = dataService.importFromFile;
+    if (!importFromFile) {
+      importFileInputRef.current?.click();
+      return;
+    }
+    try {
+      const path = await openFileDialog({
+        multiple: false,
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      });
+      if (typeof path === 'string') {
+        await runJsonImport(() => importFromFile(path));
+      }
+    } catch (error) {
+      setAddStatus('error');
+      setAddMessage(
+        t('common.shared.import.failedMsg', {
+          error: String(error).replace(/^Error:\s*/, ''),
+          defaultValue: '导入失败: {{error}}',
+        }),
+      );
+    }
+  }, [dataService.importFromFile, runJsonImport, t]);
 
   const handleImportFromLocal = useMemo(() => {
     if (!dataService.importFromLocal) return null;
@@ -2001,10 +1974,12 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     [oauthLogPrefix, t],
   );
 
-  const completeOauthSuccess = useCallback(async () => {
+  const completeOauthSuccess = useCallback(async (attemptSeq: number) => {
     oauthLog('授权完成并保存成功', {
       loginId: oauthLoginIdRef.current,
     });
+    // The backend has saved the account. Keep the attempt busy while refreshing the list.
+    oauthLoginIdRef.current = null;
     await fetchAccounts();
     if (platformId) {
       await emitAccountsChanged({
@@ -2012,12 +1987,11 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
         reason: 'oauth',
       });
     }
+    if (attemptSeq !== oauthAttemptSeqRef.current) return;
     setAddStatus('success');
     setAddMessage(
       config.resolveOauthSuccessMessage?.() ?? t('common.shared.oauth.success', '授权成功'),
     );
-    // 授权完成后不再触发 cancelLogin，避免误关仍需用户手动确认的授权页
-    oauthLoginIdRef.current = null;
     oauthActiveRef.current = false;
     oauthCompletingRef.current = false;
     setOauthUrl(null);
@@ -2033,6 +2007,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     setOauthManualCallbackSubmitting(false);
     setOauthManualCallbackError(null);
     setTimeout(() => {
+      if (attemptSeq !== oauthAttemptSeqRef.current) return;
       setShowAddModal(false);
       resetAddModalState();
     }, 1200);
@@ -2056,12 +2031,15 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   );
 
   const prepareOauthUrl = useCallback(() => {
-    if (!oauthService) return;
+    const isSecondary = oauthMethodRef.current === 'secondary';
+    const service = isSecondary ? secondaryOauth : oauthService;
+    if (!service || addStatusRef.current === 'success') return;
     if (!showAddModalRef.current || !oauthTabKeys.includes(addTabRef.current)) return;
     if (oauthActiveRef.current) return;
     if (oauthCompletingRef.current) return;
     const attemptSeq = ++oauthAttemptSeqRef.current;
     oauthActiveRef.current = true;
+    oauthAttemptServiceRef.current = service;
     setOauthPrepareError(null);
     setOauthCompleteError(null);
     setOauthTimedOut(false);
@@ -2080,11 +2058,11 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
 
     void (async () => {
       try {
-        const resp = await oauthService.startLogin({ tabKey: addTabRef.current });
+        const resp = await service.startLogin({ tabKey: addTabRef.current });
         started = true;
 
         if (attemptSeq !== oauthAttemptSeqRef.current) {
-          oauthService.cancelLogin(resp.loginId).catch(() => {});
+          service.cancelLogin(resp.loginId).catch(() => {});
           oauthLog('忽略过期 OAuth start 响应', { attemptSeq, loginId: resp.loginId });
           return;
         }
@@ -2105,7 +2083,6 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
 
         oauthLog('授权信息已就绪并展示在弹框', {
           loginId: resp.loginId,
-          url,
           expiresIn: resp.expiresIn,
           intervalSeconds: resp.intervalSeconds,
           attemptSeq,
@@ -2114,7 +2091,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
         setOauthPolling(true);
         oauthCompletingRef.current = true;
         oauthActiveRef.current = false;
-        await oauthService.completeLogin(resp.loginId);
+        await service.completeLogin(resp.loginId);
 
         if (attemptSeq !== oauthAttemptSeqRef.current) {
           oauthLog('忽略过期 OAuth complete 成功回调', {
@@ -2125,14 +2102,10 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
         }
 
         setOauthPolling(false);
-        oauthCompletingRef.current = false;
-        await completeOauthSuccess();
+        await completeOauthSuccess(attemptSeq);
       } catch (e) {
         if (attemptSeq !== oauthAttemptSeqRef.current) {
-          oauthLog('忽略过期 OAuth 异常回调', {
-            attemptSeq,
-            error: String(e),
-          });
+          oauthLog('忽略过期 OAuth 异常回调', { attemptSeq });
           return;
         }
         if (!started) {
@@ -2148,6 +2121,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     })();
   }, [
     oauthService,
+    secondaryOauth,
     completeOauthSuccess,
     handleOauthCompleteError,
     handleOauthPrepareError,
@@ -2156,15 +2130,26 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     platformKey,
   ]);
 
+  const selectOauthMethod = useCallback((method: 'primary' | 'secondary') => {
+    if (!secondaryOauth || method === oauthMethodRef.current || addStatusRef.current === 'success') {
+      return;
+    }
+    cancelPendingOauthLogin();
+    resetAddModalState();
+    oauthMethodRef.current = method;
+    setOauthMethod(method);
+    prepareOauthUrl();
+  }, [cancelPendingOauthLogin, prepareOauthUrl, resetAddModalState, secondaryOauth]);
+
   // Auto-prepare OAuth when modal opens on oauth tab
   useEffect(() => {
     const shouldAutoPrepare =
       typeof oauthAutoPrepareConfig === 'function'
         ? oauthAutoPrepareConfig(addTab)
         : oauthAutoPrepareConfig !== false;
-    if (!showAddModal || !oauthTabKeys.includes(addTab) || oauthUrl || !shouldAutoPrepare) return;
+    if (!showAddModal || addStatus === 'success' || !oauthTabKeys.includes(addTab) || oauthUrl || oauthPrepareError || !shouldAutoPrepare) return;
     prepareOauthUrl();
-  }, [showAddModal, addTab, oauthUrl, prepareOauthUrl, oauthTabKeys, oauthAutoPrepareConfig]);
+  }, [showAddModal, addStatus, addTab, oauthUrl, oauthPrepareError, prepareOauthUrl, oauthTabKeys, oauthAutoPrepareConfig]);
 
   // Cancel OAuth when modal closes or tab changes
   useEffect(() => {
@@ -2187,7 +2172,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     oauthAttemptSeqRef.current += 1;
     if (loginId) {
       oauthLog('弹框关闭或切换标签，准备取消授权流程', { loginId });
-      oauthService?.cancelLogin(loginId).catch(() => {});
+      oauthAttemptServiceRef.current?.cancelLogin(loginId).catch(() => {});
     }
     oauthActiveRef.current = false;
     oauthLoginIdRef.current = null;
@@ -2209,7 +2194,6 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     showAddModal,
     addTab,
     oauthLog,
-    oauthService,
     oauthTabKeys,
     oauthUrl,
     oauthCallbackUrl,
@@ -2232,7 +2216,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
       const loginId = oauthLoginIdRef.current ?? undefined;
       if (loginId) {
         oauthLog('页面卸载，准备取消授权流程', { loginId });
-        oauthServiceRef.current?.cancelLogin(loginId).catch(() => {});
+        oauthAttemptServiceRef.current?.cancelLogin(loginId).catch(() => {});
       }
       oauthActiveRef.current = false;
       oauthCompletingRef.current = false;
@@ -2242,14 +2226,13 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   );
 
   const handleCopyOauthUrl = useCallback(async () => {
-    if (!oauthUrl) return;
+    if (!oauthUrl || oauthMethodRef.current === 'secondary') return;
     setAddStatus('idle');
     setAddMessage(null);
     try {
       await navigator.clipboard.writeText(oauthUrl);
       oauthLog('已复制授权链接', {
         loginId: oauthLoginIdRef.current,
-        authUrl: oauthUrl,
       });
       setOauthUrlCopied(true);
       window.setTimeout(() => setOauthUrlCopied(false), 1200);
@@ -2289,7 +2272,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     });
     oauthAttemptSeqRef.current += 1;
     if (previousLoginId) {
-      oauthService?.cancelLogin(previousLoginId).catch(() => {});
+      oauthAttemptServiceRef.current?.cancelLogin(previousLoginId).catch(() => {});
     }
     oauthActiveRef.current = false;
     oauthLoginIdRef.current = null;
@@ -2308,10 +2291,11 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     setOauthManualCallbackSubmitting(false);
     setOauthManualCallbackError(null);
     prepareOauthUrl();
-  }, [oauthCompleteError, oauthTimedOut, oauthLog, oauthService, prepareOauthUrl]);
+  }, [oauthCompleteError, oauthTimedOut, oauthLog, prepareOauthUrl]);
 
   const handleRetryOauthComplete = useCallback(() => {
-    if (!oauthService) return;
+    const service = oauthAttemptServiceRef.current;
+    if (!service) return;
     const loginId = oauthLoginIdRef.current;
     if (!loginId) return;
     if (oauthCompletingRef.current) return;
@@ -2332,7 +2316,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     oauthCompletingRef.current = true;
     oauthActiveRef.current = false;
 
-    oauthService
+    service
       .completeLogin(loginId)
       .then(async () => {
         if (attemptSeq !== oauthAttemptSeqRef.current) {
@@ -2340,8 +2324,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
           return;
         }
         setOauthPolling(false);
-        oauthCompletingRef.current = false;
-        await completeOauthSuccess();
+        await completeOauthSuccess(attemptSeq);
       })
       .catch((e) => {
         if (attemptSeq !== oauthAttemptSeqRef.current) {
@@ -2355,7 +2338,6 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
         handleOauthCompleteError(e);
       });
   }, [
-    oauthService,
     oauthLog,
     oauthCompleteError,
     oauthTimedOut,
@@ -2364,11 +2346,9 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   ]);
 
   const handleOpenOauthUrlWithMode = useCallback(async (incognito: boolean) => {
-    if (!oauthUrl) return;
-    setOauthCompleteError(null);
+    if (!oauthUrl || oauthMethodRef.current === 'secondary') return;
     oauthLog('用户点击打开授权链接', {
       loginId: oauthLoginIdRef.current,
-      authUrl: oauthUrl,
       incognito,
     });
     try {
@@ -2393,12 +2373,12 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   );
 
   const oauthSupportsManualCallback = useMemo(
-    () => Boolean(oauthService?.submitCallbackUrl && oauthCallbackUrl),
-    [oauthService, oauthCallbackUrl],
+    () => Boolean(oauthMethod === 'primary' && oauthService?.submitCallbackUrl && oauthCallbackUrl),
+    [oauthMethod, oauthService, oauthCallbackUrl],
   );
 
   const handleSubmitOauthCallbackUrl = useCallback(async () => {
-    if (!oauthService?.submitCallbackUrl) return;
+    if (oauthMethodRef.current === 'secondary' || !oauthService?.submitCallbackUrl) return;
     const loginId = oauthLoginIdRef.current;
     const callbackUrl = oauthManualCallbackInput.trim();
     if (!callbackUrl) return;
@@ -2407,18 +2387,21 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
       return;
     }
 
+    const attemptSeq = oauthAttemptSeqRef.current;
     setOauthManualCallbackSubmitting(true);
     setOauthManualCallbackError(null);
     try {
       await oauthService.submitCallbackUrl(loginId, callbackUrl);
-      if (!oauthCompletingRef.current) {
+      if (attemptSeq === oauthAttemptSeqRef.current && !oauthCompletingRef.current) {
         handleRetryOauthComplete();
       }
     } catch (e) {
-      const msg = String(e).replace(/^Error:\s*/, '');
-      setOauthManualCallbackError(msg);
+      if (attemptSeq === oauthAttemptSeqRef.current) {
+        const msg = String(e).replace(/^Error:\s*/, '');
+        setOauthManualCallbackError(msg);
+      }
     } finally {
-      setOauthManualCallbackSubmitting(false);
+      if (attemptSeq === oauthAttemptSeqRef.current) setOauthManualCallbackSubmitting(false);
     }
   }, [
     oauthService,
@@ -2428,34 +2411,11 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   ]);
 
   // ─── Flow Notice ──────────────────────────────────────────────────────
-  const [isFlowNoticeCollapsed, setIsFlowNoticeCollapsed] = useState<boolean>(() => {
-    if (!flowNoticeCollapsedKey) return false;
-    try {
-      return localStorage.getItem(flowNoticeCollapsedKey) === '1';
-    } catch {
-      return false;
-    }
-  });
-
-  useEffect(() => {
-    if (!flowNoticeCollapsedKey) return;
-    try {
-      localStorage.setItem(flowNoticeCollapsedKey, isFlowNoticeCollapsed ? '1' : '0');
-    } catch {
-      // ignore persistence failures
-    }
-  }, [isFlowNoticeCollapsed, flowNoticeCollapsedKey]);
+  const [isFlowNoticeCollapsed, setIsFlowNoticeCollapsed] =
+    useDurableUiBooleanSetting(flowNoticeCollapsedKey);
 
   // ─── Current Account ──────────────────────────────────────────────────
-  const [localCurrentAccountId, setLocalCurrentAccountId] = useState<string | null>(() => {
-    if (!currentAccountIdKey) return null;
-    try {
-      const value = localStorage.getItem(currentAccountIdKey);
-      return value && value.trim() ? value : null;
-    } catch {
-      return null;
-    }
-  });
+  const [localCurrentAccountId, setLocalCurrentAccountId] = useState<string | null>(null);
 
   const currentAccountId = managesCurrentAccountId
     ? storeCurrentAccountId ?? null
@@ -2482,36 +2442,28 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     }
   }, [accounts, currentAccountId, managesCurrentAccountId, setCurrentAccountId]);
 
-  useEffect(() => {
-    if (managesCurrentAccountId || !currentAccountIdKey) return;
-    try {
-      if (currentAccountId) {
-        localStorage.setItem(currentAccountIdKey, currentAccountId);
-      } else {
-        localStorage.removeItem(currentAccountIdKey);
-      }
-    } catch {
-      // ignore persistence failures
-    }
-  }, [currentAccountId, currentAccountIdKey, managesCurrentAccountId]);
-
   // ─── Utilities ────────────────────────────────────────────────────────
   const formatDate = useCallback(
     (timestamp: number) => {
       const normalized = normalizeTimestamp(timestamp);
-      const d = new Date((normalized ?? 0) * 1000);
+      // 用系统真实时区偏移把 UTC 时间戳平移到本地墙上时间，再以 UTC 渲染，
+      // 绕开 WebView 默认/ICU 时区库回退 UTC 的问题（#时区）。
+      const offsetMin = getLocalOffsetMinutes();
+      const d = new Date((normalized ?? 0) * 1000 + offsetMin * 60000);
       // 固定 24 小时制，避免 en-US 等 locale 显示 12 小时制分不清上下午（#859）
       return (
         d.toLocaleDateString(locale, {
           year: 'numeric',
           month: '2-digit',
           day: '2-digit',
+          timeZone: 'UTC',
         }) +
         ' ' +
         d.toLocaleTimeString(locale, {
           hour: '2-digit',
           minute: '2-digit',
           hour12: false,
+          timeZone: 'UTC',
         })
       );
     },
@@ -2638,6 +2590,8 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     oauthManualCallbackError,
     oauthSupportsManualCallback,
     prepareOauthUrl,
+    oauthMethod,
+    selectOauthMethod,
     handleCopyOauthUrl,
     handleCopyOauthUserCode,
     handleRetryOauth,
@@ -2646,6 +2600,8 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     handleOpenOauthUrlWithMode,
     handleSubmitOauthCallbackUrl,
     handleInjectToVSCode,
+    handleOpenWebview,
+    webviewing,
     isFlowNoticeCollapsed,
     setIsFlowNoticeCollapsed,
     currentAccountId,

@@ -109,7 +109,8 @@
 .card {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   padding: 8px 10px;
   background: var(--bg-card);
   border: 1px solid var(--border-light);
@@ -120,9 +121,49 @@
   overflow: hidden;
 }
 
+.antigravityCard {
+  flex-wrap: wrap;
+}
+
+.antigravityAccountMeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
+.antigravityCredits {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.antigravityCard .quotas {
+  max-height: none;
+}
+
+.quotaGroupName {
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-weight: 500;
+  max-width: 9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .card:hover {
   background: var(--bg-hover);
   border-color: var(--border);
+}
+
+.antigravityCard {
+  flex-wrap: wrap;
+  row-gap: 4px;
 }
 
 .cardCurrent {
@@ -217,6 +258,11 @@
   color: var(--text-muted);
 }
 
+.card :global(.account-last-used) {
+  order: 1;
+  flex: 1 0 100%;
+}
+
 .quotas {
   display: flex;
   gap: 4px;
@@ -289,6 +335,40 @@
 .switchBtn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.noteBtn {
+  width: auto;
+  max-width: 108px;
+  height: 22px;
+  padding: 0 7px;
+  gap: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.noteBtn span {
+  overflow: hidden;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.noteBtn:hover,
+.noteBtnActive {
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 50%, var(--border));
+  background: color-mix(in srgb, var(--primary) 10%, var(--bg-secondary));
 }
 
 .current {

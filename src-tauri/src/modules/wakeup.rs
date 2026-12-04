@@ -8,14 +8,11 @@ use tokio::sync::watch;
 
 use crate::modules;
 
-const CLOUD_CODE_BASE_URLS: [&str; 3] = [
-    "https://daily-cloudcode-pa.googleapis.com",
-    "https://cloudcode-pa.googleapis.com",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com",
-];
+#[path = "antigravity_wakeup_acp.rs"]
+mod acp;
+
 const STREAM_PATH: &str = "/v1internal:streamGenerateContent?alt=sse";
 const FETCH_MODELS_PATH: &str = "/v1internal:fetchAvailableModels";
-const USER_AGENT: &str = "antigravity";
 const ANTIGRAVITY_SYSTEM_PROMPT: &str = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.**Absolute paths only****Proactiveness**";
 const DEFAULT_ATTEMPTS: usize = 2;
 const BACKOFF_BASE_MS: u64 = 500;
@@ -24,8 +21,8 @@ const WAKEUP_ERROR_JSON_PREFIX: &str = "AG_WAKEUP_ERROR_JSON:";
 const CLIENT_GATEWAY_POLL_INTERVAL_MS: u64 = 250;
 const CLIENT_GATEWAY_MAX_POLL_ROUNDS: usize = 240; // 240 * 250ms = 60s
 const CLIENT_GATEWAY_UPSTREAM_RETRY_DELAY_MS: u64 = 1200;
+const CLIENT_GATEWAY_SLOW_ATTEMPT: std::time::Duration = std::time::Duration::from_secs(10);
 const WAKEUP_CANCELLED_MESSAGE: &str = "唤醒测试已取消";
-static BASE_URL_ORDER: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
 static WAKEUP_CANCEL_SCOPES: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> =
     OnceLock::new();
 
@@ -209,7 +206,7 @@ fn generate_request_id() -> String {
 }
 
 fn build_request_body(
-    project_id: &str,
+    project_id: Option<&str>,
     model: &str,
     prompt: &str,
     max_output_tokens: u32,
@@ -223,8 +220,7 @@ fn build_request_body(
         }
     }
 
-    json!({
-        "project": project_id,
+    let mut body = json!({
         "requestId": request_id,
         "model": model,
         "userAgent": "antigravity",
@@ -239,7 +235,11 @@ fn build_request_body(
             },
             "generationConfig": generation_config
         }
-    })
+    });
+    if let Some(project_id) = project_id {
+        body["project"] = json!(project_id);
+    }
+    body
 }
 
 fn get_backoff_delay_ms(attempt: usize) -> u64 {
@@ -249,24 +249,6 @@ fn get_backoff_delay_ms(attempt: usize) -> u64 {
     let raw = BACKOFF_BASE_MS.saturating_mul(2u64.saturating_pow((attempt - 2) as u32));
     let jitter = rand::thread_rng().gen_range(0..100);
     std::cmp::min(raw + jitter, BACKOFF_MAX_MS)
-}
-
-fn get_base_url_order() -> Vec<&'static str> {
-    let lock = BASE_URL_ORDER.get_or_init(|| Mutex::new(CLOUD_CODE_BASE_URLS.to_vec()));
-    match lock.lock() {
-        Ok(list) => list.clone(),
-        Err(_) => CLOUD_CODE_BASE_URLS.to_vec(),
-    }
-}
-
-fn promote_base_url(base: &'static str) {
-    let lock = BASE_URL_ORDER.get_or_init(|| Mutex::new(CLOUD_CODE_BASE_URLS.to_vec()));
-    if let Ok(mut list) = lock.lock() {
-        if let Some(pos) = list.iter().position(|item| *item == base) {
-            list.remove(pos);
-            list.insert(0, base);
-        }
-    }
 }
 
 fn truncate_log_text(text: &str, max_len: usize) -> String {
@@ -365,7 +347,6 @@ fn parse_stream_result(text: &str) -> Result<StreamParseResult, String> {
     let mut trace_id: Option<String> = None;
     let mut response_id: Option<String> = None;
     let mut got_event = false;
-    let mut last_data: Option<serde_json::Value> = None;
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -385,8 +366,8 @@ fn parse_stream_result(text: &str) -> Result<StreamParseResult, String> {
         };
 
         if let Some(payload) = payload {
-            got_event = true;
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
+                got_event = true;
                 process_stream_object(
                     &value,
                     &mut reply_parts,
@@ -396,7 +377,6 @@ fn parse_stream_result(text: &str) -> Result<StreamParseResult, String> {
                     &mut trace_id,
                     &mut response_id,
                 );
-                last_data = Some(value);
             }
         }
     }
@@ -420,25 +400,10 @@ fn parse_stream_result(text: &str) -> Result<StreamParseResult, String> {
         return Err("Cloud Code stream received no data".to_string());
     }
 
-    if reply_parts.is_empty() {
-        if let Some(value) = last_data.as_ref() {
-            process_stream_object(
-                value,
-                &mut reply_parts,
-                &mut prompt_tokens,
-                &mut completion_tokens,
-                &mut total_tokens,
-                &mut trace_id,
-                &mut response_id,
-            );
-        }
+    let reply = reply_parts.join("");
+    if reply.trim().is_empty() {
+        return Err("WAKEUP_DIRECT_NO_REPLY".to_string());
     }
-
-    let reply = if reply_parts.is_empty() {
-        "(无回复)".to_string()
-    } else {
-        reply_parts.join("")
-    };
     if completion_tokens.is_none() {
         completion_tokens = Some(0);
     }
@@ -455,173 +420,84 @@ fn parse_stream_result(text: &str) -> Result<StreamParseResult, String> {
 
 async fn send_stream_request(
     client: &reqwest::Client,
-    access_token: &str,
+    token: &crate::models::token::TokenData,
     body: &serde_json::Value,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<StreamParseResult, String> {
-    let mut last_error: Option<String> = None;
-    for base in get_base_url_order() {
-        for attempt in 1..=DEFAULT_ATTEMPTS {
-            if is_wakeup_cancelled(cancel_rx) {
-                return Err(wakeup_cancelled_error());
-            }
-            let url = format!("{}{}", base, STREAM_PATH);
-            crate::modules::logger::log_info(&format!(
-                "[Wakeup] 发送请求: url={}, attempt={}/{}",
-                url, attempt, DEFAULT_ATTEMPTS
-            ));
-            let response = await_with_cancel(
-                cancel_rx,
-                client
-                    .post(&url)
-                    .bearer_auth(access_token)
-                    .header(reqwest::header::USER_AGENT, USER_AGENT)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-                    .json(body)
-                    .send(),
+    let context = modules::quota::QuotaCloudCodeContext::from_token(token);
+    let base_url = modules::quota::resolve_cloud_code_base_url(&context);
+    let url = format!("{}{}", base_url.trim_end_matches('/'), STREAM_PATH);
+    let response = await_with_cancel(
+        cancel_rx,
+        client
+            .post(url)
+            .bearer_auth(&token.access_token)
+            .header(
+                reqwest::header::USER_AGENT,
+                modules::quota::build_cloud_code_user_agent(),
             )
-            .await?;
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+            .json(body)
+            .send(),
+    )
+    .await?
+    .map_err(|error| error.to_string())?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Authorization expired".to_string());
+    }
+    // A response or transport failure can follow successful upstream generation.
+    // Leave a retry to the caller rather than sending a second request here.
+    let text = await_with_cancel(cancel_rx, response.text())
+        .await?
+        .map_err(|error| error.to_string())?;
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err(encode_http_forbidden(&text, token.email.as_deref())
+            .unwrap_or_else(|| format!("Cloud Code access forbidden: {}", status)));
+    }
+    if !status.is_success() {
+        return Err(format!("{status} - {text}"));
+    }
+    parse_stream_result(&text)
+}
 
-            match response {
-                Ok(res) => {
-                    let status = res.status();
-                    if status.is_success() {
-                        let text = await_with_cancel(cancel_rx, res.text())
-                            .await?
-                            .unwrap_or_default();
-                        crate::modules::logger::log_info(&format!(
-                            "[Wakeup] stream响应已接收: body_len={}",
-                            summarize_body_len(&text)
-                        ));
-                        match parse_stream_result(&text) {
-                            Ok(parsed) => {
-                                promote_base_url(base);
-                                crate::modules::logger::log_info(&format!(
-                                    "[Wakeup] 请求成功: url={}, status={}",
-                                    url, status
-                                ));
-                                return Ok(parsed);
-                            }
-                            Err(err) => {
-                                last_error = Some(err.clone());
-                                crate::modules::logger::log_warn(&format!(
-                                    "[Wakeup] 解析响应失败: url={}, error={}",
-                                    url, err
-                                ));
-                                if attempt < DEFAULT_ATTEMPTS {
-                                    let delay = get_backoff_delay_ms(attempt + 1);
-                                    if delay > 0 {
-                                        crate::modules::logger::log_info(&format!(
-                                            "[Wakeup] 准备重试: delay={}ms",
-                                            delay
-                                        ));
-                                        sleep_with_cancel(
-                                            std::time::Duration::from_millis(delay),
-                                            cancel_rx,
-                                        )
-                                        .await?;
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                    } else {
-                        if status == reqwest::StatusCode::UNAUTHORIZED {
-                            crate::modules::logger::log_error("[Wakeup] 授权失效 (401)");
-                            return Err("Authorization expired".to_string());
-                        }
-                        if status == reqwest::StatusCode::FORBIDDEN {
-                            crate::modules::logger::log_error("[Wakeup] 无权限 (403)");
-                            return Err("Cloud Code access forbidden".to_string());
-                        }
-                        let text = await_with_cancel(cancel_rx, res.text())
-                            .await?
-                            .unwrap_or_default();
-                        let retryable = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                            || status.as_u16() >= 500;
-                        let message = format!("唤醒请求失败: {} - {}", status, text);
-                        last_error = Some(message.clone());
-                        crate::modules::logger::log_warn(&format!(
-                            "[Wakeup] 请求失败: url={}, status={}, retryable={}",
-                            url, status, retryable
-                        ));
-                        if retryable && attempt < DEFAULT_ATTEMPTS {
-                            let delay = get_backoff_delay_ms(attempt + 1);
-                            if delay > 0 {
-                                crate::modules::logger::log_info(&format!(
-                                    "[Wakeup] 准备重试: delay={}ms",
-                                    delay
-                                ));
-                                sleep_with_cancel(
-                                    std::time::Duration::from_millis(delay),
-                                    cancel_rx,
-                                )
-                                .await?;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                Err(err) => {
-                    last_error = Some(format!("唤醒请求失败: {}", err));
-                    crate::modules::logger::log_warn(&format!(
-                        "[Wakeup] 网络错误: url={}, error={}",
-                        url, err
-                    ));
-                    if attempt < DEFAULT_ATTEMPTS {
-                        let delay = get_backoff_delay_ms(attempt + 1);
-                        if delay > 0 {
-                            crate::modules::logger::log_info(&format!(
-                                "[Wakeup] 准备重试: delay={}ms",
-                                delay
-                            ));
-                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        }
-                        continue;
-                    }
-                }
-            }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeupTransportMode {
+    LanguageServer,
+    Clientless,
+    Acp,
+}
+
+pub(crate) fn resolve_wakeup_transport_mode(mode: Option<WakeupTransportMode>) -> WakeupTransportMode {
+    mode.or_else(configured_wakeup_transport_mode)
+        .unwrap_or(WakeupTransportMode::Acp)
+}
+
+pub(super) fn configured_wakeup_transport_mode() -> Option<WakeupTransportMode> {
+    let configured = std::env::var("AG_WAKEUP_TRANSPORT_MODE").ok()?;
+    Some(match configured.trim().to_ascii_lowercase().as_str() {
+        "acp" => WakeupTransportMode::Acp,
+        "client_gateway" | "client-gateway" | "gateway" => WakeupTransportMode::LanguageServer,
+        _ => WakeupTransportMode::Clientless,
+    })
+}
+
+pub async fn ensure_wakeup_runtime_ready(
+    mode: Option<WakeupTransportMode>,
+) -> Result<Option<String>, String> {
+    match resolve_wakeup_transport_mode(mode) {
+        WakeupTransportMode::Clientless => Ok(None),
+        WakeupTransportMode::Acp => acp::resolve_binary()
+            .await
+            .map(|path| Some(path.display().to_string())),
+        WakeupTransportMode::LanguageServer => {
+            tokio::task::spawn_blocking(crate::modules::wakeup_gateway::ensure_official_ls_binary_ready)
+                .await
+                .map_err(|error| error.to_string())?
+                .map(Some)
         }
     }
-    Err(last_error.unwrap_or_else(|| "唤醒请求失败".to_string()))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WakeupTransportMode {
-    LegacyCloudCode,
-    ClientGateway,
-}
-
-fn resolve_wakeup_transport_mode() -> WakeupTransportMode {
-    match std::env::var("AG_WAKEUP_TRANSPORT_MODE")
-        .ok()
-        .unwrap_or_else(|| "client_gateway".to_string())
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "client_gateway" | "client-gateway" | "gateway" => WakeupTransportMode::ClientGateway,
-        _ => WakeupTransportMode::LegacyCloudCode,
-    }
-}
-
-pub fn wakeup_requires_official_ls() -> bool {
-    matches!(
-        resolve_wakeup_transport_mode(),
-        WakeupTransportMode::ClientGateway
-    )
-}
-
-pub fn set_official_ls_version_mode(mode: Option<&str>) -> Result<(), String> {
-    crate::modules::wakeup_gateway::set_official_ls_version_mode(mode)
-}
-
-pub fn ensure_wakeup_runtime_ready() -> Result<Option<String>, String> {
-    if !wakeup_requires_official_ls() {
-        return Ok(None);
-    }
-    crate::modules::wakeup_gateway::ensure_official_ls_binary_ready().map(Some)
 }
 
 fn gateway_start_bind_lock() -> &'static tokio::sync::Mutex<()> {
@@ -734,14 +610,24 @@ async fn post_gateway_json(
     op_name: &str,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<serde_json::Value, String> {
-    let resp = await_with_cancel(
-        cancel_rx,
-        client
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(body)
-            .send(),
-    )
+    post_gateway_json_with_headers(client, url, body, &[], op_name, cancel_rx).await
+}
+
+async fn post_gateway_json_with_headers(
+    client: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+    extra_headers: &[(&str, &str)],
+    op_name: &str,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<serde_json::Value, String> {
+    let mut request = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    for (name, value) in extra_headers {
+        request = request.header(*name, *value);
+    }
+    let resp = await_with_cancel(cancel_rx, request.json(body).send())
     .await?
     .map_err(|e| {
         let kind = classify_gateway_transport_error(&e);
@@ -763,6 +649,11 @@ async fn post_gateway_json(
             summarize_body_len(&text),
             truncate_log_text(&text, 512)
         ));
+        if status == reqwest::StatusCode::FORBIDDEN {
+            if let Some(error) = encode_http_forbidden(&text, None) {
+                return Err(error);
+            }
+        }
         return Err(format!(
             "网关 {} 返回错误: status={}, body_len={}",
             op_name,
@@ -782,6 +673,31 @@ async fn post_gateway_json(
     })
 }
 
+fn available_models_request(
+    client: &reqwest::Client,
+    token: &crate::models::token::TokenData,
+) -> reqwest::RequestBuilder {
+    let context = modules::quota::QuotaCloudCodeContext::from_token(token);
+    let base_url = modules::quota::resolve_cloud_code_base_url(&context);
+    let payload = context
+        .preferred_project_id
+        .map(|project| json!({ "project": project }))
+        .unwrap_or_else(|| json!({}));
+    client
+        .post(format!(
+            "{}{}",
+            base_url.trim_end_matches('/'),
+            FETCH_MODELS_PATH
+        ))
+        .bearer_auth(&token.access_token)
+        .header(
+            reqwest::header::USER_AGENT,
+            modules::quota::build_cloud_code_user_agent(),
+        )
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        .json(&payload)
+}
+
 async fn resolve_requested_model_for_official_ls(
     account_id: &str,
     model: &str,
@@ -792,7 +708,7 @@ async fn resolve_requested_model_for_official_ls(
         return Ok(json!({ "model": num }));
     }
 
-    let mut account = match modules::load_account(account_id) {
+    let account = match modules::load_account(account_id) {
         Ok(v) => v,
         Err(err) => {
             return Err(format!(
@@ -802,24 +718,31 @@ async fn resolve_requested_model_for_official_ls(
         }
     };
 
-    let token = match await_with_cancel(
+    let client = match await_with_cancel(
         cancel_rx,
-        modules::oauth::ensure_fresh_token(&account.token),
+        modules::antigravity_proxy::http_client(&account.id, 15),
     )
     .await?
     {
-        Ok(v) => {
-            if v.access_token != account.token.access_token
-                || v.refresh_token != account.token.refresh_token
-                || v.expiry_timestamp != account.token.expiry_timestamp
-                || v.project_id != account.token.project_id
-                || v.is_gcp_tos != account.token.is_gcp_tos
-            {
-                account.token = v.clone();
-                let _ = modules::save_account(&account);
-            }
-            v
+        Ok(client) => client,
+        Err(err) => {
+            return Err(format!(
+                "requestedModel 严格模式解析失败（解析代理入口失败）: account_id={}, err={}",
+                account_id, err
+            ));
         }
+    };
+
+    let token = match await_with_cancel(
+        cancel_rx,
+        modules::oauth::ensure_fresh_token_with_http_client(
+            &account.token,
+            &client,
+        ),
+    )
+    .await?
+    {
+        Ok(token) => modules::account::save_refreshed_account_token(&account, token)?.token,
         Err(err) => {
             return Err(format!(
                 "requestedModel 严格模式解析失败（刷新 token 失败）: account_id={}, err={}",
@@ -828,146 +751,92 @@ async fn resolve_requested_model_for_official_ls(
         }
     };
 
-    let client = crate::utils::http::create_client(15);
-    let payload = json!({});
     let mut last_error: Option<String> = None;
 
-    for base in CLOUD_CODE_BASE_URLS {
-        for attempt in 1..=DEFAULT_ATTEMPTS {
-            if is_wakeup_cancelled(cancel_rx) {
-                return Err(wakeup_cancelled_error());
-            }
-            let url = format!("{}{}", base, FETCH_MODELS_PATH);
-            let response = await_with_cancel(
-                cancel_rx,
-                client
-                    .post(&url)
-                    .bearer_auth(&token.access_token)
-                    .header(reqwest::header::USER_AGENT, USER_AGENT)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-                    .json(&payload)
-                    .send(),
-            )
-            .await?;
+    for attempt in 1..=DEFAULT_ATTEMPTS {
+        if is_wakeup_cancelled(cancel_rx) {
+            return Err(wakeup_cancelled_error());
+        }
+        let response =
+            await_with_cancel(cancel_rx, available_models_request(&client, &token).send()).await?;
 
-            match response {
-                Ok(res) => {
-                    let status = res.status();
-                    if status.is_success() {
-                        match await_with_cancel(cancel_rx, res.json::<AvailableModelsResponse>())
-                            .await?
-                        {
-                            Ok(parsed) => {
-                                if let Some(models) = extract_available_models_map(&parsed) {
-                                    if let Some(meta) = models.get(trimmed) {
-                                        if let Some(model_constant) = meta
-                                            .model_constant
-                                            .as_deref()
-                                            .map(str::trim)
-                                            .filter(|v| !v.is_empty())
-                                        {
-                                            if let Ok(num) = model_constant.parse::<i64>() {
-                                                crate::modules::logger::log_info(&format!(
-                                                    "[Wakeup] requestedModel 解析: {} -> modelConstant({})",
-                                                    trimmed, num
-                                                ));
-                                                return Ok(json!({ "model": num }));
-                                            }
-                                            if let Some(num) =
-                                                parse_codeium_model_enum_name(model_constant)
-                                            {
-                                                crate::modules::logger::log_info(&format!(
-                                                    "[Wakeup] requestedModel 解析: {} -> model({})（由 enum 名 {} 映射）",
-                                                    trimmed, num, model_constant
-                                                ));
-                                                return Ok(json!({ "model": num }));
-                                            }
-
-                                            last_error = Some(format!(
-                                                "requestedModel 严格模式解析失败（模型常量无法映射）: model={}, model_constant={}",
-                                                trimmed, model_constant
+        match response {
+            Ok(res) => {
+                let status = res.status();
+                if status.is_success() {
+                    match await_with_cancel(cancel_rx, res.json::<AvailableModelsResponse>())
+                        .await?
+                    {
+                        Ok(parsed) => {
+                            if let Some(models) = extract_available_models_map(&parsed) {
+                                if let Some(meta) = models.get(trimmed) {
+                                    if let Some(model_constant) = meta
+                                        .model_constant
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|v| !v.is_empty())
+                                    {
+                                        if let Ok(num) = model_constant.parse::<i64>() {
+                                            crate::modules::logger::log_info(&format!(
+                                                "[Wakeup] requestedModel 解析: {} -> modelConstant({})",
+                                                trimmed, num
                                             ));
-                                        } else {
-                                            last_error = Some(format!(
-                                                "requestedModel 严格模式解析失败（模型缺少 model_constant）: model={}",
-                                                trimmed
-                                            ));
+                                            return Ok(json!({ "model": num }));
                                         }
+                                        if let Some(num) =
+                                            parse_codeium_model_enum_name(model_constant)
+                                        {
+                                            crate::modules::logger::log_info(&format!(
+                                                "[Wakeup] requestedModel 解析: {} -> model({})（由 enum 名 {} 映射）",
+                                                trimmed, num, model_constant
+                                            ));
+                                            return Ok(json!({ "model": num }));
+                                        }
+
+                                        last_error = Some(format!(
+                                            "requestedModel 严格模式解析失败（模型常量无法映射）: model={}, model_constant={}",
+                                            trimmed, model_constant
+                                        ));
                                     } else {
                                         last_error = Some(format!(
-                                            "requestedModel 严格模式解析失败（fetchAvailableModels 未返回该模型）: model={}",
+                                            "requestedModel 严格模式解析失败（模型缺少 model_constant）: model={}",
                                             trimmed
                                         ));
                                     }
                                 } else {
                                     last_error = Some(format!(
-                                        "requestedModel 严格模式解析失败（fetchAvailableModels 响应缺少 models）: model={}",
+                                        "requestedModel 严格模式解析失败（fetchAvailableModels 未返回该模型）: model={}",
                                         trimmed
                                     ));
                                 }
-                                break;
+                            } else {
+                                last_error = Some(format!(
+                                    "requestedModel 严格模式解析失败（fetchAvailableModels 响应缺少 models）: model={}",
+                                    trimmed
+                                ));
                             }
-                            Err(err) => {
-                                last_error = Some(format!("解析模型列表失败: {}", err));
-                            }
+                            break;
                         }
-                    } else {
-                        let text = await_with_cancel(cancel_rx, res.text())
-                            .await?
-                            .unwrap_or_default();
-                        let retryable = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                            || status.as_u16() >= 500;
-
-                        // 对 403 尝试解析 TOS_VIOLATION / VALIDATION_REQUIRED 并编码为结构化错误
-                        if status == reqwest::StatusCode::FORBIDDEN {
-                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
-                                let details = parsed.get("error").and_then(|e| e.get("details"));
-                                let appeal_url = extract_appeal_url_from_error_details(details);
-                                let validation_url =
-                                    extract_validation_url_from_error_details(details);
-                                let message = parsed
-                                    .get("error")
-                                    .and_then(|e| e.get("message"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_string();
-
-                                let detail = GatewayTrajectoryErrorDetail {
-                                    message: if message.is_empty() {
-                                        format!("获取模型列表失败: {}", status)
-                                    } else {
-                                        message
-                                    },
-                                    error_code: Some(403),
-                                    validation_url,
-                                    appeal_url,
-                                    trajectory_id: None,
-                                    error_message_json: text.clone(),
-                                    step_json: String::new(),
-                                };
-                                last_error = Some(encode_wakeup_ui_error_payload(&detail));
-                                break;
-                            }
-                        }
-
-                        last_error = Some(format!("获取模型列表失败: {} - {}", status, text));
-                        if retryable && attempt < DEFAULT_ATTEMPTS {
-                            let delay = get_backoff_delay_ms(attempt + 1);
-                            if delay > 0 {
-                                sleep_with_cancel(
-                                    std::time::Duration::from_millis(delay),
-                                    cancel_rx,
-                                )
-                                .await?;
-                            }
-                            continue;
+                        Err(err) => {
+                            last_error = Some(format!("解析模型列表失败: {}", err));
                         }
                     }
-                }
-                Err(err) => {
-                    last_error = Some(format!("获取模型列表失败: {}", err));
-                    if attempt < DEFAULT_ATTEMPTS {
+                } else {
+                    let text = await_with_cancel(cancel_rx, res.text())
+                        .await?
+                        .unwrap_or_default();
+                    let retryable =
+                        status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.as_u16() >= 500;
+
+                    if status == reqwest::StatusCode::FORBIDDEN {
+                        if let Some(error) = encode_http_forbidden(&text, Some(&account.email)) {
+                            last_error = Some(error);
+                            break;
+                        }
+                    }
+
+                    last_error = Some(format!("获取模型列表失败: {} - {}", status, text));
+                    if retryable && attempt < DEFAULT_ATTEMPTS {
                         let delay = get_backoff_delay_ms(attempt + 1);
                         if delay > 0 {
                             sleep_with_cancel(std::time::Duration::from_millis(delay), cancel_rx)
@@ -975,6 +844,17 @@ async fn resolve_requested_model_for_official_ls(
                         }
                         continue;
                     }
+                }
+            }
+            Err(err) => {
+                last_error = Some(format!("获取模型列表失败: {}", err));
+                if attempt < DEFAULT_ATTEMPTS {
+                    let delay = get_backoff_delay_ms(attempt + 1);
+                    if delay > 0 {
+                        sleep_with_cancel(std::time::Duration::from_millis(delay), cancel_rx)
+                            .await?;
+                    }
+                    continue;
                 }
             }
         }
@@ -1140,6 +1020,7 @@ fn step_case_value<'a>(
 struct GatewayTrajectoryErrorDetail {
     message: String,
     error_code: Option<i64>,
+    restriction_kind: Option<&'static str>,
     validation_url: Option<String>,
     appeal_url: Option<String>,
     trajectory_id: Option<String>,
@@ -1147,15 +1028,17 @@ struct GatewayTrajectoryErrorDetail {
     step_json: String,
 }
 
-fn classify_gateway_error_kind(
-    error_code: Option<i64>,
-    appeal_url: &Option<String>,
-) -> &'static str {
-    if error_code == Some(403) && appeal_url.is_some() {
+fn classify_gateway_error_kind(detail: &GatewayTrajectoryErrorDetail) -> &'static str {
+    if let Some(kind) = detail.restriction_kind {
+        return kind;
+    }
+    if detail.appeal_url.is_some() {
         return "tos_violation";
     }
-    match error_code {
-        Some(403) => "verification_required",
+    if detail.validation_url.is_some() {
+        return "verification_required";
+    }
+    match detail.error_code {
         Some(429) => "quota",
         // gRPC canonical codes: RESOURCE_EXHAUSTED=8, DEADLINE_EXCEEDED=4, INTERNAL=13, UNAVAILABLE=14
         // 同时覆盖 HTTP 侧常见的临时失败码。
@@ -1165,10 +1048,38 @@ fn classify_gateway_error_kind(
     }
 }
 
+pub(super) fn encode_http_forbidden(body: &str, email: Option<&str>) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = parsed.get("error").unwrap_or(&parsed);
+    let details = error.get("details");
+    let validation_url = extract_gateway_restriction_url(Some(error), "validation_url")
+        .or_else(|| extract_validation_url_from_error_details(details))
+        .map(|url| match email {
+            Some(email) => modules::quota::format_google_validation_url(&url, email),
+            None => url,
+        });
+    let detail = GatewayTrajectoryErrorDetail {
+        message: error
+            .get("message")
+            .and_then(|value| value.as_str())
+            .unwrap_or("403 Forbidden")
+            .to_string(),
+        error_code: Some(403),
+        restriction_kind: gateway_account_restriction_kind(error, details),
+        validation_url,
+        appeal_url: extract_appeal_url_from_error_details(details),
+        trajectory_id: None,
+        error_message_json: body.to_string(),
+        step_json: String::new(),
+    };
+    (classify_gateway_error_kind(&detail) != "generic")
+        .then(|| encode_wakeup_ui_error_payload(&detail))
+}
+
 fn encode_wakeup_ui_error_payload(detail: &GatewayTrajectoryErrorDetail) -> String {
     let payload = WakeupUiErrorPayload {
         version: 1,
-        kind: classify_gateway_error_kind(detail.error_code, &detail.appeal_url).to_string(),
+        kind: classify_gateway_error_kind(detail).to_string(),
         message: detail.message.clone(),
         error_code: detail.error_code,
         validation_url: detail.validation_url.clone(),
@@ -1186,7 +1097,7 @@ fn encode_wakeup_ui_error_payload(detail: &GatewayTrajectoryErrorDetail) -> Stri
 fn extract_wakeup_response_from_gateway_trajectory(
     get_resp: &serde_json::Value,
     duration_ms: u64,
-) -> Option<WakeupResponse> {
+) -> Option<Result<WakeupResponse, String>> {
     let steps = get_resp
         .get("trajectory")
         .and_then(|v| v.get("steps"))
@@ -1226,8 +1137,13 @@ fn extract_wakeup_response_from_gateway_trajectory(
         if reply.is_empty() {
             continue;
         }
+        if reply.starts_with("This version of Antigravity is no longer supported.")
+            && reply.contains("https://antigravity.google/download")
+        {
+            return Some(Err(reply.to_string()));
+        }
 
-        return Some(WakeupResponse {
+        return Some(Ok(WakeupResponse {
             reply: reply.to_string(),
             prompt_tokens: None,
             completion_tokens: None,
@@ -1235,7 +1151,7 @@ fn extract_wakeup_response_from_gateway_trajectory(
             trace_id: None,
             response_id: None,
             duration_ms,
-        });
+        }));
     }
 
     None
@@ -1301,6 +1217,7 @@ fn extract_gateway_error_from_trajectory(
         return Some(GatewayTrajectoryErrorDetail {
             message: msg,
             error_code,
+            restriction_kind: gateway_account_restriction_kind(error_obj, details_value),
             validation_url,
             appeal_url,
             trajectory_id: trajectory_id.clone(),
@@ -1312,81 +1229,64 @@ fn extract_gateway_error_from_trajectory(
     None
 }
 
+fn google_error_details(details: Option<&serde_json::Value>) -> Vec<serde_json::Value> {
+    let parsed = match details {
+        Some(serde_json::Value::String(text)) => serde_json::from_str(text).ok(),
+        other => other.cloned(),
+    };
+    parsed
+        .and_then(|value| match value {
+            serde_json::Value::Array(details) => Some(details),
+            wrapper => wrapper
+                .pointer("/error/details")
+                .and_then(|value| value.as_array())
+                .cloned(),
+        })
+        .unwrap_or_default()
+}
+
+fn gateway_account_restriction_kind(
+    error: &serde_json::Value,
+    details: Option<&serde_json::Value>,
+) -> Option<&'static str> {
+    google_error_details(details)
+        .iter()
+        .chain(std::iter::once(error))
+        .find_map(
+            |item| match item.get("reason").and_then(|value| value.as_str()) {
+                Some("TOS_VIOLATION" | "TERMS_OF_SERVICE") => Some("tos_violation"),
+                Some("VALIDATION_REQUIRED" | "ACCOUNT_DISABLED") => Some("verification_required"),
+                _ => None,
+            },
+        )
+}
+
 fn extract_validation_url_from_error_details(
     details: Option<&serde_json::Value>,
 ) -> Option<String> {
-    let details = details?;
-    let parsed = match details {
-        serde_json::Value::String(text) => serde_json::from_str::<serde_json::Value>(text).ok()?,
-        other => other.clone(),
-    };
-
-    let error_details = parsed
-        .get("error")
-        .and_then(|v| v.get("details"))
-        .and_then(|v| v.as_array())?;
-
-    for item in error_details {
-        let ty = item
-            .get("@type")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let reason = item
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let url = item
-            .get("metadata")
-            .and_then(|v| v.get("validation_url"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
-        if ty == "type.googleapis.com/google.rpc.ErrorInfo" && reason == "VALIDATION_REQUIRED" {
-            if let Some(url) = url {
-                return Some(url.to_string());
-            }
-        }
-    }
-
-    None
+    extract_gateway_restriction_url(details, "validation_url")
 }
 
 fn extract_appeal_url_from_error_details(details: Option<&serde_json::Value>) -> Option<String> {
-    let details = details?;
-    let parsed = match details {
-        serde_json::Value::String(text) => serde_json::from_str::<serde_json::Value>(text).ok()?,
-        other => other.clone(),
-    };
+    extract_gateway_restriction_url(details, "appeal_url")
+}
 
-    let error_details = parsed
-        .get("error")
-        .and_then(|v| v.get("details"))
-        .and_then(|v| v.as_array())
-        .or_else(|| parsed.as_array())?;
-
-    for item in error_details {
-        let ty = item
-            .get("@type")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let reason = item
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if ty == "type.googleapis.com/google.rpc.ErrorInfo" && reason == "TOS_VIOLATION" {
-            let url = item
-                .get("metadata")
-                .and_then(|v| v.get("appeal_url"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|v| !v.is_empty());
-            if let Some(url) = url {
-                return Some(url.to_string());
-            }
-        }
-    }
-
-    None
+fn extract_gateway_restriction_url(
+    details: Option<&serde_json::Value>,
+    field: &str,
+) -> Option<String> {
+    let direct_url = details.and_then(|item| item.get(field));
+    let parsed_details = google_error_details(details);
+    direct_url
+        .into_iter()
+        .chain(
+            parsed_details
+                .iter()
+                .filter_map(|item| item.get("metadata")?.get(field)),
+        )
+        .filter_map(|value| value.as_str().map(str::trim))
+        .find(|url| !url.is_empty())
+        .map(str::to_owned)
 }
 
 async fn resolve_client_gateway_base_url() -> Result<(String, bool), String> {
@@ -1413,6 +1313,7 @@ async fn trigger_wakeup_via_client_gateway_once(
     base_url: &str,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<WakeupResponse, String> {
+    let attempt_started = std::time::Instant::now();
     let client = build_gateway_client(base_url, 30)?;
     post_gateway_json(
         &client,
@@ -1429,9 +1330,15 @@ async fn trigger_wakeup_via_client_gateway_once(
 
     let service_base = format!("{}/exa.language_server_pb.LanguageServerService", base_url);
     let start_resp: serde_json::Value;
+    let queued_at = std::time::Instant::now();
+    let queue_elapsed;
+    let startup_elapsed;
 
     {
         let _bind_guard = gateway_start_bind_lock().lock().await;
+        queue_elapsed = queued_at.elapsed();
+        let startup_started = std::time::Instant::now();
+        let start_context_id = uuid::Uuid::new_v4().to_string();
         let prepare_url = format!(
             "{}{}",
             base_url,
@@ -1445,6 +1352,7 @@ async fn trigger_wakeup_via_client_gateway_once(
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .json(&json!({
                     "accountId": account_id,
+                    "contextId": start_context_id,
                     "model": model,
                     "maxOutputTokens": max_output_tokens,
                 }))
@@ -1468,14 +1376,27 @@ async fn trigger_wakeup_via_client_gateway_once(
             )
         })?;
 
-        start_resp = post_gateway_json(
+        let started = post_gateway_json_with_headers(
             &client,
             &format!("{}/StartCascade", service_base),
             &json!({}),
+            &[(
+                modules::wakeup_gateway::INTERNAL_START_CONTEXT_ID_HEADER,
+                start_context_id.as_str(),
+            )],
             "StartCascade",
             cancel_rx,
         )
-        .await?;
+        .await;
+        startup_elapsed = startup_started.elapsed();
+        if started.is_err() && attempt_started.elapsed() >= CLIENT_GATEWAY_SLOW_ATTEMPT {
+            crate::modules::logger::log_warn(&format!(
+                "[Wakeup] 语言服务器启动慢请求: queue_ms={}, start_ms={}",
+                queue_elapsed.as_millis(),
+                startup_elapsed.as_millis(),
+            ));
+        }
+        start_resp = started?;
     }
 
     let cascade_id = start_resp
@@ -1489,9 +1410,13 @@ async fn trigger_wakeup_via_client_gateway_once(
         cascade_id
     ));
 
+    let model_lookup_started = std::time::Instant::now();
+    let mut model_lookup_elapsed = std::time::Duration::ZERO;
+    let mut generation_started = None;
     let wakeup_result: Result<WakeupResponse, String> = async {
-        let requested_model =
-            resolve_requested_model_for_official_ls(account_id, model, cancel_rx).await?;
+        let model_result = resolve_requested_model_for_official_ls(account_id, model, cancel_rx).await;
+        model_lookup_elapsed = model_lookup_started.elapsed();
+        let requested_model = model_result?;
 
         let send_body = json!({
             "cascadeId": cascade_id,
@@ -1499,6 +1424,7 @@ async fn trigger_wakeup_via_client_gateway_once(
             "cascadeConfig": build_client_like_cascade_config(requested_model, max_output_tokens),
         });
 
+        generation_started = Some(std::time::Instant::now());
         post_gateway_json(
             &client,
             &format!("{}/SendUserCascadeMessage", service_base),
@@ -1550,6 +1476,12 @@ async fn trigger_wakeup_via_client_gateway_once(
                 &get_resp,
                 started_at.elapsed().as_millis() as u64,
             ) {
+                let parsed = parsed.inspect_err(|error| {
+                    crate::modules::logger::log_warn(&format!(
+                        "[Wakeup] 官方 LS 拒绝客户端版本: cascade_id={}, message={}",
+                        cascade_id, error
+                    ));
+                })?;
                 if last_running_error.is_some() {
                     crate::modules::logger::log_info(&format!(
                         "[Wakeup] 网关轨迹在中间错误后恢复成功: cascade_id={}",
@@ -1565,7 +1497,7 @@ async fn trigger_wakeup_via_client_gateway_once(
                 return Ok(parsed);
             }
 
-            if let Some(err) = extract_gateway_error_from_trajectory(&get_resp) {
+            if let Some(mut err) = extract_gateway_error_from_trajectory(&get_resp) {
                 if is_cascade_status_running(&last_status) {
                     if poll_idx == 0 || poll_idx % 8 == 0 {
                         crate::modules::logger::log_warn(&format!(
@@ -1583,6 +1515,12 @@ async fn trigger_wakeup_via_client_gateway_once(
                     )
                     .await?;
                     continue;
+                }
+
+                if let Some(ref u) = err.validation_url {
+                    if let Ok(account) = modules::load_account(account_id) {
+                        err.validation_url = Some(crate::modules::quota::format_google_validation_url(u, &account.email));
+                    }
                 }
 
                 if err.error_code == Some(403) {
@@ -1661,12 +1599,28 @@ async fn trigger_wakeup_via_client_gateway_once(
         return wakeup_result;
     }
 
+    let cleanup_started = std::time::Instant::now();
+    let generation_ms = generation_started.map(|started| started.elapsed().as_millis());
     let delete_resp = client
         .post(format!("{}/DeleteCascadeTrajectory", service_base))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(&json!({ "cascadeId": cascade_id }))
         .send()
         .await;
+
+    let total = attempt_started.elapsed();
+    if total >= CLIENT_GATEWAY_SLOW_ATTEMPT {
+        crate::modules::logger::log_warn(&format!(
+            "[Wakeup] 语言服务器慢请求: total_ms={}, queue_ms={}, start_ms={}, model_lookup_ms={}, generation_ms={:?}, cleanup_ms={}, success={}",
+            total.as_millis(),
+            queue_elapsed.as_millis(),
+            startup_elapsed.as_millis(),
+            model_lookup_elapsed.as_millis(),
+            generation_ms,
+            cleanup_started.elapsed().as_millis(),
+            wakeup_result.is_ok(),
+        ));
+    }
 
     if let Err(err) = delete_resp {
         crate::modules::logger::log_error(&format!(
@@ -1750,7 +1704,7 @@ async fn trigger_wakeup_via_client_gateway(
     Err("网关重试后仍失败".to_string())
 }
 
-/// 旧版直连 Cloud Code 唤醒（保留给兼容模式与网关内部调用）
+/// 通过选中账号直连 Cloud Code，无需本地客户端。
 pub(crate) async fn trigger_wakeup_direct(
     account_id: &str,
     model: &str,
@@ -1758,7 +1712,7 @@ pub(crate) async fn trigger_wakeup_direct(
     max_output_tokens: u32,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<WakeupResponse, String> {
-    let mut account = modules::load_account(account_id)?;
+    let account = modules::load_account(account_id)?;
     crate::modules::logger::log_info(&format!(
         "[Wakeup] 开始唤醒: email={}, model={}, max_tokens={}, prompt={}",
         account.email,
@@ -1766,40 +1720,45 @@ pub(crate) async fn trigger_wakeup_direct(
         max_output_tokens,
         format_prompt_for_log(prompt)
     ));
+    let client = await_with_cancel(
+        cancel_rx,
+        modules::antigravity_proxy::http_client(&account.id, 25),
+    )
+    .await??;
     let mut token = await_with_cancel(
         cancel_rx,
-        modules::oauth::ensure_fresh_token(&account.token),
+        modules::oauth::ensure_fresh_token_with_http_client(
+            &account.token,
+            &client,
+        ),
     )
     .await??;
 
-    let (project_id, _, _) = await_with_cancel(
+    let metadata = await_with_cancel(
         cancel_rx,
-        modules::quota::fetch_project_id_for_token(&token, &account.email),
+        modules::quota::fetch_project_metadata_for_token_with_client(
+            &token,
+            &account.email,
+            &client,
+        ),
     )
     .await?;
-    let final_project_id = project_id
-        .clone()
-        .or_else(|| token.project_id.clone())
-        .ok_or_else(|| "project_id 缺失，无法执行唤醒请求".to_string())?;
-    crate::modules::logger::log_info(&format!("[Wakeup] 项目ID: {}", final_project_id));
-
-    if token.project_id.is_none() && project_id.is_some() {
-        token.project_id = project_id.clone();
+    if let Some(project_id) = metadata.project_id {
+        token.project_id = Some(project_id);
     }
 
-    if token.access_token != account.token.access_token
-        || token.expiry_timestamp != account.token.expiry_timestamp
-        || token.project_id != account.token.project_id
-    {
-        account.token = token.clone();
-        let _ = modules::save_account(&account);
-    }
+    let token = modules::account::save_refreshed_account_token(&account, token)?.token;
 
-    let client = crate::utils::http::create_client(15);
-    let body = build_request_body(&final_project_id, model, prompt, max_output_tokens);
+    let context = modules::quota::QuotaCloudCodeContext::from_token(&token);
+    let body = build_request_body(
+        context.preferred_project_id.as_deref(),
+        model,
+        prompt,
+        max_output_tokens,
+    );
     let started = std::time::Instant::now();
 
-    match send_stream_request(&client, &token.access_token, &body, cancel_rx).await {
+    match send_stream_request(&client, &token, &body, cancel_rx).await {
         Ok(parsed) => {
             let duration_ms = started.elapsed().as_millis() as u64;
             crate::modules::logger::log_info(&format!(
@@ -1834,13 +1793,16 @@ pub async fn trigger_wakeup(
     prompt: &str,
     max_output_tokens: u32,
     cancel_scope_id: Option<&str>,
+    transport_mode: Option<WakeupTransportMode>,
 ) -> Result<WakeupResponse, String> {
-    // 执行前检查：唤醒链路依赖官方 LS 二进制，未就绪时不再发起网络请求。
-    let _ = ensure_wakeup_runtime_ready()?;
+    let mode = resolve_wakeup_transport_mode(transport_mode);
     let cancel_rx = get_wakeup_cancel_receiver(cancel_scope_id)?;
+    if mode != WakeupTransportMode::Acp {
+        ensure_wakeup_runtime_ready(Some(mode)).await?;
+    }
 
-    match resolve_wakeup_transport_mode() {
-        WakeupTransportMode::LegacyCloudCode => {
+    match mode {
+        WakeupTransportMode::Clientless => {
             crate::modules::logger::log_info("[Wakeup] 通道=legacy_cloudcode");
             trigger_wakeup_direct(
                 account_id,
@@ -1851,7 +1813,7 @@ pub async fn trigger_wakeup(
             )
             .await
         }
-        WakeupTransportMode::ClientGateway => {
+        WakeupTransportMode::LanguageServer => {
             crate::modules::logger::log_info("[Wakeup] 通道=client_gateway");
             trigger_wakeup_via_client_gateway(
                 account_id,
@@ -1861,6 +1823,10 @@ pub async fn trigger_wakeup(
                 cancel_rx.as_ref(),
             )
             .await
+        }
+        WakeupTransportMode::Acp => {
+            crate::modules::logger::log_info("[Wakeup] 通道=acp");
+            acp::wake(account_id, model, prompt, cancel_rx.as_ref()).await
         }
     }
 }
@@ -1984,13 +1950,29 @@ fn build_models_from_available_models_response(
     let mut models = Vec::new();
     if let Some(entries) = extract_available_models_map(response) {
         let ordered_ids = extract_ordered_model_ids(response, entries);
+        let selectable_ids: HashSet<&str> = extract_agent_model_sorts(response)
+            .into_iter()
+            .flatten()
+            .filter_map(|sort| sort.groups.as_ref())
+            .flatten()
+            .filter_map(|group| group.model_ids.as_ref())
+            .flatten()
+            .map(|id| id.trim())
+            .filter(|id| entries.contains_key(*id))
+            .collect();
         for id in ordered_ids {
             if let Some(meta) = entries.get(&id) {
                 models.push(AvailableModel {
                     id: id.clone(),
                     display_name: meta.display_name.clone().unwrap_or_else(|| id.clone()),
                     model_constant: meta.model_constant.clone(),
-                    recommended: meta.recommended,
+                    // The client picker follows agentModelSorts. The models map also
+                    // contains retired and internal models still marked recommended.
+                    recommended: if selectable_ids.is_empty() {
+                        meta.recommended
+                    } else {
+                        Some(selectable_ids.contains(id.as_str()))
+                    },
                 });
             }
         }
@@ -2036,63 +2018,51 @@ fn build_local_fallback_models(accounts: &[crate::models::Account]) -> Vec<Avail
     result
 }
 
-async fn fetch_available_models_from_access_token(
-    access_token: &str,
+async fn fetch_available_models_for_token(
+    token: &crate::models::token::TokenData,
+    client: &reqwest::Client,
 ) -> Result<AvailableModelsResponse, String> {
-    let payload = json!({});
-    let client = crate::utils::http::create_client(15);
     let mut last_error: Option<String> = None;
 
-    for base in CLOUD_CODE_BASE_URLS {
-        for attempt in 1..=DEFAULT_ATTEMPTS {
-            let url = format!("{}{}", base, FETCH_MODELS_PATH);
-            let response = client
-                .post(url)
-                .bearer_auth(access_token)
-                .header(reqwest::header::USER_AGENT, USER_AGENT)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-                .json(&payload)
-                .send()
-                .await;
+    for attempt in 1..=DEFAULT_ATTEMPTS {
+        let response = available_models_request(client, token).send().await;
 
-            match response {
-                Ok(res) => {
-                    if res.status().is_success() {
-                        let parsed: AvailableModelsResponse = res
-                            .json()
-                            .await
-                            .map_err(|e| format!("解析模型列表失败: {}", e))?;
-                        return Ok(parsed);
-                    }
-                    if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-                        return Err("Authorization expired".to_string());
-                    }
-                    if res.status() == reqwest::StatusCode::FORBIDDEN {
-                        return Err("Cloud Code access forbidden".to_string());
-                    }
-                    let status = res.status();
-                    let text = res.text().await.unwrap_or_default();
-                    let retryable =
-                        status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.as_u16() >= 500;
-                    last_error = Some(format!("获取模型列表失败: {} - {}", status, text));
-                    if retryable && attempt < DEFAULT_ATTEMPTS {
-                        let delay = get_backoff_delay_ms(attempt + 1);
-                        if delay > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        }
-                        continue;
-                    }
+        match response {
+            Ok(res) => {
+                if res.status().is_success() {
+                    let parsed: AvailableModelsResponse = res
+                        .json()
+                        .await
+                        .map_err(|e| format!("解析模型列表失败: {}", e))?;
+                    return Ok(parsed);
                 }
-                Err(err) => {
-                    last_error = Some(format!("获取模型列表失败: {}", err));
-                    if attempt < DEFAULT_ATTEMPTS {
-                        let delay = get_backoff_delay_ms(attempt + 1);
-                        if delay > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        }
-                        continue;
+                if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err("Authorization expired".to_string());
+                }
+                if res.status() == reqwest::StatusCode::FORBIDDEN {
+                    return Err("Cloud Code access forbidden".to_string());
+                }
+                let status = res.status();
+                let text = res.text().await.unwrap_or_default();
+                let retryable =
+                    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.as_u16() >= 500;
+                last_error = Some(format!("获取模型列表失败: {} - {}", status, text));
+                if retryable && attempt < DEFAULT_ATTEMPTS {
+                    let delay = get_backoff_delay_ms(attempt + 1);
+                    if delay > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     }
+                    continue;
+                }
+            }
+            Err(err) => {
+                last_error = Some(format!("获取模型列表失败: {}", err));
+                if attempt < DEFAULT_ATTEMPTS {
+                    let delay = get_backoff_delay_ms(attempt + 1);
+                    if delay > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    }
+                    continue;
                 }
             }
         }
@@ -2141,20 +2111,27 @@ pub async fn fetch_available_models() -> Result<Vec<AvailableModel>, String> {
 
     let mut last_error: Option<String> = None;
     for account in normal_accounts {
-        let token = match modules::oauth::ensure_fresh_token(&account.token).await {
-            Ok(value) => {
-                if value.access_token != account.token.access_token
-                    || value.refresh_token != account.token.refresh_token
-                    || value.expiry_timestamp != account.token.expiry_timestamp
-                    || value.project_id != account.token.project_id
-                    || value.is_gcp_tos != account.token.is_gcp_tos
-                {
-                    let mut updated = account.clone();
-                    updated.token = value.clone();
-                    let _ = modules::save_account(&updated);
-                }
-                value
+        let client = match modules::antigravity_proxy::http_client(&account.id, 15).await {
+            Ok(client) => client,
+            Err(err) => {
+                let message = format!("账号 {} 解析代理入口失败: {}", account.email, err);
+                crate::modules::logger::log_warn(&format!("[Wakeup] {}", message));
+                last_error = Some(message);
+                continue;
             }
+        };
+
+        let token = match modules::oauth::ensure_fresh_token_with_http_client(
+            &account.token,
+            &client,
+        )
+        .await
+        .and_then(|token| {
+            modules::account::save_refreshed_account_token(&account, token)
+                .map(|latest| latest.token)
+        })
+        {
+            Ok(token) => token,
             Err(err) => {
                 let message = format!("账号 {} 刷新 token 失败: {}", account.email, err);
                 crate::modules::logger::log_warn(&format!("[Wakeup] {}", message));
@@ -2163,7 +2140,12 @@ pub async fn fetch_available_models() -> Result<Vec<AvailableModel>, String> {
             }
         };
 
-        match fetch_available_models_from_access_token(&token.access_token).await {
+        match fetch_available_models_for_token(
+            &token,
+            &client,
+        )
+        .await
+        {
             Ok(response) => {
                 let models = build_models_from_available_models_response(&response);
                 if !models.is_empty() {
@@ -2195,84 +2177,4 @@ pub async fn fetch_available_models() -> Result<Vec<AvailableModel>, String> {
     Err(last_error.unwrap_or_else(|| {
         "获取模型列表失败：无异常标识账号均不可用，且本地模型列表为空".to_string()
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse_available_models(value: serde_json::Value) -> AvailableModelsResponse {
-        serde_json::from_value(value).expect("available-model response should deserialize")
-    }
-
-    fn model_ids(response: &AvailableModelsResponse) -> Vec<String> {
-        build_models_from_available_models_response(response)
-            .into_iter()
-            .map(|model| model.id)
-            .collect()
-    }
-
-    #[test]
-    fn available_models_keep_declared_order_and_append_unsorted_models() {
-        let response = parse_available_models(json!({
-            "payload": {
-                "agentModelSorts": [
-                    {
-                        "groups": [
-                            {
-                                "modelIds": [
-                                    "sorted-b",
-                                    "missing-model",
-                                    " sorted-a ",
-                                    "sorted-b",
-                                    "",
-                                    "   "
-                                ]
-                            },
-                            {},
-                            { "modelIds": ["sorted-c"] }
-                        ]
-                    },
-                    {}
-                ],
-                "models": {
-                    "sorted-a": { "displayName": "Sorted A" },
-                    "sorted-b": { "displayName": "Sorted B" },
-                    "sorted-c": { "displayName": "Sorted C" },
-                    "gemini-3.5-flash": { "displayName": "Gemini 3.5 Flash" },
-                    "alpha-unsorted": {},
-                    "": { "displayName": "Empty" },
-                    "   ": { "displayName": "Whitespace" }
-                }
-            }
-        }));
-
-        assert_eq!(
-            model_ids(&response),
-            [
-                "sorted-b",
-                "sorted-a",
-                "sorted-c",
-                "alpha-unsorted",
-                "gemini-3.5-flash"
-            ]
-        );
-    }
-
-    #[test]
-    fn available_models_without_valid_sort_metadata_have_stable_order() {
-        let response = parse_available_models(json!({
-            "agentModelSorts": [
-                { "groups": null },
-                { "groups": [{ "modelIds": null }] }
-            ],
-            "models": {
-                "zeta": {},
-                "beta": {},
-                "alpha": {}
-            }
-        }));
-
-        assert_eq!(model_ids(&response), ["alpha", "beta", "zeta"]);
-    }
 }

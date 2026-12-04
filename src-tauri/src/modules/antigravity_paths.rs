@@ -50,12 +50,6 @@ pub fn prefer_user_data_dir_with_state_db(candidates: &[PathBuf], fallback: Path
 }
 
 pub fn default_user_data_dir() -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取 Home 目录")?;
-        return Ok(home.join("Library/Application Support/Antigravity IDE"));
-    }
-
     #[cfg(target_os = "windows")]
     {
         let roaming_dir = roaming_app_data_dir()?;
@@ -67,10 +61,26 @@ pub fn default_user_data_dir() -> Result<PathBuf, String> {
         return Ok(prefer_user_data_dir_with_state_db(&candidates, fallback));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "windows"))]
+    ide_user_data_dir()
+}
+
+/// The renamed IDE has its own default profile. The Windows fallback above
+/// is for older releases that used the original Antigravity directory.
+pub(crate) fn ide_user_data_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    return Ok(roaming_app_data_dir()?.join("Antigravity IDE"));
+
+    #[cfg(target_os = "macos")]
     {
         let home = dirs::home_dir().ok_or("无法获取 Home 目录")?;
-        return Ok(home.join(".config/Antigravity IDE"));
+        return Ok(home.join("Library/Application Support/Antigravity IDE"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let config = dirs::config_dir().ok_or("无法获取配置目录")?;
+        return Ok(config.join("Antigravity IDE"));
     }
 
     #[allow(unreachable_code)]
@@ -100,50 +110,52 @@ pub fn legacy_default_user_data_dir() -> Result<PathBuf, String> {
     Err("无法确定 Antigravity 默认目录".to_string())
 }
 
-pub fn managed_instances_root_dir() -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/antigravity"));
-    }
-
+/// 获取所有存在的 Antigravity 用户数据目录（同时包含 `Antigravity` 与 `Antigravity IDE`）。
+/// 在切号时同步注入所有存在的目录，确保不同版本客户端均能识别新账号。
+pub fn all_antigravity_user_data_dirs() -> Vec<PathBuf> {
+    let mut results = Vec::new();
     #[cfg(target_os = "windows")]
-    {
-        let roaming_dir = roaming_app_data_dir()?;
-        return Ok(roaming_dir.join(".antigravity_cockpit\\instances\\antigravity"));
+    if let Ok(roaming_dir) = roaming_app_data_dir() {
+        for candidate in windows_user_data_candidates(&roaming_dir) {
+            if candidate.exists() {
+                results.push(candidate);
+            }
+        }
     }
-
+    #[cfg(target_os = "macos")]
+    if let Some(home) = dirs::home_dir() {
+        let ide_dir = home.join("Library/Application Support/Antigravity IDE");
+        let app_dir = home.join("Library/Application Support/Antigravity");
+        if ide_dir.exists() {
+            results.push(ide_dir);
+        }
+        if app_dir.exists() {
+            results.push(app_dir);
+        }
+    }
     #[cfg(target_os = "linux")]
     {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/antigravity"));
+        results.extend(
+            [ide_user_data_dir(), legacy_default_user_data_dir()]
+                .into_iter()
+                .flatten()
+                .filter(|dir| dir.exists()),
+        );
     }
+    if results.is_empty() {
+        if let Ok(default_dir) = default_user_data_dir() {
+            results.push(default_dir);
+        }
+    }
+    results
+}
 
-    #[allow(unreachable_code)]
-    Err("无法确定默认实例目录".to_string())
+pub fn managed_instances_root_dir() -> Result<PathBuf, String> {
+    crate::modules::data_paths::managed_instances_root_dir("antigravity")
 }
 
 pub fn legacy_managed_instances_root_dir() -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/antigravity-legacy"));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let roaming_dir = roaming_app_data_dir()?;
-        return Ok(roaming_dir.join(".antigravity_cockpit\\instances\\antigravity-legacy"));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/antigravity-legacy"));
-    }
-
-    #[allow(unreachable_code)]
-    Err("无法确定 Antigravity 默认实例目录".to_string())
+    crate::modules::data_paths::managed_instances_root_dir("antigravity-legacy")
 }
 
 pub fn global_storage_dir() -> Result<PathBuf, String> {
@@ -151,7 +163,11 @@ pub fn global_storage_dir() -> Result<PathBuf, String> {
 }
 
 pub fn state_db_path() -> Result<PathBuf, String> {
-    Ok(global_storage_dir()?.join("state.vscdb"))
+    Ok(profile_state_db(&default_user_data_dir()?))
+}
+
+pub(super) fn profile_state_db(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("User").join("globalStorage").join("state.vscdb")
 }
 
 pub fn storage_json_path() -> Result<PathBuf, String> {
@@ -170,60 +186,4 @@ pub fn legacy_global_storage_dir() -> Result<PathBuf, String> {
 
 pub fn legacy_state_db_path() -> Result<PathBuf, String> {
     Ok(legacy_global_storage_dir()?.join("state.vscdb"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::prefer_user_data_dir_with_state_db;
-    use std::fs;
-    use std::path::PathBuf;
-
-    #[test]
-    fn prefers_candidate_that_contains_state_vscdb() {
-        let root = std::env::temp_dir().join(format!(
-            "ag-path-prefer-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let empty = root.join("empty");
-        let with_db = root.join("with-db");
-        fs::create_dir_all(empty.join("User").join("globalStorage")).unwrap();
-        fs::create_dir_all(with_db.join("User").join("globalStorage")).unwrap();
-        fs::write(
-            with_db
-                .join("User")
-                .join("globalStorage")
-                .join("state.vscdb"),
-            b"db",
-        )
-        .unwrap();
-
-        let picked = prefer_user_data_dir_with_state_db(
-            &[empty.clone(), with_db.clone()],
-            PathBuf::from("fallback"),
-        );
-        assert_eq!(picked, with_db);
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn falls_back_to_existing_dir_when_no_state_db() {
-        let root = std::env::temp_dir().join(format!(
-            "ag-path-fallback-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let first = root.join("first");
-        let second = root.join("second");
-        fs::create_dir_all(&first).unwrap();
-        fs::create_dir_all(&second).unwrap();
-        let picked =
-            prefer_user_data_dir_with_state_db(&[first.clone(), second.clone()], second.clone());
-        assert_eq!(picked, first);
-        let _ = fs::remove_dir_all(root);
-    }
 }

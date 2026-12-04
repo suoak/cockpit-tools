@@ -27,7 +27,7 @@
 use base64::Engine;
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::Duration;
 
 use crate::modules::logger;
@@ -36,7 +36,6 @@ use crate::utils::protobuf::{encode_string_field, read_varint, skip_field};
 // ========== 端点 ==========
 
 const PASSWORD_LOGIN_URL: &str = "https://windsurf.com/_devin-auth/password/login";
-const CONNECTIONS_URL: &str = "https://windsurf.com/_devin-auth/connections";
 const POST_AUTH_URL: &str =
     "https://windsurf.com/_backend/exa.seat_management_pb.SeatManagementService/WindsurfPostAuth";
 const GET_OTT_URL: &str =
@@ -104,11 +103,163 @@ fn proto_get_first_string(data: &[u8], target_field: u32) -> Option<String> {
 // ========== HTTP client ==========
 
 fn build_client() -> Result<Client, String> {
-    Client::builder()
+    crate::utils::http::platform_client_builder("windsurf")?
         .user_agent(UA)
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("构建 HTTP client 失败: {}", e))
+}
+
+fn desktop_client() -> Result<Client, String> {
+    crate::utils::http::platform_client_builder("windsurf")
+        .and_then(|builder| {
+            builder
+                .user_agent(UA)
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .map_err(|error| {
+            logger::log_warn(&format!("[Devin Desktop] HTTP client: {error}"));
+            "devin_desktop_request_failed".to_owned()
+        })
+}
+
+async fn desktop_rpc(
+    client: &Client,
+    api_server_url: &str,
+    method: &str,
+    body: Value,
+    session_token: Option<&str>,
+) -> Result<Value, String> {
+    let mut request = client
+        .post(format!(
+            "{api_server_url}/exa.seat_management_pb.SeatManagementService/{method}"
+        ))
+        .header("Connect-Protocol-Version", "1")
+        .json(&body);
+    if let Some(token) = session_token {
+        request = request.header("X-Auth-Token", token);
+    }
+    let response = request.send().await.map_err(|error| {
+        logger::log_warn(&format!("[Devin Desktop] {method}: {error}"));
+        "devin_desktop_request_failed".to_owned()
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        logger::log_warn(&format!("[Devin Desktop] {method}: HTTP {status}"));
+        return Err(
+            if method == "ExchangeDevinCode" && matches!(status.as_u16(), 400 | 401 | 403) {
+                "devin_desktop_code_rejected".to_owned()
+            } else {
+                "devin_desktop_request_failed".to_owned()
+            },
+        );
+    }
+    response.json::<Value>().await.map_err(|error| {
+        logger::log_warn(&format!("[Devin Desktop] {method} response: {error}"));
+        "devin_desktop_invalid_response".to_owned()
+    })
+}
+
+pub(super) struct DevinDesktopAuthorization {
+    pub session_token: String,
+    pub identity: Value,
+    pub account_id: Option<String>,
+    pub org_id: Option<String>,
+}
+
+async fn exchange_desktop_code_at(
+    client: &Client,
+    api_server_url: &str,
+    code: &str,
+) -> Result<DevinDesktopAuthorization, String> {
+    let code = code.trim();
+    if code.is_empty() {
+        return Err("devin_desktop_code_rejected".to_owned());
+    }
+    let exchange = desktop_rpc(
+        client,
+        api_server_url,
+        "ExchangeDevinCode",
+        json!({ "code": code }),
+        None,
+    )
+    .await?;
+    let session_token = exchange
+        .get("sessionToken")
+        .or_else(|| exchange.get("session_token"))
+        .and_then(Value::as_str)
+        .filter(|token| token.starts_with("devin-session-token$"))
+        .ok_or_else(|| "devin_desktop_invalid_response".to_owned())?;
+    let identity = desktop_rpc(
+        client,
+        api_server_url,
+        "GetCurrentUserName",
+        json!({}),
+        Some(session_token),
+    )
+    .await?;
+    if !identity["name"]
+        .as_str()
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        return Err("devin_desktop_invalid_response".to_owned());
+    }
+    let response_id = |json_key: &str, proto_key: &str| {
+        exchange
+            .get(json_key)
+            .or_else(|| exchange.get(proto_key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(DevinDesktopAuthorization {
+        session_token: session_token.to_owned(),
+        identity,
+        account_id: response_id("accountId", "account_id"),
+        org_id: response_id("primaryOrgId", "primary_org_id"),
+    })
+}
+
+pub(super) async fn exchange_desktop_code(code: &str) -> Result<DevinDesktopAuthorization, String> {
+    exchange_desktop_code_at(
+        &desktop_client()?,
+        super::windsurf_oauth::WINDSURF_DEFAULT_API_SERVER_URL,
+        code,
+    )
+    .await
+}
+
+pub(super) async fn fetch_desktop_session_status(
+    session_token: &str,
+    body: Value,
+) -> Result<Value, String> {
+    let result = async {
+        let status = desktop_rpc(
+            &desktop_client()?,
+            super::windsurf_oauth::WINDSURF_DEFAULT_API_SERVER_URL,
+            "GetUserStatus",
+            body,
+            Some(session_token),
+        )
+        .await?;
+        if !status["userStatus"].is_object() && !status["planInfo"].is_object() {
+            return Err("devin_desktop_invalid_response".to_owned());
+        }
+        Ok(status)
+    }
+    .await;
+    result.map_err(|error| {
+        let language = super::config::get_user_config().language;
+        if error == "devin_desktop_invalid_response" {
+            super::i18n::translate(&language, "windsurf.devinAuth.invalidResponse", &[])
+        } else {
+            super::i18n::translate(&language, "windsurf.devinAuth.requestFailed", &[])
+        }
+    })
 }
 
 // ========== 1. 邮密登录: /_devin-auth/password/login ==========
@@ -548,11 +699,16 @@ pub async fn fetch_devin_user_status(ide_token: &str) -> Result<serde_json::Valu
         return Err("ide_token 不能为空".to_string());
     }
     let client = build_client()?;
+    let versions = tokio::task::spawn_blocking(|| {
+        crate::modules::client_version::detect_windsurf_version_metadata("Devin", None)
+    })
+    .await
+    .unwrap_or_default();
     let body = json!({
         "metadata": {
             "ide_name": "WINDSURF",
-            "ide_version": "1.0.0",
-            "extension_version": "1.0.0",
+            "ide_version": versions.ide_version.as_deref().unwrap_or("1.0.0"),
+            "extension_version": versions.extension_version.as_deref().unwrap_or("1.0.0"),
             "api_key": token,
         }
     });
@@ -581,64 +737,6 @@ pub async fn fetch_devin_user_status(ide_token: &str) -> Result<serde_json::Valu
             e,
             text.len()
         )
-    })
-}
-
-// ========== 辅助：查询邮箱可用 auth_method（诊断用） ==========
-
-#[derive(Debug, Deserialize)]
-struct ConnectionsAuthMethod {
-    method: Option<String>,
-    has_password: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ConnectionsResponse {
-    auth_method: Option<ConnectionsAuthMethod>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ConnectionsInfo {
-    pub method: String,
-    pub has_password: bool,
-}
-
-/// 调 /_devin-auth/connections 询问服务端：这个邮箱可用哪种 auth_method
-pub async fn query_connections(email: &str) -> Result<ConnectionsInfo, String> {
-    let email = email.trim();
-    if email.is_empty() {
-        return Err("邮箱不能为空".to_string());
-    }
-    let client = build_client()?;
-    let resp = client
-        .post(CONNECTIONS_URL)
-        .header("Content-Type", "application/json")
-        .header("Origin", "https://windsurf.com")
-        .header("Referer", "https://windsurf.com/account/login")
-        .json(&json!({"product": "windsurf", "email": email}))
-        .send()
-        .await
-        .map_err(|e| format!("查询 connections 失败: {}", e))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "connections HTTP {}: {}",
-            status.as_u16(),
-            truncate(&body, 200)
-        ));
-    }
-    let parsed: ConnectionsResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 connections 响应失败: {}", e))?;
-    let am = parsed.auth_method.unwrap_or(ConnectionsAuthMethod {
-        method: Some("email".to_string()),
-        has_password: Some(false),
-    });
-    Ok(ConnectionsInfo {
-        method: am.method.unwrap_or_else(|| "email".to_string()),
-        has_password: am.has_password.unwrap_or(false),
     })
 }
 

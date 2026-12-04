@@ -100,17 +100,18 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  flex: 1;
+  flex: 1 1 420px;
   min-width: 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 
 .accounts-page .toolbar-right {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
-  flex-wrap: nowrap;
+  justify-content: flex-end;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .accounts-page .search-box {
@@ -337,21 +338,51 @@
   padding: 6px 4px;
 }
 
-.accounts-page .tag-filter-clear {
+.accounts-page .tag-filter-actions {
   margin-top: 10px;
-  width: 100%;
-  border: none;
-  background: rgba(15, 23, 42, 0.06);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.accounts-page .tag-filter-action-btn,
+.accounts-page .tag-filter-clear {
+  flex: 1;
+  min-width: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: inherit;
+  border: 1px solid var(--border);
+  background: var(--bg-tertiary);
   color: var(--text-secondary);
   font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
   padding: 6px 8px;
   border-radius: 8px;
   cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
-.accounts-page .tag-filter-clear:hover {
-  background: rgba(15, 23, 42, 0.12);
+.accounts-page .tag-filter-action-btn:hover:not(:disabled),
+.accounts-page .tag-filter-clear:hover:not(:disabled) {
+  background: var(--bg-hover, var(--bg-secondary));
   color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--primary) 35%, var(--border));
+}
+
+.accounts-page .tag-filter-action-btn:disabled,
+.accounts-page .tag-filter-clear:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.accounts-page .tag-filter-panel > .tag-filter-clear {
+  margin-top: 10px;
+  width: 100%;
 }
 
 .accounts-page .tag-group-list {
@@ -504,7 +535,7 @@
   color: var(--text-primary);
 }
 
-.accounts-page .toolbar .btn {
+.accounts-page .toolbar:not(.account-overview-toolbar) .btn {
   min-height: 32px;
   padding: 0 10px;
   font-size: 12px;
@@ -516,7 +547,7 @@
   height: 14px;
 }
 
-.accounts-page .toolbar .btn.icon-only {
+.accounts-page .toolbar:not(.account-overview-toolbar) .btn.icon-only {
   width: 32px;
   padding: 0;
   justify-content: center;
@@ -536,6 +567,10 @@
   grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: 20px;
   padding-bottom: 48px;
+}
+
+.accounts-page .antigravity-grid-view .accounts-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
 }
 
 .accounts-page .accounts-grid .account-card {
@@ -665,6 +700,18 @@
   border-color: var(--plan-pro-border);
 }
 
+.accounts-page .tier-badge.plus {
+  background: var(--plan-plus-bg);
+  color: var(--plan-plus-color);
+  border-color: var(--plan-plus-border);
+}
+
+.accounts-page .tier-badge.trial {
+  background: var(--plan-trial-bg);
+  color: var(--plan-trial-color);
+  border-color: var(--plan-trial-border);
+}
+
 .accounts-page .tier-badge.pro-plus,
 .accounts-page .tier-badge.ultra {
   background: var(--plan-ultra-bg);
@@ -694,6 +741,13 @@
   background: var(--plan-free-bg);
   color: var(--plan-free-color);
   border-color: var(--plan-free-border);
+}
+
+/* GCP ToS shared-project account badge (aicode-consumers) */
+.accounts-page .tier-badge.gcp-tos {
+  background: var(--plan-team-bg);
+  color: var(--plan-team-color);
+  border-color: var(--plan-team-border);
 }
 
 .accounts-page .tier-badge.unknown {
@@ -852,6 +906,32 @@
 .accounts-page .card-footer {
   padding-top: 10px;
   border-top: 1px dashed rgba(15, 23, 42, 0.12);
+}
+
+.accounts-page .antigravity-card-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-light);
+}
+
+.accounts-page .antigravity-card-footer > .card-actions {
+  justify-self: end;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.accounts-page .antigravity-card-footer > .card-actions > .card-action-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  padding: 0;
+  font: inherit;
 }
 
 .accounts-page .card-date {
@@ -1044,6 +1124,25 @@
 [data-theme="dark"] .accounts-page .tag-group-row td {
   background: rgba(15, 23, 42, 0.7);
   border-bottom-color: rgba(148, 163, 184, 0.18);
+}
+
+[data-theme="dark"] .accounts-page .tag-filter-btn.active {
+  border-color: color-mix(in srgb, var(--primary) 45%, rgba(96, 165, 250, 0.35));
+  background: color-mix(in srgb, var(--primary) 22%, rgba(15, 23, 42, 0.85));
+  color: var(--text-primary);
+}
+
+[data-theme="dark"] .accounts-page .account-card.disabled {
+  background: rgba(15, 23, 42, 0.65);
+}
+
+[data-theme="dark"] .accounts-page .card-date {
+  background: rgba(148, 163, 184, 0.12);
+}
+
+[data-theme="dark"] .accounts-page .card-actions {
+  background: rgba(15, 23, 42, 0.78);
+  border-color: rgba(148, 163, 184, 0.2);
 }
 
 /* ============================================
@@ -1253,29 +1352,211 @@
   color: rgba(226, 232, 240, 0.9);
 }
 
-html[data-reduced-motion="true"] .accounts-page .toolbar,
-html[data-reduced-motion="true"] .accounts-page .accounts-grid .account-card,
-html[data-reduced-motion="true"] .accounts-page .card-quota-grid {
-  background: var(--bg-surface);
-  backdrop-filter: none;
-  box-shadow: none;
+/* ============================================
+   Account Group Tabs (Aurora Selection Toolbar)
+   ============================================ */
+
+.accounts-page .account-selection-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
 }
 
-html[data-reduced-motion="true"] .accounts-page .accounts-grid .account-card,
-html[data-reduced-motion="true"] .accounts-page .accounts-grid .account-card:hover:not(.current) {
-  transform: none;
+.accounts-page .account-selection-toolbar.has-middle {
+  flex-wrap: wrap;
+  gap: 12px;
 }
 
-html[data-reduced-motion="true"] .accounts-page .account-card.current,
-html[data-reduced-motion="true"] .accounts-page .account-card.current:hover {
-  box-shadow: 0 0 0 2px var(--primary-light);
+.account-selection-toolbar.has-middle .codex-overview-selection-left {
+  flex: 0 0 auto;
+  min-width: min-content;
 }
 
-html[data-reduced-motion="true"] .accounts-page .account-card.selected {
-  background: color-mix(in srgb, var(--bg-surface) 88%, var(--primary) 12%);
+.account-selection-toolbar-middle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 1 16rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
-html[data-reduced-motion="true"] .accounts-page .account-card.disabled {
-  filter: none;
-  background: color-mix(in srgb, var(--bg-surface) 92%, var(--danger) 8%);
+.account-selection-toolbar.has-middle .account-selection-toolbar-middle {
+  flex: 1 1 16rem;
+  max-width: 100%;
 }
+
+.account-selection-toolbar.has-middle .codex-overview-selection-actions {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+  justify-content: flex-end;
+}
+
+.account-group-tabs-container {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.account-group-tabs {
+  display: inline-flex;
+  align-items: center;
+  justify-content: safe center;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  gap: 4px;
+  padding: 3px;
+  background: color-mix(in srgb, var(--bg-tertiary, #f1f5f9) 80%, transparent);
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--border, #e2e8f0) 70%, transparent);
+  max-width: 100%;
+}
+
+.account-group-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 14px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary, #64748b);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.18s ease;
+  user-select: none;
+}
+
+.account-group-tab:hover {
+  color: var(--text-primary, #0f172a);
+  background: color-mix(in srgb, var(--bg-card, #ffffff) 65%, transparent);
+}
+
+.account-group-tab.active {
+  color: var(--primary);
+  background: var(--primary-light);
+  border-color: var(--primary);
+  font-weight: 600;
+}
+
+.account-group-tab-name {
+  min-width: 0;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-group-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--text-muted, #94a3b8) 18%, transparent);
+  color: var(--text-secondary, #64748b);
+  transition: all 0.18s ease;
+}
+
+.account-group-tab.active .account-group-tab-badge {
+  background: color-mix(in srgb, var(--primary, #2563eb) 16%, transparent);
+  color: var(--primary, #2563eb);
+}
+
+.account-group-tab-manage-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 13px;
+  appearance: none;
+  border: 1px dashed var(--border);
+  background: var(--bg-tertiary);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: all 0.18s ease;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
+.account-group-tab-manage-btn:hover {
+  color: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+  background: color-mix(in srgb, var(--primary, #2563eb) 10%, transparent);
+}
+
+.account-group-quick-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--primary, #2563eb) 30%, transparent);
+  background: color-mix(in srgb, var(--primary, #2563eb) 8%, transparent);
+  color: var(--primary, #2563eb);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.18s ease;
+  flex-shrink: 0;
+}
+
+.account-group-quick-add-btn:hover {
+  background: color-mix(in srgb, var(--primary, #2563eb) 16%, transparent);
+  border-color: var(--primary, #2563eb);
+}
+
+[data-theme="dark"] .account-group-tabs {
+  background: rgba(30, 41, 59, 0.7);
+  border-color: rgba(148, 163, 184, 0.16);
+}
+
+[data-theme="dark"] .account-group-tab {
+  color: rgba(226, 232, 240, 0.75);
+}
+
+[data-theme="dark"] .account-group-tab:hover {
+  color: #f8fafc;
+  background: rgba(51, 65, 85, 0.5);
+}
+
+[data-theme="dark"] .account-group-tab.active {
+  background: rgba(30, 41, 59, 0.95);
+  color: var(--text-info);
+  border-color: rgba(96, 165, 250, 0.35);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+[data-theme="dark"] .account-group-tab.active .account-group-tab-badge {
+  background: rgba(96, 165, 250, 0.2);
+  color: var(--text-info);
+}
+
+[data-theme="dark"] .account-group-tab-manage-btn {
+  border-color: rgba(148, 163, 184, 0.25);
+  color: rgba(148, 163, 184, 0.7);
+}
+
+[data-theme="dark"] .account-group-tab-manage-btn:hover {
+  color: var(--text-info);
+  border-color: var(--text-info);
+  background: rgba(96, 165, 250, 0.12);
+}
+

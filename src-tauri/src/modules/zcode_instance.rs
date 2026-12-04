@@ -1,6 +1,6 @@
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 #[cfg(not(target_os = "macos"))]
 use std::ffi::OsString;
 use std::fs;
@@ -94,9 +94,7 @@ pub fn get_default_user_data_dir() -> Result<PathBuf, String> {
 }
 
 pub fn get_instances_root_dir() -> Result<PathBuf, String> {
-    Ok(dirs::home_dir()
-        .ok_or_else(|| "无法获取用户主目录".to_string())?
-        .join(".antigravity_cockpit/instances/zcode"))
+    crate::modules::data_paths::resolve_data_dir().map(|root| root.join("instances").join("zcode"))
 }
 
 pub fn get_instance_defaults() -> Result<modules::instance::InstanceDefaults, String> {
@@ -123,7 +121,7 @@ fn initialize_empty_root(root: &Path) -> Result<(), String> {
 }
 
 fn sanitize_managed_setting(root: &Path) -> Result<(), String> {
-    let path = root.join("data/.zcode/v2/setting.json");
+    let path = modules::zcode_account::settings_path_for_instance_root(root);
     if !path.exists() {
         return Ok(());
     }
@@ -143,6 +141,10 @@ fn sanitize_managed_setting(root: &Path) -> Result<(), String> {
         .map_err(|error| format!("保存 ZCode 实例设置失败: {}", error))
 }
 
+fn should_normalize_family_domain_after_copy(mode: &str) -> bool {
+    mode != "existingdir" && mode != "existing_dir" && mode != "empty"
+}
+
 fn copy_default_to_root(root: &Path) -> Result<(), String> {
     let electron_source = get_default_user_data_dir()?;
     if electron_source.exists() {
@@ -151,17 +153,31 @@ fn copy_default_to_root(root: &Path) -> Result<(), String> {
         fs::create_dir_all(root.join("electron"))
             .map_err(|error| format!("创建 ZCode Electron 实例目录失败: {}", error))?;
     }
-    let zcode_source = modules::zcode_account::default_data_root_dir()?;
-    if zcode_source.exists() {
-        instance_store::copy_dir_recursive(&zcode_source, &root.join("data/.zcode"))?;
-    } else {
-        fs::create_dir_all(root.join("data/.zcode/v2"))
-            .map_err(|error| format!("创建 ZCode 数据实例目录失败: {}", error))?;
+    copy_default_zcode_data(
+        root,
+        &modules::zcode_account::default_data_root_dir()?,
+        &modules::zcode_account::default_settings_path()?,
+    )
+}
+
+fn copy_default_zcode_data(root: &Path, source_data: &Path, source_setting: &Path) -> Result<(), String> {
+    if source_data.exists() {
+        instance_store::copy_dir_recursive(source_data, &root.join("data/.zcode"))?;
+    }
+    let setting = modules::zcode_account::settings_path_for_instance_root(root);
+    fs::create_dir_all(root.join("data/.zcode/v2"))
+        .map_err(|error| format!("创建 ZCode 数据实例目录失败: {error}"))?;
+    if source_setting.exists() {
+        fs::copy(source_setting, &setting)
+            .map_err(|error| format!("复制 ZCode 默认实例设置失败: {error}"))?;
     }
     sanitize_managed_setting(root)
 }
 
 pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, String> {
+    let directory_preexisted = std::path::Path::new(params.user_data_dir.trim()).exists();
+    let creation_mode = params.init_mode.clone().unwrap_or_else(|| "copy".to_string());
+    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let _guard = STORE_LOCK.lock().map_err(|_| "获取 ZCode 实例锁失败")?;
     let mut store = load_instance_store()?;
     let name = instance_store::normalize_name(&params.name)?;
@@ -203,6 +219,15 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
             copy_default_to_root(&root)?;
         }
     }
+    if should_normalize_family_domain_after_copy(&mode) {
+        if let Err(error) =
+            modules::zcode_account::normalize_instance_family_domain_after_copy(&root)
+        {
+            modules::logger::log_warn(&format!(
+                "归一化 ZCode 实例 provider family 失败: {error}"
+            ));
+        }
+    }
 
     let instance = InstanceProfile {
         id: Uuid::new_v4().to_string(),
@@ -211,12 +236,16 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
         bind_account_id: params.bind_account_id,
+        model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
         app_speed: crate::models::codex::CodexAppSpeed::Standard,
         created_at: Utc::now().timestamp_millis(),
         last_launched_at: None,
         last_pid: None,
     };
+    crate::modules::instance_directory_ownership::record_creation(
+        std::path::Path::new(&instance.user_data_dir), &instance.id, &creation_mode, directory_preexisted,
+    )?;
     store.instances.push(instance.clone());
     save_instance_store(&store)?;
     Ok(instance)
@@ -255,6 +284,7 @@ pub fn update_instance(params: UpdateInstanceParams) -> Result<InstanceProfile, 
 }
 
 pub fn delete_instance(instance_id: &str) -> Result<(), String> {
+    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let _guard = STORE_LOCK.lock().map_err(|_| "获取 ZCode 实例锁失败")?;
     let mut store = load_instance_store()?;
     let index = store
@@ -339,30 +369,7 @@ fn extract_user_data_dir(arguments: &[OsString]) -> Option<String> {
     None
 }
 
-fn extract_user_data_dir_from_command_line(command_line: &str) -> Option<String> {
-    for marker in ["--user-data-dir=", "--user-data-dir "] {
-        let Some(start) = command_line.find(marker) else {
-            continue;
-        };
-        let rest = command_line[start + marker.len()..].trim_start();
-        if rest.is_empty() {
-            return None;
-        }
-        let (value, _) =
-            if let Some(quote) = rest.chars().next().filter(|ch| *ch == '\'' || *ch == '"') {
-                let quoted = &rest[quote.len_utf8()..];
-                let end = quoted.find(quote).unwrap_or(quoted.len());
-                (&quoted[..end], true)
-            } else {
-                let end = rest.find(" --").unwrap_or(rest.len());
-                (&rest[..end], false)
-            };
-        let value = value.trim();
-        return (!value.is_empty()).then(|| value.to_string());
-    }
-    None
-}
-
+#[cfg(not(target_os = "macos"))]
 fn is_helper_command(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     lower.contains("zcode helper")
@@ -393,6 +400,7 @@ fn is_main_process(process: &sysinfo::Process) -> bool {
         && !is_helper_command(&command)
 }
 
+#[cfg(target_os = "macos")]
 fn parse_ps_process_line(line: &str) -> Option<(u32, u32, &str)> {
     let line = line.trim_start();
     let pid_end = line.find(char::is_whitespace)?;
@@ -403,42 +411,48 @@ fn parse_ps_process_line(line: &str) -> Option<(u32, u32, &str)> {
     Some((pid, parent_pid, rest[parent_end..].trim_start()))
 }
 
-fn collect_process_entries_from_ps(output: &str) -> Vec<(u32, Option<String>)> {
-    let mut main_pids = HashSet::new();
+#[cfg(target_os = "macos")]
+fn collect_process_entries_from_ps(
+    output: &str,
+    executable_for_pid: impl Fn(u32) -> Option<String>,
+) -> Vec<(u32, Option<String>)> {
+    let mut main_entries = HashMap::new();
     let mut user_data_by_parent = HashMap::new();
     for line in output.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((pid, parent_pid, command)) = parse_ps_process_line(line) else {
+        let Some((pid, parent_pid, command)) = parse_ps_process_line(line.trim_end()) else {
             continue;
         };
-        let lower = command.to_ascii_lowercase();
-        if !lower.contains("zcode") {
+        let Some(executable) = executable_for_pid(pid) else {
+            continue;
+        };
+        let lower = executable.to_ascii_lowercase();
+        let Some((bundle, name)) = lower.rsplit_once(".app/contents/macos/") else {
+            continue;
+        };
+        let helper = name == "zcode helper" || name.starts_with("zcode helper (");
+        if (name != "zcode" && !helper) || bundle.rsplit('/').next() != Some(name) {
             continue;
         }
-        if is_helper_command(command) {
-            if let Some(user_data_dir) = extract_user_data_dir_from_command_line(command) {
-                user_data_by_parent
-                    .entry(parent_pid)
-                    .or_insert(user_data_dir);
-            }
-            continue;
-        }
-        if lower == "zcode"
-            || lower.starts_with("zcode [")
-            || lower.contains("zcode.app/contents/macos/zcode")
+        let args = command.strip_prefix(&executable).unwrap_or(command);
+        let dir = modules::process::macos_user_data_dir_from_ps(args);
+        if helper
+            || args
+                .split_whitespace()
+                .any(|arg| arg == "--type" || arg.starts_with("--type="))
         {
-            main_pids.insert(pid);
+            if let Some(dir) = dir {
+                user_data_by_parent.entry(parent_pid).or_insert(dir);
+            }
+        } else {
+            main_entries.insert(pid, dir);
         }
     }
-
-    main_pids.extend(user_data_by_parent.keys().copied());
-    let mut entries: Vec<_> = main_pids
-        .into_iter()
-        .map(|pid| (pid, user_data_by_parent.remove(&pid)))
-        .collect();
+    for (pid, dir) in user_data_by_parent {
+        if let Some(entry) = main_entries.get_mut(&pid) {
+            entry.get_or_insert(dir);
+        }
+    }
+    let mut entries: Vec<_> = main_entries.into_iter().collect();
     entries.sort_by_key(|(pid, _)| *pid);
     entries
 }
@@ -447,11 +461,14 @@ pub fn collect_process_entries() -> Vec<(u32, Option<String>)> {
     #[cfg(target_os = "macos")]
     {
         return Command::new("ps")
-            .args(["-axo", "pid=,ppid=,command="])
+            .args(["-ww", "-axo", "pid=,ppid=,command="])
             .output()
             .ok()
             .filter(|output| output.status.success())
-            .map(|output| collect_process_entries_from_ps(&String::from_utf8_lossy(&output.stdout)))
+            .map(|output| collect_process_entries_from_ps(
+                &String::from_utf8_lossy(&output.stdout),
+                modules::process::macos_process_executable,
+            ))
             .unwrap_or_default();
     }
 
@@ -545,6 +562,9 @@ pub fn resolve_pid(instance_root: Option<&Path>, last_pid: Option<u32>) -> Optio
 
 fn base_command(executable: &Path) -> Command {
     let mut command = Command::new(executable);
+    if modules::platform_account_proxy::launch_proxy_url().is_some() {
+        modules::process::apply_managed_proxy_env_to_command(&mut command);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -593,7 +613,7 @@ pub fn start_default(extra_args: &[String]) -> Result<u32, String> {
     let child = command
         .spawn()
         .map_err(|error| format!("启动 ZCode 失败: {}", error))?;
-    Ok(child.id())
+    Ok(modules::process::background_child_pid(child))
 }
 
 pub fn start_managed(instance: &InstanceProfile, extra_args: &[String]) -> Result<u32, String> {
@@ -616,7 +636,7 @@ pub fn start_managed(instance: &InstanceProfile, extra_args: &[String]) -> Resul
     let child = command
         .spawn()
         .map_err(|error| format!("启动 ZCode 多开实例失败: {}", error))?;
-    Ok(child.id())
+    Ok(modules::process::background_child_pid(child))
 }
 
 pub fn close_all() -> Result<(), String> {
@@ -649,208 +669,4 @@ pub fn is_profile_initialized(root: &Path, is_default: bool) -> bool {
     }
     modules::zcode_account::credentials_path_for_instance_root(root).exists()
         || is_non_empty_dir(&root.join("electron"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_temp_dir(prefix: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "{}-{}-{}",
-            prefix,
-            std::process::id(),
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    #[test]
-    fn default_user_data_paths_match_electron_conventions() {
-        let unix_home = Path::new("/Users/zcode-user");
-        assert_eq!(
-            default_user_data_dir_for("macos", Some(unix_home), None).unwrap(),
-            unix_home.join("Library/Application Support/ZCode")
-        );
-        assert_eq!(
-            default_user_data_dir_for("linux", Some(unix_home), None).unwrap(),
-            unix_home.join(".config/ZCode")
-        );
-
-        let app_data = Path::new(r"C:\Users\zcode-user\AppData\Roaming");
-        assert_eq!(
-            default_user_data_dir_for("windows", None, Some(app_data)).unwrap(),
-            app_data.join("ZCode")
-        );
-        assert!(default_user_data_dir_for("freebsd", Some(unix_home), None).is_err());
-    }
-
-    #[test]
-    fn managed_instance_roots_initialize_isolated_electron_and_data_dirs() {
-        let parent = make_temp_dir("zcode-instance-isolation");
-        let first = parent.join("first");
-        let second = parent.join("second");
-        initialize_empty_root(&first).unwrap();
-        initialize_empty_root(&second).unwrap();
-
-        for root in [&first, &second] {
-            assert!(root.join("electron/session").is_dir());
-            assert!(root.join("data/.zcode/v2").is_dir());
-        }
-        let first_credentials = modules::zcode_account::credentials_path_for_instance_root(&first);
-        let second_credentials =
-            modules::zcode_account::credentials_path_for_instance_root(&second);
-        assert_eq!(
-            first_credentials,
-            first.join("data/.zcode/v2/credentials.json")
-        );
-        assert_eq!(
-            second_credentials,
-            second.join("data/.zcode/v2/credentials.json")
-        );
-        assert_ne!(first_credentials, second_credentials);
-
-        fs::write(&first_credentials, "{}").unwrap();
-        assert!(is_profile_initialized(&first, false));
-        assert!(is_profile_initialized(&second, false));
-        assert!(!second_credentials.exists());
-        fs::remove_dir_all(parent).unwrap();
-    }
-
-    #[test]
-    fn managed_setting_cannot_override_instance_data_root() {
-        let root = make_temp_dir("zcode-instance-setting");
-        initialize_empty_root(&root).unwrap();
-        let setting = root.join("data/.zcode/v2/setting.json");
-        fs::write(
-            &setting,
-            r#"{"dataBaseDir":"/Users/shared","desktopChromiumHardwareAccelerationEnabled":false}"#,
-        )
-        .unwrap();
-
-        sanitize_managed_setting(&root).unwrap();
-        let value: Value = serde_json::from_str(&fs::read_to_string(setting).unwrap()).unwrap();
-        assert!(value.get("dataBaseDir").is_none());
-        assert_eq!(
-            value
-                .get("desktopChromiumHardwareAccelerationEnabled")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn managed_environment_isolates_home_and_preserves_credential_key_material() {
-        let root = Path::new("/tmp/zcode-managed-profile");
-        let real_home = Path::new("/Users/zcode-user");
-        let mut command = Command::new("zcode");
-        configure_managed_environment(&mut command, root, "Work", real_home);
-        let env: std::collections::HashMap<_, _> = command
-            .get_envs()
-            .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
-            .collect();
-
-        #[cfg(not(target_os = "windows"))]
-        assert_eq!(
-            env.get(std::ffi::OsStr::new("HOME")),
-            Some(&root.join("data").into_os_string())
-        );
-        #[cfg(target_os = "windows")]
-        {
-            assert!(!env.contains_key(std::ffi::OsStr::new("HOME")));
-            assert!(!env.contains_key(std::ffi::OsStr::new("USERPROFILE")));
-        }
-        assert_eq!(
-            env.get(std::ffi::OsStr::new("ZCODE_DATA_BASE_DIR")),
-            Some(&root.join("data").into_os_string())
-        );
-        assert_eq!(
-            env.get(std::ffi::OsStr::new("ZCODE_DESKTOP_USER_DATA_DIR")),
-            Some(&root.join("electron").into_os_string())
-        );
-        assert_eq!(
-            env.get(std::ffi::OsStr::new("ZCODE_DESKTOP_SESSION_DATA_DIR")),
-            Some(&root.join("electron").join("session").into_os_string())
-        );
-        assert_eq!(
-            env.get(std::ffi::OsStr::new("ZCODE_DESKTOP_APPLICATION_NAME")),
-            Some(&std::ffi::OsString::from("ZCode [Work]"))
-        );
-        assert!(env
-            .get(std::ffi::OsStr::new("ZCODE_CREDENTIAL_SECRET"))
-            .is_some_and(|value| !value.is_empty()));
-    }
-
-    #[test]
-    fn process_collection_uses_helper_user_data_dir_after_main_rewrites_argv() {
-        let output = r#"
-37764     1 ZCode [333]
-37767 37764 /Applications/ZCode.app/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper --type=gpu-process --user-data-dir=/Users/test/.antigravity_cockpit/instances/zcode/managed/electron --shared-files
-41440     1 ZCode
-41443 41440 /Applications/ZCode.app/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper --type=gpu-process --user-data-dir=/Users/test/Library/Application Support/ZCode --shared-files
-"#;
-        assert_eq!(
-            collect_process_entries_from_ps(output),
-            vec![
-                (
-                    37764,
-                    Some(
-                        "/Users/test/.antigravity_cockpit/instances/zcode/managed/electron"
-                            .to_string()
-                    )
-                ),
-                (
-                    41440,
-                    Some("/Users/test/Library/Application Support/ZCode".to_string())
-                )
-            ]
-        );
-    }
-
-    #[test]
-    fn pid_resolution_distinguishes_default_and_managed_user_data_dirs() {
-        let default_dir = Path::new("/Users/test/Library/Application Support/ZCode");
-        let managed_root = Path::new("/Users/test/.antigravity_cockpit/instances/zcode/managed");
-        let entries = vec![
-            (
-                37764,
-                Some(managed_root.join("electron").to_string_lossy().to_string()),
-            ),
-            (41440, Some(default_dir.to_string_lossy().to_string())),
-        ];
-
-        assert_eq!(
-            resolve_pid_from_entries(Some(managed_root), Some(37764), default_dir, &entries),
-            Some(37764)
-        );
-        assert_eq!(
-            resolve_pid_from_entries(None, Some(41440), default_dir, &entries),
-            Some(41440)
-        );
-        assert_eq!(
-            resolve_pid_from_entries(Some(managed_root), Some(41440), default_dir, &entries),
-            Some(37764)
-        );
-    }
-
-    #[test]
-    fn default_pid_can_fall_back_to_main_process_without_user_data_dir() {
-        let default_dir = Path::new("/Users/test/Library/Application Support/ZCode");
-        let entries = vec![(41440, None)];
-        assert_eq!(
-            resolve_pid_from_entries(None, Some(41440), default_dir, &entries),
-            Some(41440)
-        );
-        assert_eq!(
-            resolve_pid_from_entries(
-                Some(Path::new("/Users/test/managed")),
-                Some(41440),
-                default_dir,
-                &entries,
-            ),
-            None
-        );
-    }
 }

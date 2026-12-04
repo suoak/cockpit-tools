@@ -1,3 +1,11 @@
+import { useDurableUiSetting } from '../../hooks/useDurableUiSetting';
+import { previewDurableUiSetting } from '../../utils/durableUiSettings';
+import { resolveOpenAIUsageConfig, isOpenAIOfficialUsageUrl, resolveAccountUsageBaseUrl } from "../../utils/openaiOfficialUsage";
+import { useDialogSession } from "../../hooks/useDialogSession";
+import { useCodexPelicanStore } from "../../stores/useCodexPelicanStore";
+import { pelicanProviderTarget } from "./pelican/pelicanProviderModel";
+import { isValidProviderApiKeyUrl } from "../../utils/codexProviderApiKeyUrl";
+import { getCodexAccountQuotaError } from "../../utils/codexProxyRuntimeError";
 import {
   useCallback,
   useEffect,
@@ -8,44 +16,8 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
-import { homeDir, join } from "@tauri-apps/api/path";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import {
-  ArrowDownWideNarrow,
-  ArrowDown,
-  ArrowUp,
-  CircleAlert,
-  ChevronDown,
-  Copy,
-  Clock,
-  Database,
-  ExternalLink,
-  GripVertical,
-  HelpCircle,
-  KeyRound,
-  Link2,
-  LayoutGrid,
-  Pencil,
-  Plus,
-  Rows3,
-  Star,
-  Trash2,
-  X,
-  Search,
-  Settings,
-  Activity,
-  RefreshCw,
-  RotateCw,
-  Play,
-} from "lucide-react";
-import {
-  MultiSelectFilterDropdown,
-  type MultiSelectFilterOption,
-} from "../MultiSelectFilterDropdown";
-import { SingleSelectFilterDropdown } from "../SingleSelectFilterDropdown";
-import { SingleSelectDropdown } from "../SingleSelectDropdown";
-import { AccountTagFilterDropdown } from "../AccountTagFilterDropdown";
-import { PaginationControls } from "../PaginationControls";
+import type { MultiSelectFilterOption } from "../MultiSelectFilterDropdown";
 import { useEscClose } from "../../hooks/useEscClose";
 import type { CodexAccount } from "../../types/codex";
 import type { InstanceProfile } from "../../types/instance";
@@ -56,38 +28,61 @@ import {
 } from "../../types/instance";
 import type {
   CodexLocalAccessState,
-  CodexLocalAccessTestFailure,
 } from "../../types/codexLocalAccess";
 import {
   addCodexAccountWithApiKey,
-  deleteCodexAccounts,
   getCurrentCodexAccount,
+  getCodexStoragePaths,
   listCodexAccounts,
   syncCodexApiKeyProviderAccounts,
+  updateCodexAccountName,
+  updateCodexApiKeyCredentials,
   updateCodexApiKeyBoundOAuthAccount,
 } from "../../services/codexService";
+import {
+  CodexLaunchPreviewModal,
+  DEFAULT_CODEX_INSTANCE_ID,
+  type CodexLaunchPreviewAction,
+  type CodexLaunchPreviewLaunchOptions,
+  type CodexLaunchPreviewSummary,
+} from "./CodexLaunchPreviewModal";
+import {
+  resolveCodexProviderBindAccountId,
+} from "../../utils/codexDeepSeekAccess";
+import {
+  contextWindowDraftsFromRecord,
+  parseContextWindowDrafts,
+} from "../../utils/codexModelContextWindows";
 import {
   getCodexLocalAccessState,
 } from "../../services/codexLocalAccessService";
 import {
   listInstances as listCodexInstances,
+  openCodexInstanceConfigToml,
+  openInstanceWindow as openCodexInstanceWindow,
   startInstance as startCodexInstance,
+  switchInstanceAccount,
   updateInstance as updateCodexInstance,
 } from "../../services/codexInstanceService";
 import {
   addApiKeyToCodexModelProvider,
   cancelCodexModelProviderChatTest,
-  countCodexModelProviderReferences,
   createCodexModelProvider,
   deleteCodexModelProvider,
+  findCodexModelProviderAccountIds,
+  findCodexModelProviderForAccount,
+  invalidateCodexModelProviderCache,
   listCodexModelProviders,
+  mergeCodexModelProviderApiKeysFromAccounts,
   normalizeCodexModelProviderBaseUrl,
   removeApiKeyFromCodexModelProvider,
   renameApiKeyOnCodexModelProvider,
+  updateApiKeyOnCodexModelProvider,
   queryCodexModelProviderUsage,
+  OPENAI_USAGE_CONFIG_CHANGED_EVENT,
   saveCodexModelProviderDetectedIntegrationType,
-  testCodexModelProviderConnection,
   testCodexModelProviderChatBatch,
+  compareCodexModelProviderChatTestRecords,
   type CodexModelProvider,
   type CodexModelProviderApiKey,
   type CodexModelProviderChatTestProgressPayload,
@@ -100,16 +95,19 @@ import {
   CODEX_API_KEY_USAGE_REFRESHED_EVENT,
   readCodexApiKeyUsageCache,
 } from "../../services/codexApiKeyUsageRefreshService";
-import {
-  resolveNewApiQuotaSnapshot,
-} from "../../services/modelProviderUsageService";
+import { useCodexRelayBalanceDisabled } from "../../hooks/useCodexRelayBalanceDisabled";
+import { canShowCodexProviderBalance } from "../../utils/codexDeepSeekAccess";
+import { customProviderUsageBinding, parseCustomProviderUsage, type CustomProviderUsage } from "../../utils/codexCustomProviderUsage";
+import { formatModelProviderUsageMoney, isRelayBalanceDisabledError } from "../../services/modelProviderUsageService";
+import { prefetchCodexLaunchModels } from "../../services/codexLaunchModelDiscovery";
 import { useSponsorStore } from "../../stores/useSponsorStore";
+import { useCodexAccountStore } from "../../stores/useCodexAccountStore";
 import type { Sponsor } from "../../types/sponsor";
 import {
   CODEX_API_PROVIDER_CUSTOM_ID,
-  CODEX_API_PROVIDER_PRESETS,
   findCodexApiProviderPresetById,
   resolveCodexApiProviderPresetId,
+  resolveOllamaLocalPlaceholderKey,
 } from "../../utils/codexProviderPresets";
 import {
   normalizeApiKeyFunOfficialUrl,
@@ -117,7 +115,6 @@ import {
 } from "../../utils/apikeyFunLinks";
 import {
   getCodexPlanFilterKey,
-  getCodexSubscriptionPresentation,
   isCodexApiKeyAccount,
 } from "../../types/codex";
 import { buildCodexAccountPresentation } from "../../presentation/platformAccountPresentation";
@@ -139,25 +136,43 @@ import {
   type CodexProviderWireApi,
 } from "../../utils/codexProviderGateway";
 import { emitAccountsChanged } from "../../utils/accountSyncEvents";
-import { findCodexAccountsReferencingModelProvider } from "../../utils/codexModelProviderAccountSync";
-import { CodexQuickConfigCard } from "./CodexQuickConfigCard";
 import {
-  CodexServicePanelModal,
-  type CodexServicePanelActionItem,
-  type CodexServicePanelMetricItem,
-} from "./CodexServicePanelModal";
+  resolveCodexModelProviderAccountName,
+  shouldSyncCodexModelProviderAccountName,
+} from "../../utils/codexModelProviderAccountName";
+import { resolveCodexModelProviderForApiKey } from "../../utils/codexModelProviderKeyConfig";
+import { buildCodexModelProviderAccountSnapshot, resolveCodexModelProviderForAccount } from "../../utils/codexModelProviderAccountSync";
+import { buildProviderModelVisionCapabilities } from "../../utils/codexModelProviderVision";
+import { isImageGenerationModelId, selectProviderBatchTestModelId } from "../../utils/codexTestModel";
+import { CodexModelProviderManagerView } from "./CodexModelProviderManagerView";
+import { CodexModelProviderEditor } from "./CodexModelProviderEditor";
+
 
 const DEFAULT_INSTANCE_ID = "__default__";
 const OAUTH_BINDING_PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
-type OAuthBindingSortBy = "account" | "created_at" | "last_used" | "plan";
+export type OAuthBindingSortBy = "account" | "created_at" | "last_used" | "plan";
 type ProviderSortBy = "name" | "created_at" | "custom";
-type InstanceSortField = "createdAt" | "lastLaunchedAt";
-type InstanceSortDirection = "asc" | "desc";
 
 interface CodexModelProviderManagerProps {
   accounts: CodexAccount[];
+  active?: boolean;
+  initialProviders?: CodexModelProvider[];
+  editingAccountId?: string | null;
+  onAccountEditorClose?: () => void;
   onProvidersChanged?: (providers: CodexModelProvider[]) => void;
   onManageModelPresets?: () => void;
+  /** 与账号总览共用同一套启动预览信息（供应商、模型列表、用量等）。 */
+  resolveLaunchPreviewSummary?: (
+    account: CodexAccount,
+  ) => CodexLaunchPreviewSummary;
+  /** 与账号总览共用同一套启动预览操作（刷新 Token、上下文、模型管理等）。 */
+  resolveLaunchPreviewActions?: (
+    account: CodexAccount,
+  ) => CodexLaunchPreviewAction[];
+  /** 启动预览里的 OAuth 绑定状态（仅 API Key 账号展示）。 */
+  resolveBoundOAuthAccount?: (account: CodexAccount) => CodexAccount | null;
+  onBindOAuth?: (account: CodexAccount) => void;
+  onReauthorizeOAuth?: (account: CodexAccount) => void;
 }
 
 function maskApiKey(value: string): string {
@@ -183,16 +198,18 @@ function parseModelCatalogText(value: string): string[] {
   return models;
 }
 
-function parseVisionModelText(value: string): Record<string, { supportsVision: boolean }> {
-  const capabilities: Record<string, { supportsVision: boolean }> = {};
-  value
-    .split(/[\n,]+/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-    .forEach((model) => {
-      capabilities[model.toLowerCase()] = { supportsVision: true };
-    });
-  return capabilities;
+/** 表单里的逐模型识图开关状态（含显式关闭）。 */
+function visionModelStatesFromCapabilities(
+  capabilities?: Record<string, { supportsVision?: boolean }>,
+): Record<string, boolean> {
+  const states: Record<string, boolean> = {};
+  if (!capabilities) return states;
+  for (const [model, capability] of Object.entries(capabilities)) {
+    const key = model.trim().toLowerCase();
+    if (!key) continue;
+    states[key] = capability.supportsVision === true;
+  }
+  return states;
 }
 
 function visionModelTextFromCapabilities(
@@ -220,18 +237,6 @@ function isSponsorProvider(
   );
 }
 
-function readCodexInstanceSortPreference(): {
-  field: InstanceSortField;
-  direction: InstanceSortDirection;
-} {
-  const sortField = localStorage.getItem("agtools.codex.instances.sort_field");
-  const sortDirection = localStorage.getItem("agtools.codex.instances.sort_direction");
-  return {
-    field: sortField === "lastLaunchedAt" ? "lastLaunchedAt" : "createdAt",
-    direction: sortDirection === "desc" ? "desc" : "asc",
-  };
-}
-
 const CODEX_PROVIDER_CUSTOM_SORT_ORDER_KEY =
   "agtools.codex.modelProviders.custom_sort_order.v1";
 const CODEX_PROVIDER_CUSTOM_SORT_ACTIVE_KEY =
@@ -240,6 +245,7 @@ const PROVIDER_USAGE_CACHE_KEY = "agtools.codex.modelProviders.usage.cache.v1";
 
 type ProviderUsageState = {
   loading: boolean;
+  sourceBinding?: string;
   summary?: CodexModelProviderUsageSummary;
   error?: string;
   unavailable?: boolean;
@@ -257,6 +263,7 @@ function readProviderUsageCache(): Record<string, ProviderUsageState> {
       if (!value || typeof value !== "object") return;
       const item = value as {
         summary?: CodexModelProviderUsageSummary;
+        sourceBinding?: string;
         error?: string;
         unavailable?: boolean;
         updatedAt?: number;
@@ -264,6 +271,7 @@ function readProviderUsageCache(): Record<string, ProviderUsageState> {
       next[providerId] = {
         loading: false,
         summary: item.summary,
+        sourceBinding: item.sourceBinding,
         error: typeof item.error === "string" ? item.error : undefined,
         unavailable: item.unavailable === true,
         updatedAt:
@@ -288,6 +296,7 @@ function writeProviderUsageCache(value: Record<string, ProviderUsageState>): voi
             providerId,
             {
               summary: item.summary,
+              sourceBinding: item.sourceBinding,
               error: item.error,
               unavailable: item.unavailable === true,
               updatedAt: item.updatedAt,
@@ -305,35 +314,33 @@ function getAccountUsageForProviderApiKey(
   provider: CodexModelProvider,
   apiKey: CodexModelProviderApiKey,
   accounts: CodexAccount[],
+  providers: CodexModelProvider[],
 ): ProviderUsageState | null {
-  const normalizedProviderBaseUrl = normalizeCodexModelProviderBaseUrl(
-    provider.baseUrl,
-  );
-  if (!normalizedProviderBaseUrl || !apiKey.apiKey.trim()) return null;
+  if (!apiKey.apiKey.trim()) return null;
 
   const matchedAccount = accounts.find(
     (account) =>
       isCodexApiKeyAccount(account) &&
       account.openai_api_key?.trim() === apiKey.apiKey.trim() &&
-      normalizeCodexModelProviderBaseUrl(account.api_base_url ?? "") ===
-        normalizedProviderBaseUrl,
+      findCodexModelProviderForAccount(providers, account)?.id === provider.id,
   );
   if (!matchedAccount) return null;
 
   const accountUsage = readCodexApiKeyUsageCache()[matchedAccount.id];
   if (!accountUsage) return null;
+  if (isOpenAIOfficialUsageUrl(provider.baseUrl) && accountUsage.sourceBinding !== resolveOpenAIUsageConfig(provider, apiKey.apiKey)?.binding) return null;
   return {
     loading: false,
     summary: accountUsage.summary,
+    sourceBinding: accountUsage.sourceBinding,
     error: accountUsage.error,
     unavailable: accountUsage.unavailable,
     updatedAt: accountUsage.updatedAt,
   };
 }
 
-function readCodexProviderCustomSortOrder(): string[] {
+function readCodexProviderCustomSortOrder(raw: string | null): string[] {
   try {
-    const raw = localStorage.getItem(CODEX_PROVIDER_CUSTOM_SORT_ORDER_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -346,34 +353,8 @@ function readCodexProviderCustomSortOrder(): string[] {
   }
 }
 
-function writeCodexProviderCustomSortOrder(providerIds: string[]): void {
-  try {
-    localStorage.setItem(
-      CODEX_PROVIDER_CUSTOM_SORT_ORDER_KEY,
-      JSON.stringify(providerIds),
-    );
-  } catch {
-    // ignore persistence failures
-  }
-}
-
-function readCodexProviderCustomSortActive(): boolean {
-  try {
-    return localStorage.getItem(CODEX_PROVIDER_CUSTOM_SORT_ACTIVE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function writeCodexProviderCustomSortActive(active: boolean): void {
-  try {
-    localStorage.setItem(
-      CODEX_PROVIDER_CUSTOM_SORT_ACTIVE_KEY,
-      active ? "1" : "0",
-    );
-  } catch {
-    // ignore persistence failures
-  }
+function saveProviderOrder(providerIds: string[]): void {
+  previewDurableUiSetting(CODEX_PROVIDER_CUSTOM_SORT_ORDER_KEY, JSON.stringify(providerIds));
 }
 
 interface ProviderFormState {
@@ -381,17 +362,31 @@ interface ProviderFormState {
   name: string;
   baseUrl: string;
   modelCatalogText: string;
+  modelContextWindowsDraft: Record<string, string>;
   supportsVision: boolean;
   visionModelText: string;
+  /** 已保存的显式值或用户操作；继承的默认值只用于显示。 */
+  visionModelStates: Record<string, boolean>;
   visionRoutingModel: string;
   website: string;
   apiKeyUrl: string;
   wireApi: CodexProviderWireApi;
+  authScheme: "x-api-key" | "bearer";
   supportsWebsockets: boolean;
   enableModePreference: CodexProviderEnableModePreference;
   integrationType: "sub2api" | "new_api" | "";
+  customUsageText: string;
   newApiKeyName: string;
   newApiKey: string;
+  newUsageApiKey: string;
+}
+
+interface EditingApiKeyState {
+  providerId: string;
+  apiKeyId: string;
+  originalApiKey: string;
+  apiKey: string;
+  name: string;
 }
 
 const EMPTY_FORM: ProviderFormState = {
@@ -399,17 +394,22 @@ const EMPTY_FORM: ProviderFormState = {
   name: "",
   baseUrl: "",
   modelCatalogText: "",
+  modelContextWindowsDraft: {},
   supportsVision: false,
   visionModelText: "",
+  visionModelStates: {},
   visionRoutingModel: "",
   website: "",
   apiKeyUrl: "",
   wireApi: "responses",
+  authScheme: "x-api-key",
   supportsWebsockets: false,
   enableModePreference: "direct",
   integrationType: "",
+  customUsageText: "",
   newApiKeyName: "",
   newApiKey: "",
+  newUsageApiKey: "",
 };
 
 interface SponsorProviderTemplate {
@@ -467,9 +467,9 @@ function resolveProviderApiKeyLabel(
 }
 
 const DEFAULT_PROVIDER_PREVIEW_PATHS: ProviderPreviewPaths = {
-  providerStorePath: "~/.antigravity_cockpit/codex_model_providers.json",
-  codexConfigPath: "~/.codex/config.toml",
-  codexAuthPath: "~/.codex/auth.json",
+  providerStorePath: "codex_model_providers.json",
+  codexConfigPath: "config.toml",
+  codexAuthPath: "auth.json",
 };
 
 function resolveDefaultProviderWireApi(
@@ -487,14 +487,18 @@ function resolveDefaultProviderWireApi(
 
 function resolveEnableModePreferenceForWireApi(
   wireApi: CodexProviderWireApi,
+  _presetId?: string | null,
 ): CodexProviderEnableModePreference {
-  return wireApi === "chat_completions" ? "gateway" : "direct";
+  if (wireApi === "chat_completions" || wireApi === "anthropic") return "gateway";
+  return "direct";
 }
 
 function resolveGatewayModeByWireApi(
   wireApi?: CodexProviderWireApi | null,
+  _presetId?: string | null,
 ): "direct" | "gateway" {
-  return wireApi === "chat_completions" ? "gateway" : "direct";
+  if (wireApi === "chat_completions" || wireApi === "anthropic") return "gateway";
+  return "direct";
 }
 
 function resolveProviderWireApi(provider: CodexModelProvider): CodexProviderWireApi {
@@ -503,46 +507,6 @@ function resolveProviderWireApi(provider: CodexModelProvider): CodexProviderWire
     baseUrl: provider.baseUrl,
     wireApi: provider.wireApi,
   }).wireApi;
-}
-
-const RESPONSES_NATIVE_CHAT_TEST_MODEL_PRIORITY = [
-  "gpt-5.5",
-  "gpt-5.4",
-  "gpt-5",
-  "gpt-4.1",
-  "gpt-4o",
-];
-
-function isImageGenerationModelId(modelId: string): boolean {
-  const lower = modelId.trim().toLowerCase();
-  return (
-    lower.startsWith("gpt-image") ||
-    lower.startsWith("dall-e") ||
-    lower.includes("image-gen")
-  );
-}
-
-function selectProviderBatchTestModelId(
-  wireApi: CodexProviderWireApi,
-  modelCatalog?: string[] | null,
-): string | null {
-  const models = (modelCatalog ?? [])
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-  if (models.length === 0) return null;
-
-  if (wireApi === "responses") {
-    for (const preferred of RESPONSES_NATIVE_CHAT_TEST_MODEL_PRIORITY) {
-      const model = models.find(
-        (item) => item.toLowerCase() === preferred.toLowerCase(),
-      );
-      if (model) return model;
-    }
-    const textModel = models.find((item) => !isImageGenerationModelId(item));
-    if (textModel) return textModel;
-  }
-
-  return models[0] ?? null;
 }
 
 function formatDateTime(value: number): string {
@@ -571,14 +535,36 @@ function toProviderBatchTestRecordView(
   };
 }
 
-export function CodexModelProviderManager({
+export function useCodexModelProviderManagerController({
   accounts,
+  active = true,
+  initialProviders,
+  editingAccountId,
+  onAccountEditorClose,
   onProvidersChanged,
+  resolveLaunchPreviewSummary,
+  resolveLaunchPreviewActions,
+  resolveBoundOAuthAccount: resolveAccountBoundOAuthAccount,
+  onBindOAuth,
+  onReauthorizeOAuth,
 }: CodexModelProviderManagerProps) {
   const { t } = useTranslation();
+  const relayBalanceDisabled = useCodexRelayBalanceDisabled();
+  const updateAccountInstanceAccess = useCodexAccountStore(
+    (state) => state.updateAccountInstanceAccess,
+  );
+  const fetchAccounts = useCodexAccountStore((state) => state.fetchAccounts);
+  const deleteAccounts = useCodexAccountStore((state) => state.deleteAccounts);
+  const [deletingProviderIds, setDeletingProviderIds] = useState<Set<string>>(new Set());
+  const deletingProviders = deletingProviderIds.size > 0;
+  const providerDeletionRef = useRef(false);
   const sponsorModule = useSponsorStore((state) => state.state.sponsorModule);
   const fetchSponsorState = useSponsorStore((state) => state.fetchState);
-  const [providers, setProviders] = useState<CodexModelProvider[]>([]);
+  const [providers, setProviders] = useState<CodexModelProvider[]>(initialProviders ?? []);
+  const [accountEditor, setAccountEditor] = useState<{ accountId: string; apiKeyId: string; syncModels: boolean } | null>(null);
+  const [editorModelKeyId, setEditorModelKeyId] = useState<string | null>(null);
+  const openedAccountEditorRef = useRef<string | null>(null);
+  useEffect(() => { if (initialProviders) setProviders(initialProviders); }, [initialProviders]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
@@ -591,15 +577,21 @@ export function CodexModelProviderManager({
   const [enablingProviderId, setEnablingProviderId] = useState<string | null>(
     null,
   );
-  const [testingProviderId, setTestingProviderId] = useState<string | null>(
-    null,
-  );
+  /** 与账号总览共用同一个 Codex 启动预览：供应商点启动时先落账号，再进这个弹框。 */
+  const [providerLaunchPreview, setProviderLaunchPreview] = useState<{
+    provider: CodexModelProvider;
+    account: CodexAccount;
+    instanceId: string;
+    instanceName: string;
+  } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [form, setForm] = useState<ProviderFormState>(EMPTY_FORM);
   const [currentAccount, setCurrentAccount] = useState<CodexAccount | null>(
     null,
   );
   const [codexInstances, setCodexInstances] = useState<InstanceProfile[]>([]);
+  const [openingInstanceId, setOpeningInstanceId] = useState<string | null>(null);
+  const [recheckInstanceOnFocus, setRecheckInstanceOnFocus] = useState(false);
   const [localAccessState, setLocalAccessState] =
     useState<CodexLocalAccessState | null>(null);
   const [lastEnabledProviderId, setLastEnabledProviderId] = useState<
@@ -633,6 +625,7 @@ export function CodexModelProviderManager({
     null,
   );
   const [providerOauthSaving, setProviderOauthSaving] = useState(false);
+  const [providerOauthError, setProviderOauthError] = useState("");
   const [providerOauthSelectedAccountId, setProviderOauthSelectedAccountId] =
     useState("");
   const [providerOauthSearchQuery, setProviderOauthSearchQuery] = useState("");
@@ -654,13 +647,19 @@ export function CodexModelProviderManager({
   const [providerViewMode, setProviderViewMode] = useState<"grid" | "compact">(
     "grid",
   );
-  const [providerSortBy, setProviderSortBy] = useState<ProviderSortBy>(
-    () => (readCodexProviderCustomSortActive() ? "custom" : "created_at"),
-  );
+  const [regularProviderSort, setRegularProviderSort] = useState<Exclude<ProviderSortBy, "custom">>("created_at");
+  const customSortActive = useDurableUiSetting(CODEX_PROVIDER_CUSTOM_SORT_ACTIVE_KEY) === "1";
+  const providerSortBy: ProviderSortBy = customSortActive ? "custom" : regularProviderSort;
   const [providerSortDirection, setProviderSortDirection] = useState<"asc" | "desc">("asc");
-  const [providerCustomSortOrder, setProviderCustomSortOrder] = useState<
-    string[]
-  >(readCodexProviderCustomSortOrder);
+  const [providerTestOrder, setProviderTestOrder] = useState<Map<string, number> | null>(null);
+  const storedProviderOrder = useDurableUiSetting(CODEX_PROVIDER_CUSTOM_SORT_ORDER_KEY);
+  const [dragOrder, setDragOrder] = useState<string[] | null>(null);
+  const dragOrderRef = useRef<string[] | null>(null);
+  const providerCustomSortOrder = useMemo(() => {
+    const available = new Set(providers.map(provider => provider.id));
+    const saved = dragOrder ?? readCodexProviderCustomSortOrder(storedProviderOrder);
+    return [...new Set([...saved.filter(id => available.has(id)), ...available])];
+  }, [providers, storedProviderOrder, dragOrder]);
   const [showProviderCustomSortModal, setShowProviderCustomSortModal] =
     useState(false);
   const [
@@ -693,7 +692,11 @@ export function CodexModelProviderManager({
   const [batchTestModelCustom, setBatchTestModelCustom] = useState("");
   const [existingApiKeySearchQuery, setExistingApiKeySearchQuery] =
     useState("");
+  const [editingApiKey, setEditingApiKey] = useState<EditingApiKeyState | null>(
+    null,
+  );
   const cancelledBatchTestRunIdsRef = useRef<Set<string>>(new Set());
+  const latestBatchTestRunIdRef = useRef<string | null>(null);
 
   const sponsorProviderTemplates = useMemo<SponsorProviderTemplate[]>(() => {
     const sponsors = sponsorModule?.sponsors ?? [];
@@ -758,6 +761,11 @@ export function CodexModelProviderManager({
       );
     }
     result = [...result].sort((a, b) => {
+      if (providerTestOrder) {
+        const testOrder = (providerTestOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER)
+          - (providerTestOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER);
+        if (testOrder !== 0) return testOrder;
+      }
       if (providerSortBy === "custom") {
         const aIndex =
           providerCustomSortOrderIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER;
@@ -783,6 +791,7 @@ export function CodexModelProviderManager({
     providerCustomSortOrderIndex,
     providerSortBy,
     providerSortDirection,
+    providerTestOrder,
     searchQuery,
   ]);
 
@@ -855,11 +864,17 @@ export function CodexModelProviderManager({
       const next = [...providerCustomSortProviderIds];
       const [moved] = next.splice(currentIndex, 1);
       next.splice(targetIndex, 0, moved);
-      setProviderCustomSortOrder(next);
+      saveProviderOrder(next);
     },
     [providerCustomSortProviderIds],
   );
   const stopProviderCustomSortDragging = useCallback(() => {
+    const order = dragOrderRef.current;
+    if (order) {
+      dragOrderRef.current = null;
+      saveProviderOrder(order);
+      setDragOrder(null);
+    }
     setDraggedProviderCustomSortId(null);
     setProviderCustomSortDropTargetId(null);
   }, []);
@@ -889,23 +904,30 @@ export function CodexModelProviderManager({
       const next = [...providerCustomSortProviderIds];
       const [moved] = next.splice(fromIndex, 1);
       next.splice(toIndex, 0, moved);
-      setProviderCustomSortOrder(next);
+      dragOrderRef.current = next;
+      setDragOrder(next);
     },
     [draggedProviderCustomSortId, providerCustomSortProviderIds],
   );
   const resetProviderCustomSortOrder = useCallback(() => {
-    setProviderCustomSortOrder(providers.map((provider) => provider.id));
+    saveProviderOrder(providers.map((provider) => provider.id));
   }, [providers]);
   const handleProviderSortByChange = useCallback((value: string) => {
+    if (value === "test_result") return;
+    setProviderTestOrder(null);
     const nextSortBy: ProviderSortBy =
       value === "custom" || value === "name" || value === "created_at"
         ? value
         : "created_at";
-    setProviderSortBy(nextSortBy);
+    const custom = nextSortBy === "custom";
+    if (!custom) setRegularProviderSort(nextSortBy);
+    if (custom !== customSortActive) {
+      previewDurableUiSetting(CODEX_PROVIDER_CUSTOM_SORT_ACTIVE_KEY, custom ? "1" : "0");
+    }
     if (nextSortBy === "custom") {
       setShowProviderCustomSortModal(true);
     }
-  }, []);
+  }, [customSortActive]);
   const isAllProvidersSelected = useMemo(
     () =>
       filteredProviderIds.length > 0 &&
@@ -913,13 +935,19 @@ export function CodexModelProviderManager({
     [filteredProviderIds, selectedProviderIds],
   );
 
-  const reloadProviders = useCallback(async () => {
+  const reloadProviders = useCallback(async (mergeAccounts = true) => {
     setLoading(true);
     setError(null);
     try {
-      const next = await listCodexModelProviders();
-      setProviders(next);
-      onProvidersChanged?.(next);
+      const loaded = await listCodexModelProviders();
+      setProviders(loaded);
+      setLoading(false);
+      onProvidersChanged?.(loaded);
+      if (mergeAccounts) {
+        const next = await mergeCodexModelProviderApiKeysFromAccounts(accounts);
+        setProviders(next);
+        onProvidersChanged?.(next);
+      }
     } catch (err) {
       setError(
         t("codex.modelProviders.loadFailed", {
@@ -930,7 +958,25 @@ export function CodexModelProviderManager({
     } finally {
       setLoading(false);
     }
-  }, [onProvidersChanged, t]);
+  }, [accounts, onProvidersChanged, t]);
+
+  const deleteProvidersAndAccounts = useCallback(async (
+    targets: CodexModelProvider[],
+    accountIds: string[],
+  ) => {
+    if (providerDeletionRef.current) return false;
+    providerDeletionRef.current = true;
+    setDeletingProviderIds(new Set(targets.map(provider => provider.id)));
+    try {
+      if (accountIds.length > 0) await deleteAccounts(accountIds);
+      for (const provider of targets) await deleteCodexModelProvider(provider.id);
+      await reloadProviders(false);
+      return true;
+    } finally {
+      providerDeletionRef.current = false;
+      setDeletingProviderIds(new Set());
+    }
+  }, [deleteAccounts, reloadProviders]);
 
   const reloadCurrentAccount = useCallback(async () => {
     try {
@@ -958,7 +1004,19 @@ export function CodexModelProviderManager({
   }, []);
 
   useEffect(() => {
-    void reloadProviders();
+    if (!recheckInstanceOnFocus) return;
+    const recheck = () => {
+      setRecheckInstanceOnFocus(false);
+      void reloadCodexInstances();
+    };
+    window.addEventListener("focus", recheck, { once: true });
+    return () => window.removeEventListener("focus", recheck);
+  }, [recheckInstanceOnFocus, reloadCodexInstances]);
+
+  useEffect(() => {
+    if (!active && !editingAccountId) return;
+    invalidateCodexModelProviderCache();
+    void reloadProviders(active);
     void reloadCurrentAccount();
     void reloadLocalAccessState();
     void reloadCodexInstances();
@@ -967,6 +1025,8 @@ export function CodexModelProviderManager({
       .then((items) => setOauthAccounts(items.filter((item) => item.auth_mode !== "apikey")))
       .catch(() => setOauthAccounts([]));
   }, [
+    active,
+    editingAccountId,
     fetchSponsorState,
     reloadProviders,
     reloadCurrentAccount,
@@ -975,78 +1035,44 @@ export function CodexModelProviderManager({
   ]);
 
   useEffect(() => {
+    const handleSponsorRoutesUpdated = () => {
+      invalidateCodexModelProviderCache();
+      void reloadProviders();
+    };
+    window.addEventListener("sponsor-routes-updated", handleSponsorRoutesUpdated);
+    return () => {
+      window.removeEventListener("sponsor-routes-updated", handleSponsorRoutesUpdated);
+    };
+  }, [reloadProviders]);
+
+  useEffect(() => {
     writeProviderUsageCache(providerUsageMap);
   }, [providerUsageMap]);
 
   useEffect(() => {
-    if (providers.length === 0) {
-      return;
-    }
-    const providerIds = providers.map((provider) => provider.id);
-    const providerIdSet = new Set(providerIds);
-    setProviderCustomSortOrder((previous) => {
-      const next = previous.filter((providerId) =>
-        providerIdSet.has(providerId),
-      );
-      const seen = new Set(next);
-      for (const providerId of providerIds) {
-        if (!seen.has(providerId)) {
-          next.push(providerId);
-          seen.add(providerId);
-        }
-      }
-      const unchanged =
-        next.length === previous.length &&
-        next.every((providerId, index) => providerId === previous[index]);
-      return unchanged ? previous : next;
-    });
-  }, [providers]);
-
-  useEffect(() => {
-    writeCodexProviderCustomSortOrder(providerCustomSortOrder);
-  }, [providerCustomSortOrder]);
-
-  useEffect(() => {
-    writeCodexProviderCustomSortActive(providerSortBy === "custom");
-  }, [providerSortBy]);
-
-  useEffect(() => {
     if (!showProviderCustomSortModal || !draggedProviderCustomSortId) return;
-    const handleMouseUp = () => {
-      setDraggedProviderCustomSortId(null);
-      setProviderCustomSortDropTargetId(null);
-    };
-    window.addEventListener("mouseup", handleMouseUp);
-    return () => window.removeEventListener("mouseup", handleMouseUp);
-  }, [draggedProviderCustomSortId, showProviderCustomSortModal]);
+    window.addEventListener("mouseup", stopProviderCustomSortDragging);
+    return () => window.removeEventListener("mouseup", stopProviderCustomSortDragging);
+  }, [draggedProviderCustomSortId, showProviderCustomSortModal, stopProviderCustomSortDragging]);
 
   useEffect(() => {
-    if (!showProviderCustomSortModal) {
-      setDraggedProviderCustomSortId(null);
-      setProviderCustomSortDropTargetId(null);
-    }
-  }, [showProviderCustomSortModal]);
+    if (!showProviderCustomSortModal) stopProviderCustomSortDragging();
+  }, [showProviderCustomSortModal, stopProviderCustomSortDragging]);
 
   useEffect(() => {
     let cancelled = false;
 
     void (async () => {
       try {
-        const home = await homeDir();
-        const [providerStorePath, codexConfigPath, codexAuthPath] =
-          await Promise.all([
-            join(home, ".antigravity_cockpit", "codex_model_providers.json"),
-            join(home, ".codex", "config.toml"),
-            join(home, ".codex", "auth.json"),
-          ]);
+        const paths = await getCodexStoragePaths();
         if (cancelled) return;
         setPreviewPaths({
-          providerStorePath,
-          codexConfigPath,
-          codexAuthPath,
+          providerStorePath: paths.providerStorePath,
+          codexConfigPath: paths.configPath,
+          codexAuthPath: paths.authPath,
         });
       } catch {
-        // ignore path resolution failures and keep fallback preview paths
+        // Keep file names until the backend can report the actual configured paths.
       }
     })();
 
@@ -1128,15 +1154,17 @@ export function CodexModelProviderManager({
 
   const providerReferenceMap = useMemo(() => {
     const map = new Map<string, number>();
-    providers.forEach((provider) => {
-      map.set(
-        provider.id,
-        countCodexModelProviderReferences(provider, accounts),
-      );
-    });
+    for (const account of accounts) {
+      if (!isCodexApiKeyAccount(account)) continue;
+      const provider = findCodexModelProviderForAccount(providers, account);
+      if (provider) map.set(provider.id, (map.get(provider.id) ?? 0) + 1);
+    }
     return map;
   }, [accounts, providers]);
 
+  const instanceSortField = useDurableUiSetting("agtools.codex.instances.sort_field") === "lastLaunchedAt"
+    ? "lastLaunchedAt" : "createdAt";
+  const instanceSortDirection = useDurableUiSetting("agtools.codex.instances.sort_direction") === "desc" ? "desc" : "asc";
   const displayInstances = useMemo(() => {
     const source =
       codexInstances.length > 0
@@ -1152,21 +1180,20 @@ export function CodexModelProviderManager({
               isDefault: true,
             } as InstanceProfile,
           ];
-    const sortPreference = readCodexInstanceSortPreference();
     return [...source].sort((a, b) => {
       if (a.isDefault && !b.isDefault) return -1;
       if (!a.isDefault && b.isDefault) return 1;
       const av =
-        sortPreference.field === "createdAt"
+        instanceSortField === "createdAt"
           ? a.createdAt || 0
           : a.lastLaunchedAt || 0;
       const bv =
-        sortPreference.field === "createdAt"
+        instanceSortField === "createdAt"
           ? b.createdAt || 0
           : b.lastLaunchedAt || 0;
-      return sortPreference.direction === "asc" ? av - bv : bv - av;
+      return instanceSortDirection === "asc" ? av - bv : bv - av;
     });
-  }, [codexInstances]);
+  }, [codexInstances, instanceSortField, instanceSortDirection]);
 
   const resolveInstanceById = useCallback(
     (instanceId: string): InstanceProfile | null =>
@@ -1208,6 +1235,7 @@ export function CodexModelProviderManager({
           provider,
           apiKey,
           accounts,
+          providers,
         );
         if (!accountUsage) continue;
 
@@ -1285,7 +1313,8 @@ export function CodexModelProviderManager({
     const models: string[] = [];
     for (const provider of providers) {
       if (!batchTestSelectedProviderIds.has(provider.id)) continue;
-      for (const raw of provider.modelCatalog ?? []) {
+      const effective = resolveCodexModelProviderForApiKey(provider, getSelectedProviderApiKey(provider)?.apiKey);
+      for (const raw of effective.modelCatalog ?? []) {
         const model = raw.trim();
         if (!model || isImageGenerationModelId(model)) continue;
         const key = model.toLowerCase();
@@ -1309,7 +1338,7 @@ export function CodexModelProviderManager({
         label: t("codex.modelProviders.batchTest.modelCustom", "自定义模型…"),
       },
     ];
-  }, [batchTestSelectedProviderIds, providers, t]);
+  }, [batchTestSelectedProviderIds, providers, t, getSelectedProviderApiKey]);
 
   const resolvedBatchTestModel = useMemo(() => {
     if (batchTestModelId === "__custom__") {
@@ -1319,9 +1348,22 @@ export function CodexModelProviderManager({
     return trimmed || null;
   }, [batchTestModelCustom, batchTestModelId]);
 
-  const openBatchTestModal = useCallback(() => {
+  const openProviderPelican = useCallback(() => {
+    const source = selectedProviderIds.size > 0
+      ? filteredProviders.filter((provider) => selectedProviderIds.has(provider.id)) : filteredProviders;
+    useCodexPelicanStore.getState().openProviders(source.flatMap((provider) => {
+      const target = pelicanProviderTarget(provider, getSelectedProviderApiKey(provider)?.id);
+      return target ? [target] : [];
+    }));
+  }, [filteredProviders, selectedProviderIds, getSelectedProviderApiKey]);
+
+  const openBatchTestModal = useCallback((provider?: CodexModelProvider) => {
+    if (batchTestSession?.running) {
+      setBatchTestModalOpen(true);
+      return;
+    }
     const defaultSource =
-      selectedProviderIds.size > 0
+      provider ? [provider] : selectedProviderIds.size > 0
         ? filteredProviders.filter((provider) => selectedProviderIds.has(provider.id))
         : filteredProviders;
     const initialIds = defaultSource
@@ -1338,7 +1380,7 @@ export function CodexModelProviderManager({
     setBatchTestSession(null);
     setBatchTestStep("select");
     setBatchTestModalOpen(true);
-  }, [filteredProviders, getSelectedProviderApiKey, selectedProviderIds]);
+  }, [batchTestSession?.running, filteredProviders, getSelectedProviderApiKey, selectedProviderIds]);
 
   const markBatchTestCancelled = useCallback((runId: string) => {
     setBatchTestSession((current) => {
@@ -1434,7 +1476,8 @@ export function CodexModelProviderManager({
         apiKeyName: apiKey.name || provider.name,
         apiKey: apiKey.apiKey,
         wireApi: resolveProviderWireApi(provider),
-        modelCatalog: provider.modelCatalog ?? [],
+        authScheme: provider.authScheme,
+        modelCatalog: resolveCodexModelProviderForApiKey(provider, apiKey.apiKey).modelCatalog ?? [],
       };
     },
     [getSelectedProviderApiKey],
@@ -1515,6 +1558,30 @@ export function CodexModelProviderManager({
     [t],
   );
 
+  /** 启动预览的目标实例下拉：与账号总览一致，默认实例排在最前。 */
+  const launchPreviewInstanceOptions = useMemo(() => {
+    const options = displayInstances
+      .map((instance) => ({
+        value: instance.id,
+        label: getInstanceName(instance),
+        isDefault: Boolean(instance.isDefault),
+      }))
+      .sort((left, right) => {
+        if (left.isDefault !== right.isDefault) {
+          return left.isDefault ? -1 : 1;
+        }
+        return left.label.localeCompare(right.label);
+      })
+      .map(({ value, label }) => ({ value, label }));
+    if (!options.some((item) => item.value === DEFAULT_INSTANCE_ID)) {
+      options.unshift({
+        value: DEFAULT_INSTANCE_ID,
+        label: t("codex.modelProviders.instance.default", "默认实例"),
+      });
+    }
+    return options;
+  }, [displayInstances, getInstanceName, t]);
+
   const isInstanceReady = useCallback(
     (instance: InstanceProfile | null): boolean =>
       !instance ||
@@ -1541,9 +1608,12 @@ export function CodexModelProviderManager({
     [selectedSponsorTemplateId, sponsorProviderTemplates],
   );
   const openCreateModal = useCallback(() => {
+    setAccountEditor(null);
+    setEditorModelKeyId(null);
     setNotice(null);
     setFormError(null);
     setExistingApiKeySearchQuery("");
+    setEditingApiKey(null);
     setForm({
       ...EMPTY_FORM,
       wireApi: resolveDefaultProviderWireApi(CODEX_API_PROVIDER_CUSTOM_ID),
@@ -1584,45 +1654,122 @@ export function CodexModelProviderManager({
     });
   }, []);
 
-  const openEditModal = useCallback((provider: CodexModelProvider) => {
+  const openEditModal = useCallback((provider: CodexModelProvider, account?: CodexAccount, modelKeyId?: string) => {
     setNotice(null);
     setFormError(null);
     setExistingApiKeySearchQuery("");
+    setEditingApiKey(null);
     const resolvedWireApi = resolveProviderWireApi(provider);
+    const selectedKey = modelKeyId !== undefined
+      ? provider.apiKeys.find(key => key.id === modelKeyId)
+      : provider.apiKeys.find(key => key.apiKey.trim() === account?.openai_api_key?.trim());
+    const linkedAccount = account && (!provider.id || findCodexModelProviderForAccount(providers, account)?.id === provider.id)
+      ? account : undefined;
+    const modelConfig = selectedKey ? resolveCodexModelProviderForAccount(provider, selectedKey.apiKey, linkedAccount) : linkedAccount ? {
+      ...provider, modelCatalog: linkedAccount.api_model_catalog, modelContextWindows: linkedAccount.api_model_context_windows,
+      supportsVision: linkedAccount.api_supports_vision === true,
+      modelCapabilities: Object.fromEntries(Object.entries(linkedAccount.api_model_vision_support ?? {}).map(([model, supportsVision]) => [model, { supportsVision }])),
+      visionRoutingModel: linkedAccount.api_vision_routing_model ?? undefined,
+    } : provider;
+    setAccountEditor(account ? { accountId: account.id, apiKeyId: selectedKey?.id ?? "__new__", syncModels: account.api_sync_model_catalog_to_codex === true } : null);
+    setEditorModelKeyId(selectedKey?.id ?? (account ? "__new__" : null));
     setForm({
       providerId: provider.id,
       name: provider.name,
       baseUrl: provider.baseUrl,
-      modelCatalogText: (provider.modelCatalog ?? []).join("\n"),
-      supportsVision: provider.supportsVision === true,
-      visionModelText: visionModelTextFromCapabilities(provider.modelCapabilities),
-      visionRoutingModel: provider.visionRoutingModel ?? "",
+      modelCatalogText: (modelConfig.modelCatalog ?? []).join("\n"),
+      modelContextWindowsDraft: contextWindowDraftsFromRecord(
+        modelConfig.modelContextWindows,
+        modelConfig.modelCatalog ?? [],
+      ),
+      supportsVision: modelConfig.supportsVision === true,
+      visionModelText: visionModelTextFromCapabilities(modelConfig.modelCapabilities),
+      visionModelStates: visionModelStatesFromCapabilities(modelConfig.modelCapabilities),
+      visionRoutingModel: modelConfig.visionRoutingModel ?? "",
       website: provider.website ?? "",
       apiKeyUrl: provider.apiKeyUrl ?? "",
       wireApi: resolvedWireApi,
+      authScheme: provider.authScheme ?? "x-api-key",
       supportsWebsockets:
         resolvedWireApi === "responses" && provider.supportsWebsockets === true,
       enableModePreference:
         provider.enableModePreference ??
-        resolveEnableModePreferenceForWireApi(resolvedWireApi),
+        resolveEnableModePreferenceForWireApi(
+          resolvedWireApi,
+          resolveCodexApiProviderPresetId(provider.baseUrl),
+        ),
       integrationType: provider.integrationType ?? "",
-      newApiKeyName: "",
-      newApiKey: "",
+      customUsageText: provider.customUsage ? JSON.stringify(provider.customUsage, null, 2) : "",
+      newApiKeyName: account && !selectedKey ? account.account_name ?? "" : "",
+      newApiKey: account && !selectedKey && modelKeyId === undefined ? account.openai_api_key ?? "" : "",
+      newUsageApiKey: "",
     });
     setSelectedPresetId(resolveCodexApiProviderPresetId(provider.baseUrl));
     setSelectedSponsorTemplateId(null);
     setShowModal(true);
-  }, []);
+  }, [providers]);
+
+  useEffect(() => {
+    if (!editingAccountId) { openedAccountEditorRef.current = null; return; }
+    if (openedAccountEditorRef.current === editingAccountId) return;
+    const account = accounts.find(item => item.id === editingAccountId);
+    if (!account) return;
+    openedAccountEditorRef.current = editingAccountId;
+    const baseUrl = resolveAccountUsageBaseUrl(account);
+    const provider = findCodexModelProviderForAccount(providers, account);
+    if (provider) { openEditModal(provider, account); return; }
+    // An account without a saved provider opens immediately from its local snapshot.
+    openEditModal({
+      id: "", name: account.api_provider_name || account.account_name || baseUrl,
+      baseUrl, wireApi: account.api_wire_api ?? "responses", authScheme: account.api_auth_scheme ?? "x-api-key",
+      supportsWebsockets: account.api_supports_websockets === true, supportsVision: account.api_supports_vision === true,
+      modelCatalog: account.api_model_catalog, modelContextWindows: account.api_model_context_windows,
+      modelCapabilities: Object.fromEntries(Object.entries(account.api_model_vision_support ?? {}).map(([model, supportsVision]) => [model, { supportsVision }])),
+      visionRoutingModel: account.api_vision_routing_model ?? undefined,
+      apiKeys: [], createdAt: Date.now(), updatedAt: Date.now(),
+    }, account);
+    setForm(current => ({ ...current, providerId: null, newApiKey: account.openai_api_key ?? "", newApiKeyName: account.account_name ?? "" }));
+  }, [editingAccountId, accounts, providers, openEditModal]);
+
+  const selectEditorModelKey = useCallback((keyId: string) => {
+    if (!currentEditingProvider) return;
+    const key = currentEditingProvider.apiKeys.find(item => item.id === keyId);
+    const account = accounts.find(item => item.id === accountEditor?.accountId);
+    const linkedAccount = account && findCodexModelProviderForAccount(providers, account)?.id === currentEditingProvider.id
+      ? account : undefined;
+    const config = key ? resolveCodexModelProviderForAccount(currentEditingProvider, key.apiKey, linkedAccount) : currentEditingProvider;
+    setEditorModelKeyId(key?.id ?? (keyId === "__new__" ? "__new__" : null));
+    setFormError(null);
+    setForm(current => ({ ...current, modelCatalogText: (config.modelCatalog ?? []).join("\n"),
+      modelContextWindowsDraft: contextWindowDraftsFromRecord(config.modelContextWindows, config.modelCatalog ?? []),
+      supportsVision: config.supportsVision === true, visionModelText: visionModelTextFromCapabilities(config.modelCapabilities),
+      visionModelStates: visionModelStatesFromCapabilities(config.modelCapabilities), visionRoutingModel: config.visionRoutingModel ?? "" }));
+  }, [accountEditor?.accountId, accounts, currentEditingProvider, providers]);
+
+  const selectAccountEditorProvider = useCallback((providerId: string) => {
+    const provider = providers.find(item => item.id === providerId);
+    const account = accounts.find(item => item.id === accountEditor?.accountId);
+    if (provider && account) {
+      openEditModal(provider, {
+        ...account,
+        api_sync_model_catalog_to_codex: accountEditor?.syncModels,
+      }, provider.apiKeys[0]?.id ?? "__new__");
+    }
+  }, [providers, accounts, accountEditor, openEditModal]);
 
   const closeModal = useCallback(() => {
     if (saving) return;
+    setEditingApiKey(null);
     setShowModal(false);
     setFormError(null);
-  }, [saving]);
+    setAccountEditor(null);
+    onAccountEditorClose?.();
+  }, [saving, onAccountEditorClose]);
 
   useEscClose(showModal, closeModal);
 
   const mutateForm = useCallback((patch: Partial<ProviderFormState>) => {
+    setFormError(null);
     setForm((prev) => ({ ...prev, ...patch }));
   }, []);
 
@@ -1646,14 +1793,27 @@ export function CodexModelProviderManager({
         name: preset.name,
         baseUrl: preset.baseUrls[0] ?? "",
         modelCatalogText: (preset.modelCatalog ?? []).join("\n"),
+        modelContextWindowsDraft: contextWindowDraftsFromRecord(
+          undefined,
+          preset.modelCatalog ?? [],
+        ),
         supportsVision: false,
-        visionModelText: "",
+        visionModelText: (preset.visionModelCatalog ?? []).join("\n"),
+        visionModelStates: Object.fromEntries(
+          (preset.visionModelCatalog ?? []).map((model) => [
+            model.trim().toLowerCase(),
+            true,
+          ]),
+        ),
         visionRoutingModel: "",
         website: preset.website ?? "",
         apiKeyUrl: preset.apiKeyUrl ?? "",
         wireApi,
         supportsWebsockets: false,
-        enableModePreference: resolveEnableModePreferenceForWireApi(wireApi),
+        enableModePreference: resolveEnableModePreferenceForWireApi(
+          wireApi,
+          preset.id,
+        ),
         integrationType: "",
       });
     },
@@ -1672,6 +1832,10 @@ export function CodexModelProviderManager({
         name: template.name,
         baseUrl: template.baseUrl,
         modelCatalogText: template.modelCatalog.join("\n"),
+        modelContextWindowsDraft: contextWindowDraftsFromRecord(
+          undefined,
+          template.modelCatalog,
+        ),
         supportsVision: template.supportsVision,
         visionModelText: "",
         visionRoutingModel: "",
@@ -1709,12 +1873,6 @@ export function CodexModelProviderManager({
           "Base URL 格式无效",
         );
       }
-      if (raw.includes("PROVIDER_BASE_URL_EXISTS")) {
-        return t(
-          "codex.modelProviders.validation.baseUrlExists",
-          "该 Base URL 已存在",
-        );
-      }
       if (raw.includes("PROVIDER_NOT_FOUND")) {
         return t(
           "codex.modelProviders.validation.providerNotFound",
@@ -1722,73 +1880,6 @@ export function CodexModelProviderManager({
         );
       }
       return raw.replace(/^Error:\s*/, "");
-    },
-    [t],
-  );
-
-  const formatProviderTestFailure = useCallback(
-    (failure: CodexLocalAccessTestFailure): string => {
-      const titleByStage: Record<string, string> = {
-        credential: t(
-          "codex.modelProviders.testFailure.credential",
-          "API Key 不可用",
-        ),
-        url: t("codex.modelProviders.testFailure.url", "Base URL 无效"),
-        network: t(
-          "codex.modelProviders.testFailure.network",
-          "网络连接失败",
-        ),
-        models: t(
-          "codex.modelProviders.testFailure.models",
-          "模型列表接口异常",
-        ),
-        parse: t(
-          "codex.modelProviders.testFailure.parse",
-          "响应解析失败",
-        ),
-      };
-      const suggestionByCode: Record<string, string> = {
-        add_api_key: t(
-          "codex.modelProviders.testSuggestion.addApiKey",
-          "请先为该供应商添加 API Key，然后再测试连接。",
-        ),
-        check_base_url: t(
-          "codex.modelProviders.testSuggestion.checkBaseUrl",
-          "请检查 Base URL 是否包含正确版本路径，例如 /v1。",
-        ),
-        check_network: t(
-          "codex.modelProviders.testSuggestion.checkNetwork",
-          "请检查供应商地址、网络代理、防火墙或上游服务状态。",
-        ),
-        check_api_key: t(
-          "codex.modelProviders.testSuggestion.checkApiKey",
-          "请检查 API Key 是否有效、权限是否包含模型列表接口。",
-        ),
-        check_provider_status: t(
-          "codex.modelProviders.testSuggestion.checkProviderStatus",
-          "请检查供应商服务状态、网络代理或供应商接口兼容性。",
-        ),
-        check_openai_compatible_models: t(
-          "codex.modelProviders.testSuggestion.checkModelsApi",
-          "请确认该供应商提供 OpenAI 兼容的模型列表响应。",
-        ),
-      };
-      const detail =
-        failure.status !== null
-          ? t("codex.modelProviders.testFailure.httpStatus", {
-              defaultValue: "HTTP {{status}}",
-              status: failure.status,
-            })
-          : failure.cause;
-      const title = titleByStage[failure.stage] ?? failure.title;
-      const suggestion =
-        suggestionByCode[failure.suggestion] ?? failure.suggestion;
-      return t("codex.modelProviders.testFailure.message", {
-        defaultValue: "{{title}}：{{detail}}。{{suggestion}}",
-        title,
-        detail,
-        suggestion,
-      });
     },
     [t],
   );
@@ -1947,6 +2038,7 @@ export function CodexModelProviderManager({
       return;
     }
     const runId = createProviderBatchTestRunId();
+    latestBatchTestRunIdRef.current = runId;
     cancelledBatchTestRunIdsRef.current.delete(runId);
     setBatchTestCancelling(false);
     setNotice(null);
@@ -1975,6 +2067,11 @@ export function CodexModelProviderManager({
         cancelledBatchTestRunIdsRef.current.delete(result.runId);
         return;
       }
+      if (latestBatchTestRunIdRef.current !== result.runId) return;
+      const records = [...result.records].sort(compareCodexModelProviderChatTestRecords);
+      if (records.length > 1) {
+        setProviderTestOrder(new Map(records.map((record, index) => [record.providerId, index])));
+      }
       setBatchTestSession((current) => {
         if (!current || current.runId !== result.runId) return current;
         return {
@@ -1985,7 +2082,7 @@ export function CodexModelProviderManager({
           failureCount: result.failureCount,
           running: false,
           cancelled: false,
-          records: result.records.map(toProviderBatchTestRecordView),
+          records: records.map(toProviderBatchTestRecordView),
         };
       });
     } catch (err) {
@@ -1993,6 +2090,7 @@ export function CodexModelProviderManager({
         cancelledBatchTestRunIdsRef.current.delete(runId);
         return;
       }
+      if (latestBatchTestRunIdRef.current !== runId) return;
       const errorText = parseServiceError(err);
       setBatchTestError(errorText);
       setBatchTestSession((current) =>
@@ -2023,22 +2121,16 @@ export function CodexModelProviderManager({
   ]);
 
   const handleDeleteBatchTestResults = useCallback(async () => {
-    if (batchTestDeleting || batchTestSession?.running) return;
+    if (batchTestDeleting || providerDeletionRef.current || batchTestSession?.running) return;
     const providerIds = Array.from(batchTestResultSelectedProviderIds);
     if (providerIds.length === 0) return;
     const providerIdSet = new Set(providerIds);
-    const linkedAccountIds = accounts
-      .filter(
-        (account) =>
-          isCodexApiKeyAccount(account) &&
-          !!account.api_provider_id &&
-          providerIdSet.has(account.api_provider_id),
-      )
-      .map((account) => account.id);
+    const targets = providers.filter(provider => providerIdSet.has(provider.id));
+    const linkedAccountIds = findCodexModelProviderAccountIds(targets, accounts, providers);
     const confirmed = await confirmDialog(
       t("codex.modelProviders.batchTest.deleteConfirm", {
         defaultValue:
-          "确认删除选中的 {{providerCount}} 个供应商吗？会同时删除 {{accountCount}} 个精确关联的 Codex API Key 账号。",
+          "确认删除选中的 {{providerCount}} 个供应商及其关联的 {{accountCount}} 个账号吗？",
         providerCount: providerIds.length,
         accountCount: linkedAccountIds.length,
       }),
@@ -2054,16 +2146,7 @@ export function CodexModelProviderManager({
     setBatchTestDeleting(true);
     setBatchTestError(null);
     try {
-      if (linkedAccountIds.length > 0) {
-        await deleteCodexAccounts(linkedAccountIds);
-        await emitAccountsChanged({
-          platformId: "codex",
-          reason: "delete",
-        });
-      }
-      for (const providerId of providerIds) {
-        await deleteCodexModelProvider(providerId);
-      }
+      if (!await deleteProvidersAndAccounts(targets, linkedAccountIds)) return;
       setSelectedProviderIds((previous) => {
         const next = new Set(previous);
         providerIds.forEach((providerId) => next.delete(providerId));
@@ -2091,7 +2174,6 @@ export function CodexModelProviderManager({
           records: nextRecords,
         };
       });
-      await reloadProviders();
       setNotice({
         tone: "success",
         text: t("codex.modelProviders.batchTest.deleteSuccess", {
@@ -2113,11 +2195,12 @@ export function CodexModelProviderManager({
     }
   }, [
     accounts,
+    providers,
+    deleteProvidersAndAccounts,
     batchTestDeleting,
     batchTestResultSelectedProviderIds,
     batchTestSession?.running,
     parseServiceError,
-    reloadProviders,
     t,
   ]);
 
@@ -2129,12 +2212,42 @@ export function CodexModelProviderManager({
     const name = form.name.trim();
     const baseUrl = form.baseUrl.trim();
     const normalizedBaseUrl = normalizeCodexModelProviderBaseUrl(baseUrl);
-    const newApiKey = form.newApiKey.trim();
     const modelCatalog = parseModelCatalogText(form.modelCatalogText);
-    const modelCapabilities = parseVisionModelText(form.visionModelText);
+    let customUsage: CustomProviderUsage | undefined;
+    try {
+      if (!accountEditor && !isOpenAIOfficialUsageUrl(baseUrl)) {
+        customUsage = parseCustomProviderUsage(form.customUsageText, baseUrl);
+      }
+    } catch {
+      setFormError(t("codex.customProviderUsage.invalid", "请检查额度查询 JSON、接口地址是否与供应商同源，以及字段映射。"));
+      return;
+    }
+    const parsedWindows = parseContextWindowDrafts(
+      form.modelContextWindowsDraft,
+      modelCatalog,
+    );
+    if (!parsedWindows.ok) {
+      setFormError(
+        t(
+          "codex.experimentalModelCatalog.models.validation.contextWindow",
+          "上下文窗口必须是大于 0 的整数",
+        ),
+      );
+      return;
+    }
+    const modelCapabilities = buildProviderModelVisionCapabilities(
+      form.visionModelText,
+      form.visionModelStates,
+      modelCatalog,
+      form.supportsVision,
+    );
     const visionRoutingModel = form.visionRoutingModel.trim();
-    const isCreate = !form.providerId;
-    const existingKeyCount = currentEditingProvider?.apiKeys.length ?? 0;
+    const providerToUpdate = currentEditingProvider;
+    const isCreate = !providerToUpdate;
+    const existingKeyCount = providerToUpdate?.apiKeys.length ?? 0;
+    const selectedAccountKey = providerToUpdate?.apiKeys.find(key => key.id === accountEditor?.apiKeyId);
+    const needsNewKey = isCreate || existingKeyCount === 0 || editorModelKeyId === "__new__" || (accountEditor && !selectedAccountKey);
+    const newApiKey = form.newApiKey.trim() || (needsNewKey ? resolveOllamaLocalPlaceholderKey(baseUrl) : "");
 
     if (!name) {
       setFormError(
@@ -2151,7 +2264,11 @@ export function CodexModelProviderManager({
       );
       return;
     }
-    if (isCreate && !newApiKey) {
+    if (!isValidProviderApiKeyUrl(form.apiKeyUrl)) {
+      setFormError(t("codex.modelProviders.validation.apiKeyUrlInvalid"));
+      return;
+    }
+    if ((isCreate || editorModelKeyId === "__new__") && !newApiKey) {
       setFormError(
         t(
           "codex.modelProviders.validation.apiKeyRequiredOnCreate",
@@ -2170,111 +2287,110 @@ export function CodexModelProviderManager({
       return;
     }
 
+    if (accountEditor && !selectedAccountKey && !newApiKey) {
+      setFormError(t("codex.quickSwitch.validation.apiKeyRequired"));
+      return;
+    }
+    const modelConfig = { modelCatalog, modelContextWindows: parsedWindows.windows,
+      supportsVision: form.supportsVision, modelCapabilities, visionRoutingModel: visionRoutingModel || null };
+    const boundCatalog = selectedAccountKey && selectedAccountKey.id !== editorModelKeyId
+      ? selectedAccountKey.modelCatalog ?? (editorModelKeyId ? providerToUpdate?.modelCatalog : modelCatalog)
+      : accountEditor?.apiKeyId === "__new__" && editorModelKeyId && editorModelKeyId !== "__new__"
+        ? providerToUpdate?.modelCatalog : modelCatalog;
+    const effectiveWireApi = resolveCodexProviderCapabilityProfile({ baseUrl, wireApi: form.wireApi }).wireApi;
+    if (accountEditor?.syncModels && effectiveWireApi === "responses" && resolveCodexApiProviderPresetId(baseUrl) !== "openai_official" && !boundCatalog?.length) {
+      setFormError(t("codex.api.modelCatalog.syncRequiresModels"));
+      return;
+    }
     setSaving(true);
     try {
       let savedProvider: CodexModelProvider | null = null;
-      if (!form.providerId) {
+      if (!providerToUpdate) {
         savedProvider = await createCodexModelProvider({
           name,
           baseUrl,
           sourceTag: selectedSponsorTemplate?.id,
           modelCatalog,
+          modelContextWindows: parsedWindows.windows,
           supportsVision: form.supportsVision,
           modelCapabilities,
           visionRoutingModel,
           website: form.website,
           apiKeyUrl: form.apiKeyUrl,
-          wireApi: form.wireApi,
+          wireApi: effectiveWireApi,
+          authScheme: form.authScheme,
           supportsWebsockets: form.supportsWebsockets,
           enableModePreference: form.enableModePreference,
           integrationType: form.integrationType || undefined,
+          customUsage,
           initialApiKey: newApiKey || undefined,
           initialApiKeyName: form.newApiKeyName,
+          initialUsageApiKey: form.newUsageApiKey,
         });
       } else {
-        savedProvider = await updateCodexModelProvider(form.providerId, {
+        savedProvider = await updateCodexModelProvider(providerToUpdate.id, {
           name,
           baseUrl,
-          sourceTag: selectedSponsorTemplate?.id ?? null,
-          modelCatalog,
-          supportsVision: form.supportsVision,
-          modelCapabilities,
-          visionRoutingModel,
+          sourceTag: selectedSponsorTemplate?.id ?? providerToUpdate.sourceTag ?? null,
+          ...(editorModelKeyId === "__new__" ? {} : editorModelKeyId ? { keyModelConfig: { apiKeyId: editorModelKeyId, config: modelConfig } } : modelConfig),
           website: form.website,
           apiKeyUrl: form.apiKeyUrl,
-          wireApi: form.wireApi,
+          wireApi: effectiveWireApi,
+          authScheme: form.authScheme,
           supportsWebsockets: form.supportsWebsockets,
           enableModePreference: form.enableModePreference,
           integrationType: form.integrationType || null,
+          ...(accountEditor ? {} : { customUsage: customUsage ?? null }),
         });
         if (newApiKey) {
           savedProvider = await addApiKeyToCodexModelProvider(
-            form.providerId,
+            providerToUpdate.id,
             newApiKey,
             form.newApiKeyName,
+            form.newUsageApiKey,
           );
-        }
-      }
-      if (savedProvider && newApiKey) {
-        try {
-          const usageSummary = await queryCodexModelProviderUsage({
-            baseUrl: savedProvider.baseUrl,
-            apiKey: newApiKey,
-            integrationType: savedProvider.integrationType ?? null,
-          });
-          setProviderUsageMap((previous) => ({
-            ...previous,
-            [savedProvider.id]: { loading: false, summary: usageSummary },
-          }));
-          if (
-            (usageSummary.mode === "sub2api" ||
-              usageSummary.mode === "new_api") &&
-            usageSummary.mode !== savedProvider.integrationType
-          ) {
-            await saveCodexModelProviderDetectedIntegrationType(
-              savedProvider.id,
-              usageSummary.mode,
-            );
+          if (editorModelKeyId === "__new__") {
+            const key = savedProvider.apiKeys.find(item => item.apiKey.trim() === newApiKey)!;
+            savedProvider = await updateCodexModelProvider(savedProvider.id, { keyModelConfig: { apiKeyId: key.id, config: modelConfig } });
+            setEditorModelKeyId(key.id);
           }
-        } catch (usageErr) {
-          console.warn("[CodexModelProviders] 额度类型探测失败", usageErr);
         }
       }
-      if (savedProvider && currentEditingProvider) {
-        const linkedAccountIds = findCodexAccountsReferencingModelProvider(
-          currentEditingProvider,
-          accounts,
-        );
+      // Keep the persisted provider available after a downstream sync failure so retry is idempotent.
+      setProviders(current => [...current.filter(item => item.id !== savedProvider!.id), savedProvider!]);
+      setForm(current => ({ ...current, providerId: savedProvider!.id, newApiKey: "", newApiKeyName: "", newUsageApiKey: "" }));
+      if (accountEditor) {
+        const key = savedProvider.apiKeys.find(item => item.id === accountEditor.apiKeyId)
+          ?? savedProvider.apiKeys.find(item => newApiKey && item.apiKey.trim() === newApiKey);
+        if (!key) throw new Error(t("codex.quickSwitch.validation.apiKeyRequired"));
+        setAccountEditor(current => current ? { ...current, apiKeyId: key.id } : null);
+        const snapshot = buildCodexModelProviderAccountSnapshot(savedProvider, key.name, key.apiKey);
+        await updateCodexApiKeyCredentials(accountEditor.accountId, key.apiKey, snapshot.apiBaseUrl,
+          snapshot.apiProviderMode, snapshot.apiProviderId, snapshot.apiProviderName, snapshot.apiModelCatalog,
+          snapshot.apiSupportsVision, snapshot.apiModelVisionSupport, snapshot.apiVisionRoutingModel,
+          snapshot.apiWireApi, snapshot.apiSupportsWebsockets,
+          accountEditor.syncModels && snapshot.apiWireApi === "responses" && snapshot.apiProviderMode !== "openai_builtin",
+          snapshot.accountName, snapshot.apiModelContextWindows, savedProvider.authScheme ?? "x-api-key");
+      }
+      if (savedProvider && providerToUpdate) {
+        const linkedAccountIds = findCodexModelProviderAccountIds([providerToUpdate], accounts, providers);
         if (linkedAccountIds.length > 0) {
           const presetId = resolveCodexApiProviderPresetId(savedProvider.baseUrl);
           const isOpenAIOfficial = presetId === "openai_official";
           const wireApi = resolveProviderWireApi(savedProvider);
-          const updatedAccountCount = await syncCodexApiKeyProviderAccounts({
-            accountIds: linkedAccountIds,
-            apiBaseUrl: savedProvider.baseUrl,
-            apiProviderMode: isOpenAIOfficial ? "openai_builtin" : "custom",
-            apiProviderId:
-              presetId === CODEX_API_PROVIDER_CUSTOM_ID
-                ? savedProvider.id
-                : presetId,
-            apiProviderName: savedProvider.name,
-            apiModelCatalog: savedProvider.modelCatalog,
-            apiWireApi: wireApi,
-            apiSupportsWebsockets:
-              !isOpenAIOfficial &&
-              wireApi === "responses" &&
-              savedProvider.supportsWebsockets === true,
-            apiSupportsVision: savedProvider.supportsVision === true,
-            apiModelVisionSupport: Object.fromEntries(
-              Object.entries(savedProvider.modelCapabilities ?? {}).map(
-                ([model, capability]) => [
-                  model,
-                  capability.supportsVision === true,
-                ],
-              ),
-            ),
-            apiVisionRoutingModel: savedProvider.visionRoutingModel,
-          });
+          let updatedAccountCount = 0;
+          for (const accountId of linkedAccountIds) {
+            if (accountId === accountEditor?.accountId) continue;
+            const account = accounts.find((item) => item.id === accountId);
+            if (!account?.openai_api_key?.trim()) continue;
+            const key = savedProvider.apiKeys.find((item) => item.apiKey.trim() === account.openai_api_key?.trim());
+            updatedAccountCount += await syncCodexApiKeyProviderAccounts({
+              accountIds: [accountId],
+              ...buildCodexModelProviderAccountSnapshot(savedProvider, key?.name, account.openai_api_key),
+              apiProviderMode: isOpenAIOfficial ? "openai_builtin" : "custom",
+              apiWireApi: wireApi,
+            });
+          }
           if (updatedAccountCount > 0) {
             await emitAccountsChanged({
               platformId: "codex",
@@ -2283,13 +2399,22 @@ export function CodexModelProviderManager({
           }
         }
       }
-      await reloadProviders();
+      await emitAccountsChanged({ platformId: "codex", reason: "provider-snapshot-sync" });
+      await fetchAccounts();
+      await reloadProviders(false);
+      setAccountEditor(null);
+      onAccountEditorClose?.();
       setShowModal(false);
       setForm(EMPTY_FORM);
       setFormError(null);
       setNotice({
         tone: "success",
-        text: t("codex.modelProviders.saveSuccess", "模型供应商已保存"),
+        text: currentEditingProvider
+          ? `${t("codex.modelProviders.saveSuccess", "模型供应商已保存")} ${t(
+              "codex.modelProviders.settingsRestartHint",
+              "供应商配置已更新。若关联的 Codex 或 API 服务正在运行，请重启后生效。",
+            )}`
+          : t("codex.modelProviders.saveSuccess", "模型供应商已保存"),
       });
     } catch (err) {
       setFormError(parseServiceError(err));
@@ -2297,7 +2422,12 @@ export function CodexModelProviderManager({
       setSaving(false);
     }
   }, [
+    accountEditor,
+    editorModelKeyId,
+    onAccountEditorClose,
+    fetchAccounts,
     accounts,
+    providers,
     currentEditingProvider,
     currentEditingProvider?.apiKeys.length,
     form,
@@ -2310,21 +2440,14 @@ export function CodexModelProviderManager({
 
   const handleDeleteProvider = useCallback(
     async (provider: CodexModelProvider) => {
-      const referenceCount = providerReferenceMap.get(provider.id) ?? 0;
-      if (referenceCount > 0) {
-        setNotice({
-          tone: "error",
-          text: t("codex.modelProviders.deleteBlocked", {
-            defaultValue: "该供应商已被 {{count}} 个账号引用，禁止删除。",
-            count: referenceCount,
-          }),
-        });
-        return;
-      }
+      if (providerDeletionRef.current) return;
+      const linkedAccountIds = findCodexModelProviderAccountIds([provider], accounts, providers);
       const confirmed = await confirmDialog(
-        t("codex.modelProviders.confirmDelete", {
-          defaultValue: "确认删除供应商「{{name}}」吗？",
+        t(linkedAccountIds.length > 0
+          ? "codex.modelProviders.confirmDeleteWithAccounts"
+          : "codex.modelProviders.confirmDelete", {
           name: provider.name,
+          count: linkedAccountIds.length,
         }),
         {
           title: t("common.confirm", "确认"),
@@ -2334,9 +2457,14 @@ export function CodexModelProviderManager({
         },
       );
       if (!confirmed) return;
+      setNotice(null);
       try {
-        await deleteCodexModelProvider(provider.id);
-        await reloadProviders();
+        if (!await deleteProvidersAndAccounts([provider], linkedAccountIds)) return;
+        setSelectedProviderIds(previous => {
+          const next = new Set(previous);
+          next.delete(provider.id);
+          return next;
+        });
       } catch (err) {
         setNotice({
           tone: "error",
@@ -2347,26 +2475,109 @@ export function CodexModelProviderManager({
         });
       }
     },
-    [parseServiceError, providerReferenceMap, reloadProviders, t],
+    [accounts, deleteProvidersAndAccounts, parseServiceError, providers, t],
   );
 
   const handleDeleteApiKey = useCallback(
     async (provider: CodexModelProvider, apiKey: CodexModelProviderApiKey) => {
+      if (saving) return;
+      setFormError(null);
+      setNotice(null);
+      setSaving(true);
       try {
         await removeApiKeyFromCodexModelProvider(provider.id, apiKey.id);
-        await reloadProviders();
+        await reloadProviders(false);
       } catch (err) {
-        setNotice({
-          tone: "error",
-          text: t("codex.modelProviders.deleteApiKeyFailed", {
-            defaultValue: "删除 API Key 失败：{{error}}",
-            error: parseServiceError(err),
-          }),
-        });
+        setFormError(t("codex.modelProviders.deleteApiKeyFailed", {
+          defaultValue: "删除 API Key 失败：{{error}}",
+          error: parseServiceError(err),
+        }));
+      } finally {
+        setSaving(false);
       }
     },
-    [parseServiceError, reloadProviders, t],
+    [parseServiceError, reloadProviders, saving, t],
   );
+
+  const handleSaveApiKeyEdit = useCallback(async () => {
+    if (!editingApiKey || saving) return;
+    const provider = providers.find((item) => item.id === editingApiKey.providerId);
+    if (!provider) return;
+
+    setFormError(null);
+    const nextApiKey = editingApiKey.apiKey.trim();
+    if (!nextApiKey) {
+      setFormError(t("codex.modelProviders.validation.apiKeyRequired"));
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const savedProvider = await updateApiKeyOnCodexModelProvider(
+        provider.id,
+        editingApiKey.apiKeyId,
+        nextApiKey,
+        editingApiKey.name,
+      );
+      const previousApiKey = editingApiKey.originalApiKey.trim();
+      const linkedAccounts = accounts.filter(
+        (account) =>
+          isCodexApiKeyAccount(account) &&
+          account.openai_api_key?.trim() === previousApiKey &&
+          findCodexModelProviderForAccount(providers, account)?.id === provider.id,
+      );
+      const presetId = resolveCodexApiProviderPresetId(savedProvider.baseUrl);
+      const isOpenAIOfficial = presetId === "openai_official";
+      const wireApi = resolveProviderWireApi(savedProvider);
+      const inferredApiProviderMode = isOpenAIOfficial ? "openai_builtin" : "custom";
+      for (const account of linkedAccounts) {
+        const apiProviderMode = account.api_provider_mode ?? inferredApiProviderMode;
+        await updateCodexApiKeyCredentials(
+          account.id,
+          nextApiKey,
+          savedProvider.baseUrl,
+          apiProviderMode,
+          savedProvider.id,
+          savedProvider.name,
+          account.api_model_catalog,
+          account.api_supports_vision === true,
+          account.api_model_vision_support ?? {},
+          account.api_vision_routing_model ?? undefined,
+          account.api_wire_api ?? wireApi,
+          account.api_supports_websockets === true,
+          account.api_sync_model_catalog_to_codex,
+          account.account_name,
+          account.api_model_context_windows,
+          savedProvider.authScheme,
+        );
+      }
+      await reloadProviders(false);
+      if (linkedAccounts.length > 0) {
+        await emitAccountsChanged({
+          platformId: "codex",
+          reason: "provider-api-key-updated",
+        });
+      }
+      setEditingApiKey(null);
+      setNotice({
+        tone: "success",
+        text: t("codex.localAccess.apiKeyUpdateSuccess"),
+      });
+    } catch (err) {
+      const raw = String(err ?? "");
+      const message = raw.includes("API_KEY_EXISTS")
+        ? t("codex.modelProviders.validation.apiKeyExists")
+        : raw.includes("API_KEY_REQUIRED")
+          ? t("codex.modelProviders.validation.apiKeyRequired")
+          : t("codex.modelProviders.updateApiKeyFailed", {
+              defaultValue: "更新 API Key 失败：{{error}}",
+              error: raw.replace(/^Error:\s*/, ""),
+            });
+      setFormError(message);
+    } finally {
+      setSaving(false);
+    }
+  }, [accounts, editingApiKey, providers, reloadProviders, saving, t]);
 
   const handleRenameApiKey = useCallback(
     async (provider: CodexModelProvider, apiKey: CodexModelProviderApiKey) => {
@@ -2376,7 +2587,31 @@ export function CodexModelProviderManager({
       );
       if (next === null) return;
       try {
+        const previousName = apiKey.name;
         await renameApiKeyOnCodexModelProvider(provider.id, apiKey.id, next);
+        const nextName = resolveCodexModelProviderAccountName(provider.name, next);
+        const accountsToRename = accounts.filter(
+          (account) =>
+            isCodexApiKeyAccount(account) &&
+            account.openai_api_key?.trim() === apiKey.apiKey.trim() &&
+            findCodexModelProviderForAccount(providers, account)?.id === provider.id &&
+            shouldSyncCodexModelProviderAccountName(
+              account.account_name,
+              provider.name,
+              previousName,
+            ),
+        );
+        if (accountsToRename.length > 0) {
+          await Promise.all(
+            accountsToRename.map((account) =>
+              updateCodexAccountName(account.id, nextName),
+            ),
+          );
+          await emitAccountsChanged({
+            platformId: "codex",
+            reason: "provider-api-key-rename",
+          });
+        }
         await reloadProviders();
         setNotice({
           tone: "success",
@@ -2392,16 +2627,19 @@ export function CodexModelProviderManager({
         });
       }
     },
-    [parseServiceError, reloadProviders, t],
+    [accounts, parseServiceError, providers, reloadProviders, t],
   );
 
   const handleBatchDeleteProviders = useCallback(async () => {
+    if (providerDeletionRef.current) return;
     const ids = Array.from(selectedProviderIds);
     if (ids.length === 0) return;
+    const targets = providers.filter(provider => selectedProviderIds.has(provider.id));
+    const linkedAccountIds = findCodexModelProviderAccountIds(targets, accounts, providers);
     const confirmed = await confirmDialog(
-      t("codex.modelProviders.batchDeleteConfirm", {
-        defaultValue: "确定要删除选中的 {{count}} 个供应商吗？",
-        count: ids.length,
+      t("codex.modelProviders.batchTest.deleteConfirm", {
+        providerCount: targets.length,
+        accountCount: linkedAccountIds.length,
       }),
       {
         title: t("common.delete", "删除"),
@@ -2411,16 +2649,13 @@ export function CodexModelProviderManager({
     if (!confirmed) return;
     setNotice(null);
     try {
-      for (const id of ids) {
-        await deleteCodexModelProvider(id);
-      }
+      if (!await deleteProvidersAndAccounts(targets, linkedAccountIds)) return;
       setSelectedProviderIds(new Set());
-      await reloadProviders();
       setNotice({
         tone: "success",
-        text: t("codex.modelProviders.batchDeleteSuccess", {
-          defaultValue: "已删除 {{count}} 个供应商",
-          count: ids.length,
+        text: t("codex.modelProviders.batchTest.deleteSuccess", {
+          providerCount: targets.length,
+          accountCount: linkedAccountIds.length,
         }),
       });
     } catch (err) {
@@ -2432,7 +2667,7 @@ export function CodexModelProviderManager({
         }),
       });
     }
-  }, [deleteCodexModelProvider, parseServiceError, reloadProviders, selectedProviderIds, t]);
+  }, [accounts, providers, deleteProvidersAndAccounts, parseServiceError, selectedProviderIds, t]);
 
   const handleProviderInstanceChange = useCallback(
     async (provider: CodexModelProvider, instanceId: string) => {
@@ -2519,6 +2754,7 @@ export function CodexModelProviderManager({
       buildCodexPlanFilterOptions(providerOauthTierCounts, {
         includeError: false,
         pendingLabel: t("codex.pendingAuth.badge", "待授权"),
+        chatgptPlanLabel: t("chatgptPlan.title"),
       }),
     [providerOauthTierCounts, t],
   );
@@ -2574,7 +2810,10 @@ export function CodexModelProviderManager({
         splitValidityFilterValues(providerOauthFilterTypes);
       if (selectedTypes.size > 0) {
         result = result.filter((account) => {
-          if (selectedTypes.has("ERROR") && account.quota_error) return true;
+          if (
+            selectedTypes.has("ERROR") &&
+            getCodexAccountQuotaError(account.quota_error)
+          ) return true;
           return selectedTypes.has(resolvePlanKey(account));
         });
       }
@@ -2633,6 +2872,7 @@ export function CodexModelProviderManager({
       boundOauthAccountId: string | null,
     ) => {
       setProviderOauthSaving(true);
+      setProviderOauthError("");
       setNotice(null);
       try {
         await updateCodexModelProvider(provider.id, {
@@ -2647,9 +2887,8 @@ export function CodexModelProviderManager({
         });
         setProviderOauthPickerId(null);
       } catch (err) {
-        setNotice({
-          tone: "error",
-          text: boundOauthAccountId
+        setProviderOauthError(
+          boundOauthAccountId
             ? t("codex.api.oauthBinding.saveFailed", {
                 defaultValue: "OAuth 绑定失败：{{error}}",
                 error: parseServiceError(err),
@@ -2658,7 +2897,7 @@ export function CodexModelProviderManager({
                 defaultValue: "解除 OAuth 绑定失败：{{error}}",
                 error: parseServiceError(err),
               }),
-        });
+        );
       } finally {
         setProviderOauthSaving(false);
       }
@@ -2666,30 +2905,16 @@ export function CodexModelProviderManager({
     [parseServiceError, reloadProviders, t],
   );
 
-  useEffect(() => {
-    if (!providerOauthTarget) {
-      setProviderOauthSelectedAccountId("");
-      setProviderOauthSearchQuery("");
-      setProviderOauthFilterTypes([]);
-      setProviderOauthTagFilter([]);
-      setProviderOauthSortBy("last_used");
-      setProviderOauthSortDirection("desc");
-      return;
-    }
-    const bound = resolveBoundOAuthAccount(providerOauthTarget);
-    setProviderOauthSelectedAccountId(
-      bound && isOAuthBindingEligibleAccount(bound) ? bound.id : "",
-    );
+  useDialogSession(providerOauthTarget?.id ?? null, () => {
+    setProviderOauthError("");
+    // Keep the saved ID even when OAuth account metadata has not arrived yet.
+    setProviderOauthSelectedAccountId(providerOauthTarget?.boundOauthAccountId?.trim() ?? "");
     setProviderOauthSearchQuery("");
     setProviderOauthFilterTypes([]);
     setProviderOauthTagFilter([]);
     setProviderOauthSortBy("last_used");
     setProviderOauthSortDirection("desc");
-  }, [
-    isOAuthBindingEligibleAccount,
-    providerOauthTarget,
-    resolveBoundOAuthAccount,
-  ]);
+  });
 
   useEffect(() => {
     if (!providerOauthTarget) return;
@@ -2701,7 +2926,7 @@ export function CodexModelProviderManager({
     providerOauthSortBy,
     providerOauthSortDirection,
     providerOauthTagFilter,
-    providerOauthTarget,
+    providerOauthTarget?.id,
   ]);
 
   const isCurrentProviderActive = useCallback(
@@ -2713,9 +2938,8 @@ export function CodexModelProviderManager({
       if (lastEnabledProviderId === `${targetInstanceId}:${provider.id}`) {
         return true;
       }
-      const normalizedProviderBaseUrl = normalizeCodexModelProviderBaseUrl(
-        provider.baseUrl,
-      );
+      const usesProvider = (account?: CodexAccount | null) => account?.auth_mode === "apikey" &&
+        findCodexModelProviderForAccount(providers, account)?.id === provider.id;
       const selectedBindAccountId = targetInstance?.bindAccountId ?? null;
       const providerGatewayAccountId =
         selectedBindAccountId?.startsWith(CODEX_PROVIDER_GATEWAY_BIND_PREFIX)
@@ -2730,28 +2954,17 @@ export function CodexModelProviderManager({
           const boundGatewayAccount = accounts.find(
             (account) => account.id === providerGatewayAccountId,
           );
-          return (
-            boundGatewayAccount?.auth_mode === "apikey" &&
-            normalizeCodexModelProviderBaseUrl(
-              boundGatewayAccount.api_base_url ?? "",
-            ) === normalizedProviderBaseUrl
-          );
+          return usesProvider(boundGatewayAccount);
         }
         const boundAccount = accounts.find(
           (account) => account.id === selectedBindAccountId,
         );
-        return (
-          boundAccount?.auth_mode === "apikey" &&
-          normalizeCodexModelProviderBaseUrl(boundAccount.api_base_url ?? "") ===
-            normalizedProviderBaseUrl
-        );
+        return usesProvider(boundAccount);
       }
 
       const directActive =
         targetInstanceId === DEFAULT_INSTANCE_ID &&
-        currentAccount?.auth_mode === "apikey" &&
-        normalizeCodexModelProviderBaseUrl(currentAccount.api_base_url ?? "") ===
-          normalizedProviderBaseUrl;
+        usesProvider(currentAccount);
       if (directActive) return true;
 
       const gatewayAccountIds = new Set(
@@ -2764,22 +2977,49 @@ export function CodexModelProviderManager({
       ) {
         return false;
       }
-      return accounts.some((account) => {
-        if (!gatewayAccountIds.has(account.id)) return false;
-        if (account.auth_mode !== "apikey") return false;
-        return (
-          normalizeCodexModelProviderBaseUrl(account.api_base_url ?? "") ===
-          normalizedProviderBaseUrl
-        );
-      });
+      return accounts.some(account => gatewayAccountIds.has(account.id) && usesProvider(account));
     },
     [
       accounts,
       currentAccount,
       lastEnabledProviderId,
       localAccessState,
+      providers,
     ],
   );
+
+  const handleOpenInstanceConfig = useCallback(async (instanceId: string) => {
+    setNotice(null);
+    try {
+      await openCodexInstanceConfigToml(instanceId);
+    } catch (err) {
+      setNotice({ tone: "error", text: t("instances.form.codexQuickConfig.openFailed", {
+        error: parseServiceError(err),
+      }) });
+    }
+  }, [parseServiceError, t]);
+
+  async function handleOpenUninitializedInstance(instance: InstanceProfile) {
+    if (openingInstanceId) return;
+    setOpeningInstanceId(instance.id);
+    setNotice(null);
+    try {
+      if (instance.running) {
+        await openCodexInstanceWindow(instance.id);
+      } else {
+        await startCodexInstance(instance.id);
+      }
+      setRecheckInstanceOnFocus(true);
+      await reloadCodexInstances();
+    } catch (error) {
+      setNotice({ tone: "error", text: t("messages.actionFailed", {
+        action: t("common.open"),
+        error: parseServiceError(error),
+      }) });
+    } finally {
+      setOpeningInstanceId(null);
+    }
+  }
 
   const handleEnableProvider = useCallback(
     async (
@@ -2792,56 +3032,51 @@ export function CodexModelProviderManager({
       setNotice(null);
       setEnablingProviderId(provider.id);
       try {
+        const linkedAccount = accounts.find(account =>
+          isCodexApiKeyAccount(account) && account.openai_api_key?.trim() === apiKey.apiKey.trim() &&
+          findCodexModelProviderForAccount(providers, account)?.id === provider.id,
+        );
+        const effective = resolveCodexModelProviderForAccount(provider, apiKey.apiKey, linkedAccount);
         const presetId = resolveCodexApiProviderPresetId(provider.baseUrl);
         const isOpenAIOfficial = presetId === "openai_official";
         const wireApi = resolveProviderWireApi(provider);
-        const enableMode = resolveGatewayModeByWireApi(wireApi);
         const account = await addCodexAccountWithApiKey(
           apiKey.apiKey,
           provider.baseUrl,
           isOpenAIOfficial ? "openai_builtin" : "custom",
-          presetId === CODEX_API_PROVIDER_CUSTOM_ID ? provider.id : presetId,
+          provider.id,
           provider.name,
-          provider.modelCatalog,
-          provider.supportsVision === true,
+          effective.modelCatalog,
+          effective.supportsVision === true,
           Object.fromEntries(
-            Object.entries(provider.modelCapabilities ?? {}).map(([model, capability]) => [
+            Object.entries(effective.modelCapabilities ?? {}).map(([model, capability]) => [
               model,
               capability.supportsVision === true,
             ]),
           ),
-          provider.visionRoutingModel,
+          effective.visionRoutingModel,
           undefined,
           wireApi,
           provider.supportsWebsockets,
+          undefined,
+          effective.modelContextWindows,
+          effective.authScheme,
         );
+        prefetchCodexLaunchModels(account);
         await updateCodexApiKeyBoundOAuthAccount(
           account.id,
           provider.boundOauthAccountId?.trim() || null,
         );
-
-        await updateCodexInstance({
-          instanceId,
-          bindAccountId:
-            isOpenAIOfficial || enableMode === "direct"
-              ? account.id
-              : buildCodexProviderGatewayBindId(account.id),
-          followLocalAccount: false,
-        });
-        await startCodexInstance(instanceId);
-
+        await fetchAccounts();
         await reloadCurrentAccount();
         await reloadLocalAccessState();
         await reloadCodexInstances();
-        setLastEnabledProviderId(`${instanceId}:${provider.id}`);
-        setNotice({
-          tone: "success",
-          text: t("codex.modelProviders.enableSuccess", {
-            defaultValue:
-              "已启用 {{name}}，并启动 {{instance}}。",
-            name: provider.name,
-            instance: instanceName,
-          }),
+        // 启用完成后进入与账号总览完全相同的 Codex 启动预览。
+        setProviderLaunchPreview({
+          provider: effective,
+          account,
+          instanceId: instanceId || DEFAULT_CODEX_INSTANCE_ID,
+          instanceName,
         });
       } catch (err) {
         setNotice({
@@ -2856,8 +3091,11 @@ export function CodexModelProviderManager({
       }
     },
     [
+      accounts,
       enablingProviderId,
+      fetchAccounts,
       parseServiceError,
+      providers,
       reloadCurrentAccount,
       reloadCodexInstances,
       reloadLocalAccessState,
@@ -2865,73 +3103,105 @@ export function CodexModelProviderManager({
     ],
   );
 
-  const handleTestProvider = useCallback(
+  /** 启动预览确认：与账号流程一致（DeepSeek 先选接入方式与模型），再绑定实例并按需启动。 */
+  const executeProviderLaunchPreview = useCallback(
     async (
-      provider: CodexModelProvider,
-      apiKey: CodexModelProviderApiKey,
-      wireApi: CodexProviderWireApi,
-    ) => {
-      if (testingProviderId) return;
+      launchAfterSwitch: boolean,
+      launchOptions?: CodexLaunchPreviewLaunchOptions,
+    ): Promise<boolean | { projectStateDeferred: true }> => {
+      const preview = providerLaunchPreview;
+      if (!preview) return false;
       setNotice(null);
-      setTestingProviderId(provider.id);
       try {
-        const result = await testCodexModelProviderConnection({
-          baseUrl: provider.baseUrl,
-          apiKey: apiKey.apiKey,
-          wireApi,
-        });
-        if (result.failure) {
-          setNotice({
-            tone: "error",
-            text: formatProviderTestFailure(result.failure),
-          });
-          return;
+        let account = preview.account;
+        if (isCodexApiKeyAccount(account) && launchOptions?.providerAccessMode) {
+          account = await updateAccountInstanceAccess(
+            account.id,
+            launchOptions.providerAccessMode,
+            null,
+            launchOptions.imageGenerationAccountIds,
+            launchOptions.imageGenerationAccountModels,
+          );
         }
-        setNotice({
-          tone: "success",
-          text: t("codex.modelProviders.testSuccess", {
-            defaultValue:
-              "供应商连接正常：{{protocol}}，{{model}}，{{latency}}。",
-            protocol:
-              wireApi === "chat_completions"
-                ? t(
-                    "codex.modelProviders.wireApi.chatCompletions",
-                    "Chat Completions",
-                  )
-                : t(
-                    "codex.modelProviders.wireApi.responses",
-                    "Responses 原生",
-                  ),
-            model: result.output ?? result.modelId ?? provider.name,
-            latency:
-              result.latencyMs === null
-                ? "-"
-                : `${Math.max(0, Math.round(result.latencyMs))}ms`,
-          }),
-        });
+        const presetId = resolveCodexApiProviderPresetId(preview.provider.baseUrl);
+        const isOpenAIOfficial = presetId === "openai_official";
+        const enableMode = resolveGatewayModeByWireApi(
+          resolveProviderWireApi(preview.provider),
+          presetId,
+        );
+        const fallbackBindId = isOpenAIOfficial || enableMode === "direct"
+          ? account.id
+          : buildCodexProviderGatewayBindId(account.id);
+        const bindAccountId = resolveCodexProviderBindAccountId(account, fallbackBindId);
+        let deferred = false;
+        if (launchAfterSwitch) {
+          await updateCodexInstance({
+            instanceId: preview.instanceId,
+            bindAccountId,
+            followLocalAccount: false,
+            deferBindAccountApplication: true,
+          });
+          await startCodexInstance(preview.instanceId, { expectedSwitchBinding: bindAccountId });
+        } else {
+          deferred = await switchInstanceAccount(preview.instanceId, bindAccountId);
+        }
+        await reloadCurrentAccount();
+        await reloadLocalAccessState();
+        await reloadCodexInstances();
+        setLastEnabledProviderId(`${preview.instanceId}:${preview.provider.id}`);
+        if (deferred) return { projectStateDeferred: true };
+        setProviderLaunchPreview(null);
+        if (launchAfterSwitch) {
+          setNotice({
+            tone: "success",
+            text: t("codex.modelProviders.enableSuccess", {
+              defaultValue: "已启用 {{name}}，并启动 {{instance}}。",
+              name: preview.provider.name,
+              instance: preview.instanceName,
+            }),
+          });
+        }
+        return true;
       } catch (err) {
+        if (!launchAfterSwitch) throw err;
         setNotice({
           tone: "error",
-          text: t("codex.modelProviders.testFailed", {
-            defaultValue: "测试供应商失败：{{error}}",
+          text: t("codex.modelProviders.enableFailed", {
+            defaultValue: "启用供应商失败：{{error}}",
             error: parseServiceError(err),
           }),
         });
-      } finally {
-        setTestingProviderId(null);
+        return false;
       }
     },
-    [formatProviderTestFailure, parseServiceError, t, testingProviderId],
+    [
+      parseServiceError,
+      providerLaunchPreview,
+      reloadCurrentAccount,
+      reloadCodexInstances,
+      reloadLocalAccessState,
+      t,
+      updateAccountInstanceAccess,
+    ],
   );
 
+  const providerUsageInFlight = useRef(new Set<string>());
   const refreshProviderUsage = useCallback(
     async (provider: CodexModelProvider, apiKey?: CodexModelProviderApiKey | null) => {
-      if (!apiKey) return;
+      if (!apiKey || !canShowCodexProviderBalance(relayBalanceDisabled, provider.baseUrl, providerUsageMap[provider.id]?.summary?.mode)) return;
+      const usageConfig = resolveOpenAIUsageConfig(provider, apiKey.apiKey);
+      const sourceBinding = usageConfig?.binding ?? customProviderUsageBinding(provider);
+      if (isOpenAIOfficialUsageUrl(provider.baseUrl) && !usageConfig) return;
+      const queryId = sourceBinding ? `${provider.id}:${sourceBinding}` : provider.id;
+      if (providerUsageInFlight.current.has(queryId)) return;
+      providerUsageInFlight.current.add(queryId);
       setProviderUsageMap((previous) => ({
         ...previous,
         [provider.id]: {
           ...previous[provider.id],
           loading: true,
+          sourceBinding,
+          summary: previous[provider.id]?.sourceBinding === sourceBinding ? previous[provider.id]?.summary : undefined,
           error: undefined,
           unavailable: false,
         },
@@ -2940,7 +3210,9 @@ export function CodexModelProviderManager({
         const summary = await queryCodexModelProviderUsage({
           baseUrl: provider.baseUrl,
           apiKey: apiKey.apiKey,
+          usageApiKey: usageConfig?.apiKey,
           integrationType: provider.integrationType ?? null,
+          customUsage: provider.customUsage,
         });
         if (
           (summary.mode === "sub2api" || summary.mode === "new_api") &&
@@ -2949,9 +3221,9 @@ export function CodexModelProviderManager({
           await saveCodexModelProviderDetectedIntegrationType(provider.id, summary.mode);
           await reloadProviders();
         }
-        setProviderUsageMap((previous) => ({
+        setProviderUsageMap((previous) => previous[provider.id]?.sourceBinding !== sourceBinding ? previous : ({
           ...previous,
-          [provider.id]: { loading: false, summary, updatedAt: Date.now() },
+          [provider.id]: { loading: false, sourceBinding, summary, updatedAt: Date.now() },
         }));
       } catch (err) {
         const errorMessage = parseServiceError(err);
@@ -2959,20 +3231,44 @@ export function CodexModelProviderManager({
           errorMessage.includes("PROVIDER_USAGE_DETECT_FAILED") ||
           errorMessage.includes("PROVIDER_USAGE_HTTP_404") ||
           errorMessage.includes("PROVIDER_USAGE_TYPE_UNSUPPORTED");
-        setProviderUsageMap((previous) => ({
+        setProviderUsageMap((previous) => previous[provider.id]?.sourceBinding !== sourceBinding ? previous : ({
           ...previous,
-          [provider.id]: {
+          [provider.id]: isRelayBalanceDisabledError(err) ? { ...previous[provider.id], loading: false } : {
             loading: false,
+            sourceBinding,
             summary: previous[provider.id]?.summary,
             error: unavailable ? undefined : errorMessage,
             unavailable,
             updatedAt: Date.now(),
           },
         }));
+      } finally {
+        providerUsageInFlight.current.delete(queryId);
       }
     },
-    [parseServiceError, reloadProviders],
+    [parseServiceError, providerUsageMap, relayBalanceDisabled, reloadProviders],
   );
+
+  useEffect(() => {
+    const reload = (event: Event) => {
+      const { providerId, apiKeyId, binding } = (event as CustomEvent<{ providerId: string; apiKeyId: string; binding: string }>).detail;
+      const prefix = `${providerId}:${apiKeyId}:`;
+      void reloadProviders().then(() => setProviderUsageMap(previous => Object.fromEntries(
+        Object.entries(previous).map(([id, state]) => [id, state.sourceBinding?.startsWith(prefix) && state.sourceBinding !== binding ? { loading: false } : state]),
+      )));
+    };
+    window.addEventListener(OPENAI_USAGE_CONFIG_CHANGED_EVENT, reload);
+    return () => window.removeEventListener(OPENAI_USAGE_CONFIG_CHANGED_EVENT, reload);
+  }, [reloadProviders]);
+
+  useEffect(() => {
+    for (const provider of providers) {
+      const key = getSelectedProviderApiKey(provider);
+      const config = key && resolveOpenAIUsageConfig(provider, key.apiKey);
+      const state = providerUsageMap[provider.id];
+      if (config && !state?.loading && state?.sourceBinding !== config.binding) void refreshProviderUsage(provider, key);
+    }
+  }, [providers, getSelectedProviderApiKey, providerUsageMap, refreshProviderUsage]);
 
   const refreshAllProviderUsage = useCallback(async () => {
     if (providerUsageRefreshingAll) return;
@@ -2985,7 +3281,7 @@ export function CodexModelProviderManager({
         (item): item is {
           provider: CodexModelProvider;
           apiKey: CodexModelProviderApiKey;
-        } => Boolean(item.apiKey),
+        } => Boolean(item.apiKey) && canShowCodexProviderBalance(relayBalanceDisabled, item.provider.baseUrl, providerUsageMap[item.provider.id]?.summary?.mode),
       );
     if (refreshTargets.length === 0) return;
     setProviderUsageRefreshingAll(true);
@@ -3001,16 +3297,17 @@ export function CodexModelProviderManager({
   }, [
     getSelectedProviderApiKey,
     providerUsageRefreshingAll,
+    providerUsageMap,
     providers,
+    relayBalanceDisabled,
     refreshProviderUsage,
   ]);
 
-  const formatUsageMoney = useCallback((value?: number | null, unit?: string | null): string => {
-    if (typeof value !== "number" || Number.isNaN(value)) return "-";
-    const normalizedUnit = unit?.trim() || "USD";
-    const formatted = value.toFixed(value >= 100 ? 0 : 2);
-    return normalizedUnit === "USD" ? `$${formatted}` : `${formatted} ${normalizedUnit}`;
-  }, []);
+  const formatUsageMoney = useCallback(
+    (value?: number | null, unit?: string | null): string =>
+      formatModelProviderUsageMoney(value ?? undefined, unit ?? undefined),
+    [],
+  );
 
   const formatUsageQuotaValue = useCallback(
     (
@@ -3028,6 +3325,20 @@ export function CodexModelProviderManager({
   const formatUsageDetailLabel = useCallback(
     (key: string, fallback: string): string => {
       const labels: Record<string, string> = {
+        modelName: t("common.codexUsage.model"),
+        intervalRemaining: t("codex.modelProviders.usage.fields.intervalRemaining"),
+        intervalLimit: t("codex.modelProviders.usage.fields.intervalLimit"),
+        intervalRemainingPercent: t("codex.modelProviders.usage.fields.intervalRemainingPercent"),
+        intervalExpiresAt: t("codex.modelProviders.usage.fields.intervalExpiresAt"),
+        weeklyRemaining: t("codex.modelProviders.usage.fields.weeklyRemaining"),
+        weeklyLimit: t("codex.modelProviders.usage.fields.weeklyLimit"),
+        weeklyRemainingPercent: t("codex.modelProviders.usage.fields.weeklyRemainingPercent"),
+        weeklyExpiresAt: t("codex.modelProviders.usage.fields.weeklyExpiresAt"),
+        dailyLimit: t("common.apiBudget.dailyLimit"),
+        dailyRemaining: `${t("common.apiBudget.daily")} · ${t("codex.modelProviders.usage.fields.remaining")}`,
+        dailyExpiresAt: `${t("common.apiBudget.daily")} · ${t("common.apiBudget.resetsAt")}`,
+        monthlyRemainingPercent: `${t("common.apiBudget.monthly")} · ${t("codex.modelProviders.usage.fields.remaining")} (%)`,
+        monthlyExpiresAt: `${t("common.apiBudget.monthly")} · ${t("common.apiBudget.resetsAt")}`,
         status: t("codex.modelProviders.usage.fields.status", "状态"),
         planName: t("codex.modelProviders.usage.fields.planName", "订阅"),
         remaining: t("codex.modelProviders.usage.fields.remaining", "剩余额度"),
@@ -3081,6 +3392,11 @@ export function CodexModelProviderManager({
           "模型限制",
         ),
         totalUsage: t("codex.modelProviders.usage.fields.totalUsage", "累计消耗"),
+        isAvailable: t("codex.modelProviders.usage.fields.isAvailable"),
+        currency: t("codex.modelProviders.usage.fields.currency"),
+        totalBalance: t("codex.modelProviders.usage.fields.totalBalance", "总余额"),
+        grantedBalance: t("codex.modelProviders.usage.fields.grantedBalance", "赠金余额"),
+        toppedUpBalance: t("codex.modelProviders.usage.fields.toppedUpBalance", "充值余额"),
       };
       return labels[key] ?? fallback;
     },
@@ -3105,7 +3421,17 @@ export function CodexModelProviderManager({
       if (Number.isFinite(numeric) && item.key === "expiresAt") {
         return numeric > 0 ? formatDateTime(numeric * 1000) : "-";
       }
-      if (item.key === "quotaUnlimited" || item.key === "modelLimitsEnabled") {
+      if (
+        Number.isFinite(numeric) &&
+        ["intervalExpiresAt", "dailyExpiresAt", "weeklyExpiresAt", "monthlyExpiresAt"].includes(item.key)
+      ) {
+        return numeric > 0 ? formatDateTime(numeric * 1000) : "-";
+      }
+      if (
+        item.key === "quotaUnlimited" ||
+        item.key === "modelLimitsEnabled" ||
+        item.key === "isAvailable"
+      ) {
         if (raw === "true") return t("codex.modelProviders.usage.booleanTrue", "是");
         if (raw === "false") return t("codex.modelProviders.usage.booleanFalse", "否");
       }
@@ -3119,6 +3445,9 @@ export function CodexModelProviderManager({
           "hardLimitUsd",
           "softLimitUsd",
           "systemHardLimitUsd",
+          "totalBalance",
+          "grantedBalance",
+          "toppedUpBalance",
         ].includes(item.key)
       ) {
         return formatUsageMoney(numeric, unit);
@@ -3142,2629 +3471,266 @@ export function CodexModelProviderManager({
     [formatUsageMoney, t],
   );
 
-  return (
-    <div className="codex-provider-manager-page">
-      {notice && (
-        <div
-          className={`message-bar ${notice.tone === "error" ? "error" : "success"}`}
-        >
-          {notice.text}
-          <button
-            onClick={() => setNotice(null)}
-            aria-label={t("common.close", "关闭")}
-          >
-            <X size={14} />
-          </button>
-        </div>
-      )}
+  const providerLaunchAccount = useMemo(() => {
+    if (!providerLaunchPreview) return null;
+    return (
+      accounts.find((item) => item.id === providerLaunchPreview.account.id) ??
+      providerLaunchPreview.account
+    );
+  }, [accounts, providerLaunchPreview]);
+  const providerLaunchAccountLabel = providerLaunchAccount
+    ? resolvePresentation(providerLaunchAccount).displayName ||
+      providerLaunchAccount.email ||
+      providerLaunchAccount.id
+    : "";
+  const providerLaunchInstanceLabel = providerLaunchPreview
+    ? launchPreviewInstanceOptions.find(
+        (item) => item.value === providerLaunchPreview.instanceId,
+      )?.label ||
+      getInstanceName(resolveInstanceById(providerLaunchPreview.instanceId))
+    : t("codex.modelProviders.instance.default", "默认实例");
 
-      {showQuickConfigModal && (
-        <CodexQuickConfigCard onClose={() => setShowQuickConfigModal(false)} />
-      )}
+  /** 启动预览里的 OAuth 绑定状态（仅 API Key 账号展示）。 */
+  const providerLaunchOAuthBinding = useMemo(() => {
+    if (!providerLaunchAccount || !isCodexApiKeyAccount(providerLaunchAccount)) {
+      return null;
+    }
+    const boundAccount =
+      resolveAccountBoundOAuthAccount?.(providerLaunchAccount) ?? null;
+    return {
+      boundAccountLabel: boundAccount
+        ? maskAccountText(
+            boundAccount.account_name || boundAccount.email || boundAccount.id,
+          )
+        : null,
+      needsReauth: Boolean(boundAccount?.requires_reauth),
+      reauthDescription: boundAccount?.reauth_reason?.trim() || null,
+    };
+  }, [maskAccountText, providerLaunchAccount, resolveAccountBoundOAuthAccount]);
 
-      <div className="toolbar">
-        <div className="toolbar-left">
-          <div className="search-box">
-            <Search className="search-icon" size={16} />
-            <input
-              type="text"
-              placeholder={t("common.search", "搜索...")}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-          </div>
-          <div className="view-switcher">
-            <button
-              className={`view-btn ${providerViewMode === "compact" ? "active" : ""}`}
-              onClick={() => setProviderViewMode("compact")}
-              title={t("accounts.view.compact", "紧凑视图")}
-            >
-              <Rows3 size={16} />
-            </button>
-            <button
-              className={`view-btn ${providerViewMode === "grid" ? "active" : ""}`}
-              onClick={() => setProviderViewMode("grid")}
-              title={t("common.shared.view.grid", "卡片视图")}
-            >
-              <LayoutGrid size={16} />
-            </button>
-          </div>
-          <MultiSelectFilterDropdown
-            options={providerFilterOptions}
-            selectedValues={providerNameFilter}
-            allLabel={t("common.shared.filter.all", {
-              count: providers.length,
-            })}
-            filterLabel={t("common.shared.filterLabel", "筛选")}
-            clearLabel={t("accounts.clearFilter", "清空筛选")}
-            emptyLabel={t("common.none", "暂无")}
-            ariaLabel={t("common.shared.filterLabel", "筛选")}
-            onToggleValue={(value) =>
-              setProviderNameFilter((previous) =>
-                previous.includes(value)
-                  ? previous.filter((item) => item !== value)
-                  : [...previous, value],
-              )
-            }
-            onClear={() => setProviderNameFilter([])}
-          />
-          <SingleSelectFilterDropdown
-            value={providerSortBy}
-            options={[
-              {
-                value: "name",
-                label: t("common.shared.sort.name", "按名称"),
-              },
-              {
-                value: "created_at",
-                label: t("common.shared.sort.createdAt", "按创建时间"),
-              },
-              {
-                value: "custom",
-                label: t("codex.modelProviders.sort.custom", "自定义顺序"),
-              },
-            ]}
-            ariaLabel={t("common.shared.sortLabel", "排序")}
-            icon={<ArrowDownWideNarrow size={14} />}
-            onChange={handleProviderSortByChange}
-          />
-          {!isProviderCustomSortActive && (
-            <button
-              className="sort-direction-btn"
-              onClick={() =>
-                setProviderSortDirection((previous) =>
-                  previous === "asc" ? "desc" : "asc",
-                )
+  // 与账号总览共用同一个 Codex 启动预览弹框。
+  const providerLaunchDialog = providerLaunchPreview && providerLaunchAccount ? (
+    <CodexLaunchPreviewModal
+      account={providerLaunchAccount}
+      accountLabel={providerLaunchAccountLabel}
+      summary={resolveLaunchPreviewSummary?.(providerLaunchAccount)}
+      actions={resolveLaunchPreviewActions?.(providerLaunchAccount)}
+      oauthBinding={providerLaunchOAuthBinding}
+      onBindOAuth={
+        onBindOAuth ? () => onBindOAuth(providerLaunchAccount) : undefined
+      }
+      onReauthorizeOAuth={
+        providerLaunchOAuthBinding?.needsReauth && onReauthorizeOAuth
+          ? () => onReauthorizeOAuth(providerLaunchAccount)
+          : undefined
+      }
+      instanceId={providerLaunchPreview.instanceId}
+      instanceLabel={providerLaunchInstanceLabel}
+      instanceOptions={launchPreviewInstanceOptions}
+      onInstanceChange={(nextInstanceId) => {
+        setProviderLaunchPreview((prev) =>
+          prev
+            ? {
+                ...prev,
+                instanceId: nextInstanceId,
+                instanceName:
+                  launchPreviewInstanceOptions.find(
+                    (item) => item.value === nextInstanceId,
+                  )?.label || prev.instanceName,
               }
-              title={t("common.shared.sort.toggleDirection", "切换排序方向")}
-            >
-              {providerSortDirection === "desc" ? "⬇" : "⬆"}
-            </button>
-          )}
-        </div>
-        <div className="toolbar-right">
-          <button
-            className="btn btn-secondary icon-only"
-            onClick={() => void refreshAllProviderUsage()}
-            disabled={
-              providerUsageRefreshingAll ||
-              providers.every((provider) => !getSelectedProviderApiKey(provider))
-            }
-            title={t("common.shared.refreshQuota", "刷新配额")}
-          >
-            <RefreshCw
-              size={14}
-              className={providerUsageRefreshingAll ? "loading-spinner" : undefined}
-            />
-          </button>
-          <button
-            className="btn btn-primary icon-only"
-            onClick={openCreateModal}
-            title={t("codex.modelProviders.add", "新增供应商")}
-          >
-            <Plus size={14} />
-          </button>
-          <button
-            className="btn btn-secondary icon-only"
-            onClick={() => setShowQuickConfigModal(true)}
-            title={t("codex.modelProviders.quickConfig.title", "当前 Codex 配置")}
-          >
-            <Settings size={14} />
-          </button>
-          {selectedProviderIds.size > 0 && (
-            <button
-              className="btn btn-danger icon-only"
-              onClick={() => void handleBatchDeleteProviders()}
-              title={`${t("common.delete", "删除")} (${selectedProviderIds.size})`}
-            >
-              <Trash2 size={14} />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {error && (
-        <div className="add-status error">
-          <CircleAlert size={16} />
-          <span>{error}</span>
-        </div>
-      )}
-
-      {filteredProviderIds.length > 0 && (
-        <div className="codex-overview-selection-bar">
-          <div className="codex-overview-selection-left">
-            <label className="codex-overview-select-all">
-              <input
-                type="checkbox"
-                checked={isAllProvidersSelected}
-                onChange={() => toggleSelectAllProviders(filteredProviderIds)}
-              />
-              <span>{t("common.selectAll", "全选")}</span>
-            </label>
-            {selectedProviderIds.size > 0 && (
-              <span className="codex-overview-selected-count">
-                {t("codex.modelProviders.batchTest.selectedCount", {
-                  defaultValue: "已选 {{count}} 个",
-                  count: selectedProviderIds.size,
-                })}
-              </span>
-            )}
-          </div>
-          <div className="codex-overview-selection-actions">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={openBatchTestModal}
-              disabled={filteredProviders.every((provider) => !getSelectedProviderApiKey(provider))}
-              title={t(
-                "codex.modelProviders.batchTest.entryHint",
-                "批量测试供应商真实对话能力",
-              )}
-            >
-              <Activity size={14} />
-              {t("codex.modelProviders.batchTest.entry", "一键测试")}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {loading ? (
-        <div className="section-desc">{t("common.loading", "加载中...")}</div>
-      ) : providers.length === 0 ? (
-        <div className="empty-state">
-          <h3>{t("codex.modelProviders.emptyTitle", "暂无模型供应商")}</h3>
-          <p>
-            {t(
-              "codex.modelProviders.emptyDesc",
-              "点击右上角“新增供应商”开始维护。",
-            )}
-          </p>
-        </div>
-      ) : filteredProviders.length === 0 ? (
-        <div className="empty-state">
-          <h3>{t("codex.modelProviders.noMatchTitle", "没有匹配的供应商")}</h3>
-          <p>{t("common.shared.noMatch.desc", "请尝试调整搜索或筛选条件")}</p>
-        </div>
-      ) : (
-        <div className={`codex-provider-grid ${providerViewMode === "compact" ? "compact" : ""}`}>
-          {filteredProviders.map((provider) => {
-            const presetId = resolveCodexApiProviderPresetId(provider.baseUrl);
-            const capabilityProfile = resolveCodexProviderCapabilityProfile({
-              presetId,
-              baseUrl: provider.baseUrl,
-              wireApi: provider.wireApi,
-            });
-            const primaryApiKey = getSelectedProviderApiKey(provider);
-            const enabling = enablingProviderId === provider.id;
-            const testing = testingProviderId === provider.id;
-            const usageState = providerUsageMap[provider.id];
-            const usageSummary = usageState?.summary;
-            const usagePrimaryText = usageSummary
-              ? formatUsageQuotaValue(
-                  usageSummary,
-                  usageSummary.quotaRemaining ??
-                    usageSummary.remaining ??
-                    usageSummary.balance,
-                )
-              : "-";
-            const usageRequestText =
-              usageSummary?.todayRequests != null
-                ? String(usageSummary.todayRequests)
-                : "-";
-            const targetInstanceId = getProviderInstanceId(provider);
-            const targetInstance = resolveInstanceById(targetInstanceId);
-            const targetInstanceName = getInstanceName(targetInstance);
-            const targetInstanceReady = isInstanceReady(targetInstance);
-            const active = isCurrentProviderActive(provider, targetInstance);
-            const sponsorProvider = isSponsorProvider(
-              provider,
-              sponsorProviderTemplates,
-            );
-            const selectedApiKeyLine = primaryApiKey
-              ? `${t("codex.addModal.token", "API Key")}：${maskApiKey(
-                  primaryApiKey.apiKey,
-                )}`
-              : `${t("codex.addModal.token", "API Key")}：${t(
-                  "common.none",
-                  "暂无",
-                )}`;
-            const oauthBindingLine = `${t(
-              "codex.api.oauthBinding.label",
-              "OAuth 绑定",
-            )}：${
-              resolveBoundOAuthAccount(provider)?.account_name ||
-              resolveBoundOAuthAccount(provider)?.email ||
-              resolveBoundOAuthAccount(provider)?.id ||
-              t("codex.api.oauthBinding.unbound", "未绑定")
-            }`;
-            const providerLine = `${t("codex.api.provider.label", "供应商")}：${
-              provider.name
-            }`;
-            const apiBaseUrlLine = `${t("codex.api.baseUrl", "Base URL")}：${
-              provider.baseUrl
-            }`;
-            const usageMode =
-              usageSummary?.mode === "new_api" || usageSummary?.mode === "sub2api"
-                ? usageSummary.mode
-                : provider.integrationType ?? null;
-            const {
-              granted: totalGranted,
-              available: totalAvailable,
-              expiresAt,
-            } = resolveNewApiQuotaSnapshot(usageSummary);
-            const progressPercent =
-              usageMode === "new_api" &&
-              totalGranted != null &&
-              totalAvailable != null &&
-              totalGranted > 0
-                ? Math.max(
-                    0,
-                    Math.min(
-                      100,
-                      Math.round(
-                        ((totalGranted - totalAvailable) / totalGranted) * 100,
-                      ),
-                    ),
-                  )
-                : usageSummary?.quotaUnlimited
-                  ? 100
-                  : 0;
-            return (
-              <div
-                className={`codex-account-card codex-provider-card ${active ? "current" : ""} ${sponsorProvider ? "sponsor-api-account" : ""}`}
-                key={provider.id}
-              >
-                <div className="card-top">
-                  <div className="card-select">
-                    <input
-                      type="checkbox"
-                      checked={selectedProviderIds.has(provider.id)}
-                      onChange={() => toggleProviderSelected(provider.id)}
-                    />
-                  </div>
-                  <span className="account-email" title={provider.name}>
-                    {provider.name}
-                  </span>
-                </div>
-                <div className="account-sub-line">
-                  {provider.apiKeys.length > 0 && primaryApiKey ? (
-                    <div className="codex-provider-inline-line codex-provider-api-key-line">
-                      <div
-                        className="codex-api-key-reveal-line codex-provider-api-key-trigger"
-                        title={selectedApiKeyLine}
-                      >
-                        <span className="codex-login-subline">
-                          {selectedApiKeyLine}
-                        </span>
-                        <button
-                          type="button"
-                          className="codex-provider-inline-icon-btn"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(primaryApiKey.apiKey);
-                            setNotice({
-                              tone: "success",
-                              text: t(
-                                "codex.modelProviders.apiKeyCopied",
-                                "API Key 已复制",
-                              ),
-                            });
-                          }}
-                          title={t("common.copy", "复制")}
-                        >
-                          <Copy size={12} />
-                        </button>
-                        {provider.apiKeys.length > 1 && (
-                          <button
-                            type="button"
-                            className="codex-provider-inline-dropdown-btn"
-                            onClick={() => {
-                              setPickerSearchQuery("");
-                              setApiKeyPickerProviderId(provider.id);
-                            }}
-                            title={t("codex.modelProviders.existingApiKeys", "已有 API Key")}
-                          >
-                            <ChevronDown size={12} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <span
-                      className="codex-login-subline codex-provider-inline-text"
-                      title={selectedApiKeyLine}
-                    >
-                      {selectedApiKeyLine}
-                    </span>
-                  )}
-                </div>
-                <div className="account-sub-line codex-provider-inline-line codex-oauth-binding-line">
-                  <span
-                    className="codex-login-subline codex-provider-inline-text"
-                    title={oauthBindingLine}
-                  >
-                    {oauthBindingLine}
-                  </span>
-                  <button
-                    type="button"
-                    className="codex-provider-inline-switch codex-oauth-binding-action"
-                    onClick={() => {
-                      setPickerSearchQuery("");
-                      setProviderOauthPickerId(provider.id);
-                    }}
-                    title={t("codex.api.oauthBinding.action", "绑定 OAuth")}
-                  >
-                    <Link2 size={11} />
-                    {resolveBoundOAuthAccount(provider)
-                      ? t("common.detail", "详情")
-                      : t("codex.api.oauthBinding.actionShort", "绑定")}
-                  </button>
-                </div>
-                <div className="account-sub-line codex-provider-inline-line">
-                  <span
-                    className="codex-login-subline codex-provider-inline-text"
-                    title={providerLine}
-                  >
-                    {providerLine}
-                  </span>
-                  <button
-                    type="button"
-                    className="codex-provider-inline-switch"
-                    onClick={() => setProviderDetailId(provider.id)}
-                    title={t("codex.quickSwitch.inlineAction", "切换")}
-                  >
-                    {t("codex.quickSwitch.inlineAction", "切换")}
-                  </button>
-                </div>
-                <div className="account-sub-line">
-                  <span className="codex-login-subline" title={apiBaseUrlLine}>
-                    {apiBaseUrlLine}
-                  </span>
-                </div>
-                <div className="codex-quota-section">
-                  {usageMode === "sub2api" ? (
-                    <div className="codex-api-key-usage-panel sub2api">
-                      <div className="codex-api-key-usage-grid">
-                        <div>
-                          <span>{t("codex.modelProviders.usage.accountBalance", "账户余额")}</span>
-                          <strong>{usagePrimaryText}</strong>
-                        </div>
-                        <div>
-                          <span>{t("codex.modelProviders.usage.fields.todayRequests", "今日请求")}</span>
-                          <strong>{usageRequestText}</strong>
-                        </div>
-                        <div>
-                          <span>{t("codex.modelProviders.usage.fields.todayTokens", "今日 Token")}</span>
-                          <strong>
-                            {typeof usageSummary?.todayTotalTokens === "number"
-                              ? usageSummary.todayTotalTokens.toLocaleString("en-US")
-                              : "-"}
-                          </strong>
-                        </div>
-                      </div>
-                    </div>
-                  ) : usageMode === "new_api" ? (
-                    <div className="codex-api-key-usage-panel">
-                      <div
-                        className="quota-item codex-api-key-quota-item new-api"
-                        title={`${t("codex.cockpitApi.balance", "额度")}：${
-                          usageSummary?.quotaUnlimited
-                            ? t("codex.newApi.quota.unlimited", "不限量")
-                            : totalAvailable != null && totalGranted != null
-                              ? `${formatUsageMoney(totalAvailable, usageSummary?.unit)} / ${formatUsageMoney(totalGranted, usageSummary?.unit)}`
-                              : totalAvailable != null
-                                ? formatUsageMoney(totalAvailable, usageSummary?.unit)
-                                : "-"
-                        }`}
-                      >
-                        <div className="quota-header">
-                          <Database size={14} />
-                          <span className="quota-label">
-                            {t("codex.cockpitApi.balance", "额度")}
-                          </span>
-                          <span className="quota-pct high">
-                            {usageSummary?.quotaUnlimited
-                              ? t("codex.newApi.quota.unlimited", "不限量")
-                              : totalAvailable != null && totalGranted != null
-                                ? `${formatUsageMoney(totalAvailable, usageSummary?.unit)} / ${formatUsageMoney(totalGranted, usageSummary?.unit)}`
-                                : totalAvailable != null
-                                  ? formatUsageMoney(totalAvailable, usageSummary?.unit)
-                                : "-"}
-                          </span>
-                        </div>
-                        <div className="quota-bar-track">
-                          <div
-                            className="quota-bar high"
-                            style={{ width: `${progressPercent}%` }}
-                          />
-                        </div>
-                        <span className="quota-reset">
-                          {expiresAt != null && expiresAt > 0
-                            ? `${t("codex.modelProviders.usage.fields.expiresAt", "过期时间")} ${new Date(expiresAt * 1000).toLocaleDateString()}`
-                            : t("dashboard.noData", "暂无数据")}
-                        </span>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="codex-api-key-usage-panel empty">
-                      {t("codex.modelProviders.usage.noKey", "暂无可查询额度")}
-                    </div>
-                  )}
-                </div>
-                <div className="codex-card-bottom">
-                  <span className="card-date">
-                    {new Date(provider.updatedAt || provider.createdAt).toLocaleString()}
-                  </span>
-                  <button
-                    type="button"
-                    className="codex-speed-select codex-provider-instance-select codex-provider-instance-trigger"
-                    onClick={() => {
-                      setPickerSearchQuery("");
-                      setInstancePickerProviderId(provider.id);
-                    }}
-                    title={targetInstanceName}
-                  >
-                    <span>{targetInstanceName}</span>
-                    <ChevronDown size={12} />
-                  </button>
-                  <div className="card-footer">
-                    <div className="card-actions">
-                      <button
-                        className="card-action-btn"
-                        onClick={() => setProviderDetailId(provider.id)}
-                        title={t("codex.modelProviders.usage.detailTitle", "服务面板")}
-                      >
-                        <Database size={14} />
-                      </button>
-                      <button
-                        className="card-action-btn"
-                        disabled={!primaryApiKey || usageState?.loading}
-                        onClick={() =>
-                          primaryApiKey &&
-                          void refreshProviderUsage(provider, primaryApiKey)
-                        }
-                        title={t("common.shared.refreshQuota", "刷新配额")}
-                      >
-                        <RefreshCw
-                          size={14}
-                          className={usageState?.loading ? "loading-spinner" : undefined}
-                        />
-                      </button>
-                      <button
-                        className="card-action-btn success"
-                        disabled={!primaryApiKey || enabling || !targetInstanceReady}
-                        title={
-                          targetInstanceReady
-                            ? t("codex.modelProviders.enableAndStart", "启用并启动")
-                            : t(
-                                "codex.modelProviders.instance.uninitializedHint",
-                                "目标实例尚未初始化，请先到应用多开页启动一次。",
-                              )
-                        }
-                        onClick={() =>
-                          primaryApiKey &&
-                          void handleEnableProvider(
-                            provider,
-                            primaryApiKey,
-                            targetInstanceId,
-                            targetInstanceName,
-                          )
-                        }
-                      >
-                        {enabling ? (
-                          <RefreshCw size={14} className="loading-spinner" />
-                        ) : (
-                          <Play size={14} />
-                        )}
-                      </button>
-                      {capabilityProfile.wireApi === "chat_completions" && (
-                        <button
-                          className="card-action-btn"
-                          disabled={!primaryApiKey || testing}
-                          onClick={() =>
-                            primaryApiKey &&
-                            void handleTestProvider(
-                              provider,
-                              primaryApiKey,
-                              capabilityProfile.wireApi,
-                            )
-                          }
-                          title={t("codex.localAccess.testAction", "测试")}
-                        >
-                          <Activity size={14} />
-                        </button>
-                      )}
-                      <button
-                        className="card-action-btn"
-                        onClick={() => openEditModal(provider)}
-                        title={t("instances.actions.edit", "编辑")}
-                      >
-                        <Pencil size={14} />
-                      </button>
-                      <button
-                        className="card-action-btn"
-                        onClick={() => {
-                          const targetUrl = normalizeApiKeyFunOfficialUrl(
-                            provider.website ||
-                            provider.apiKeyUrl ||
-                            provider.baseUrl,
-                          );
-                          if (!targetUrl) return;
-                          window.open(targetUrl, "_blank", "noopener,noreferrer");
-                        }}
-                        title={t("codex.modelProviders.website", "官网")}
-                        disabled={!(provider.website || provider.apiKeyUrl || provider.baseUrl)}
-                      >
-                        <ExternalLink size={14} />
-                      </button>
-                      <button
-                        className="card-action-btn danger"
-                        onClick={() => void handleDeleteProvider(provider)}
-                        title={t("common.delete", "删除")}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {batchTestModalOpen && (
-        <div className="modal-overlay codex-provider-batch-test-overlay">
-          <div
-            className={`modal codex-wakeup-modal codex-provider-batch-test-modal ${
-              batchTestStep === "results" ? "codex-wakeup-results-modal" : ""
-            }`}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="modal-header">
-              <h2>{t("codex.modelProviders.batchTest.title", "一键测试模型供应商")}</h2>
-              <button
-                className="modal-close"
-                onClick={closeBatchTestModal}
-                aria-label={t("common.close", "关闭")}
-              >
-                <X />
-              </button>
-            </div>
-            <div className="modal-body codex-wakeup-modal-body codex-provider-batch-test-body">
-              {batchTestError && (
-                <div className="add-status error">
-                  <CircleAlert size={16} />
-                  <span>{batchTestError}</span>
-                </div>
-              )}
-
-              {batchTestStep === "select" ? (
-                <>
-                  <div className="codex-provider-batch-test-copy">
-                    <strong>
-                      {t(
-                        "codex.modelProviders.batchTest.selectTitle",
-                        "选择要测试的供应商",
-                      )}
-                    </strong>
-                    <span>
-                      {t(
-                        "codex.modelProviders.batchTest.selectDesc",
-                        "会把选中的供应商临时接入本地网关发起对话测试，并按供应商协议能力转发到上游。",
-                      )}
-                    </span>
-                  </div>
-                  <div className="form-group codex-provider-batch-test-model">
-                    <label>
-                      {t(
-                        "codex.modelProviders.batchTest.modelLabel",
-                        "测试模型",
-                      )}
-                    </label>
-                    <SingleSelectDropdown
-                      value={batchTestModelId}
-                      options={batchTestModelOptions}
-                      onChange={setBatchTestModelId}
-                      ariaLabel={t(
-                        "codex.modelProviders.batchTest.modelLabel",
-                        "测试模型",
-                      )}
-                      placeholder={t(
-                        "codex.modelProviders.batchTest.modelAuto",
-                        "自动选择（按目录/探测）",
-                      )}
-                    />
-                    {batchTestModelId === "__custom__" && (
-                      <input
-                        className="form-input"
-                        type="text"
-                        value={batchTestModelCustom}
-                        onChange={(event) =>
-                          setBatchTestModelCustom(event.target.value)
-                        }
-                        placeholder={t(
-                          "codex.modelProviders.batchTest.modelCustomPlaceholder",
-                          "输入模型 ID，例如 gpt-4.1-mini",
-                        )}
-                        style={{ marginTop: 8 }}
-                      />
-                    )}
-                    <p className="codex-provider-batch-test-model-hint">
-                      {t(
-                        "codex.modelProviders.batchTest.modelHint",
-                        "可选统一模型。留空则按各供应商目录或探测结果自动选择。",
-                      )}
-                    </p>
-                  </div>
-                  <div className="search-box codex-provider-batch-test-search">
-                    <Search className="search-icon" size={16} />
-                    <input
-                      type="text"
-                      placeholder={t("common.search", "搜索...")}
-                      value={batchTestSearchQuery}
-                      onChange={(event) => setBatchTestSearchQuery(event.target.value)}
-                    />
-                  </div>
-                  <div className="codex-wakeup-account-selection-bar">
-                    <label className="codex-overview-select-all">
-                      <input
-                        type="checkbox"
-                        checked={isAllBatchTestProvidersSelected}
-                        onChange={toggleAllVisibleBatchTestProviders}
-                        disabled={providerBatchTestSelectableIds.length === 0}
-                      />
-                      <span>{t("common.selectAll", "全选")}</span>
-                    </label>
-                    <span className="codex-wakeup-account-selection-summary">
-                      {t("codex.modelProviders.batchTest.selectionSummary", {
-                        defaultValue: "已选 {{selected}} / 可测 {{total}}",
-                        selected: batchTestSelectedCount,
-                        total: providerBatchTestSelectableIds.length,
-                      })}
-                    </span>
-                  </div>
-                  <div className="codex-provider-batch-test-list">
-                    {providerBatchTestVisibleProviders.map((provider) => {
-                      const apiKey = getSelectedProviderApiKey(provider);
-                      const wireApi = resolveProviderWireApi(provider);
-                      const selected = batchTestSelectedProviderIds.has(provider.id);
-                      const disabled = !apiKey;
-                      return (
-                        <label
-                          key={provider.id}
-                          className={`codex-provider-batch-test-row ${
-                            selected ? "selected" : ""
-                          } ${disabled ? "disabled" : ""}`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={selected}
-                            disabled={disabled}
-                            onChange={() => toggleBatchTestProvider(provider.id)}
-                          />
-                          <div className="codex-provider-batch-test-row-copy">
-                            <strong>{provider.name}</strong>
-                            <span>{provider.baseUrl}</span>
-                            <div className="codex-provider-batch-test-row-meta">
-                              <span>
-                                {apiKey
-                                  ? resolveProviderApiKeyLabel(
-                                      apiKey,
-                                      provider.name,
-                                      t("codex.modelProviders.unnamedKey", "未命名 Key"),
-                                    )
-                                  : t(
-                                      "codex.modelProviders.batchTest.noApiKey",
-                                      "缺少 API Key",
-                                    )}
-                              </span>
-                              <span>
-                                {wireApi === "chat_completions"
-                                  ? t(
-                                      "codex.modelProviders.batchTest.gatewayProtocol",
-                                      "Chat Completions · 网关",
-                                    )
-                                  : t(
-                                      "codex.modelProviders.batchTest.directProtocol",
-                                      "Responses · 网关",
-                                    )}
-                              </span>
-                            </div>
-                          </div>
-                        </label>
-                      );
-                    })}
-                    {providerBatchTestVisibleProviders.length === 0 && (
-                      <p className="wakeup-hint">{t("common.none", "暂无")}</p>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <>
-                  {batchTestSession && (
-                    <>
-                      <section className="codex-wakeup-results-summary-bar">
-                        <div className="codex-wakeup-results-summary-copy">
-                          <div className="codex-wakeup-results-summary-head">
-                            <span className="codex-wakeup-results-kicker">
-                              {t("codex.modelProviders.batchTest.kicker", "PROVIDER TEST")}
-                            </span>
-                            <h3>
-                              {t(
-                                "codex.modelProviders.batchTest.resultsTitle",
-                                "供应商对话测试结果",
-                              )}
-                            </h3>
-                          </div>
-                          <div className="codex-wakeup-results-summary-meta">
-                            <span>
-                              {batchTestSession.cancelled
-                                ? t("common.cancelled", "已取消")
-                                : batchTestSession.running
-                                ? t(
-                                    "codex.modelProviders.batchTest.status.running",
-                                    "测试中",
-                                  )
-                                : t(
-                                    "codex.modelProviders.batchTest.status.completed",
-                                    "已完成",
-                                  )}
-                            </span>
-                            <span>
-                              {t("codex.modelProviders.batchTest.totalCount", {
-                                defaultValue: "供应商 {{count}} 个",
-                                count: batchTestSession.total,
-                              })}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="codex-wakeup-results-summary-progress">
-                          <strong>
-                            {batchTestSession.completed}/{batchTestSession.total}
-                          </strong>
-                          <span>
-                            {batchTestSession.cancelled
-                              ? t("common.cancelled", "已取消")
-                              : batchTestSession.running
-                              ? t(
-                                  "codex.modelProviders.batchTest.status.running",
-                                  "测试中",
-                                )
-                              : t(
-                                  "codex.modelProviders.batchTest.status.completed",
-                                  "已完成",
-                                )}
-                          </span>
-                        </div>
-                      </section>
-
-                      <section className="codex-wakeup-results-progress-strip">
-                        <div className="codex-wakeup-results-progress-head">
-                          <span>
-                            {t(
-                              "codex.modelProviders.batchTest.progress",
-                              "测试进度",
-                            )}
-                          </span>
-                          <strong>
-                            {batchTestSession.completed}/{batchTestSession.total}
-                          </strong>
-                        </div>
-                        <div className="codex-wakeup-results-progress-track">
-                          <div
-                            className="codex-wakeup-results-progress-fill"
-                            style={{
-                              width: `${
-                                batchTestSession.total > 0
-                                  ? (batchTestSession.completed /
-                                      batchTestSession.total) *
-                                    100
-                                  : 0
-                              }%`,
-                            }}
-                          />
-                        </div>
-                      </section>
-
-                      <div className="codex-wakeup-results-filter-bar">
-                        {providerBatchTestFilterOptions.map((option) => (
-                          <button
-                            key={option.key}
-                            type="button"
-                            className={`codex-wakeup-results-filter-chip ${
-                              batchTestFilter === option.key ? "active" : ""
-                            } tone-${option.tone}`}
-                            onClick={() => setBatchTestFilter(option.key)}
-                          >
-                            <span>{option.label}</span>
-                            <strong>{option.count}</strong>
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="codex-provider-batch-test-result-toolbar">
-                        <label className="codex-overview-select-all">
-                          <input
-                            type="checkbox"
-                            checked={
-                              filteredProviderBatchTestRecords.length > 0 &&
-                              filteredProviderBatchTestRecords.every((record) =>
-                                batchTestResultSelectedProviderIds.has(record.providerId),
-                              )
-                            }
-                            onChange={toggleAllVisibleBatchTestResults}
-                            disabled={filteredProviderBatchTestRecords.length === 0}
-                          />
-                          <span>
-                            {t("codex.modelProviders.batchTest.selectVisible", "选择当前结果")}
-                          </span>
-                        </label>
-                        <div className="codex-provider-batch-test-result-actions">
-                          <span className="codex-overview-selected-count">
-                            {t("codex.modelProviders.batchTest.resultSelectedCount", {
-                              defaultValue: "已选 {{count}} 个",
-                              count: batchTestResultSelectedProviderIds.size,
-                            })}
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-secondary"
-                            onClick={selectFailedBatchTestResults}
-                            disabled={providerBatchTestCounts.error === 0}
-                          >
-                            {t("codex.modelProviders.batchTest.selectFailed", "选择失败")}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-danger"
-                            onClick={() => void handleDeleteBatchTestResults()}
-                            disabled={
-                              batchTestResultSelectedProviderIds.size === 0 ||
-                              batchTestSession.running ||
-                              batchTestDeleting
-                            }
-                          >
-                            {batchTestDeleting ? (
-                              <RefreshCw size={14} className="loading-spinner" />
-                            ) : (
-                              <Trash2 size={14} />
-                            )}
-                            {t("common.delete", "删除")}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="codex-wakeup-results-list">
-                        {filteredProviderBatchTestRecords.map((record) => {
-                          const selected = batchTestResultSelectedProviderIds.has(
-                            record.providerId,
-                          );
-                          const recordMessage =
-                            record.status === "pending"
-                              ? t(
-                                  "codex.modelProviders.batchTest.pendingDesc",
-                                  "等待开始测试。",
-                                )
-                              : record.status === "running"
-                                ? t(
-                                    "codex.modelProviders.batchTest.runningDesc",
-                                    "正在发送对话请求。",
-                                  )
-                              : record.status === "cancelled"
-                                ? t("common.cancelled", "已取消")
-                              : record.status === "success"
-                                  ? record.reply ||
-                                    t(
-                                      "codex.modelProviders.batchTest.noReply",
-                                      "上游未返回可读回复。",
-                                    )
-                                  : formatProviderBatchTestErrorMessage(
-                                      record.error,
-                                    );
-                          const statusLabel =
-                            record.status === "success"
-                              ? t(
-                                  "codex.modelProviders.batchTest.status.success",
-                                  "成功",
-                                )
-                              : record.status === "error"
-                                ? t(
-                                    "codex.modelProviders.batchTest.status.error",
-                                    "失败",
-                                  )
-                              : record.status === "cancelled"
-                                ? t("common.cancelled", "已取消")
-                              : record.status === "running"
-                                  ? t(
-                                      "codex.modelProviders.batchTest.status.running",
-                                      "测试中",
-                                    )
-                                  : t(
-                                      "codex.modelProviders.batchTest.status.pending",
-                                      "等待中",
-                                    );
-                          return (
-                            <article
-                              key={record.providerId}
-                              className={`codex-wakeup-execution-row codex-provider-batch-test-result-row is-${record.status}`}
-                            >
-                              <div className="codex-wakeup-execution-row-head">
-                                <div className="codex-provider-batch-test-result-title">
-                                  <label className="codex-provider-batch-test-result-check">
-                                    <input
-                                      type="checkbox"
-                                      checked={selected}
-                                      onChange={() =>
-                                        toggleBatchTestResultProvider(record.providerId)
-                                      }
-                                      disabled={record.status === "running"}
-                                    />
-                                  </label>
-                                  <div>
-                                    <h4 className="codex-wakeup-execution-row-title">
-                                      {record.providerName}
-                                    </h4>
-                                    <span className="codex-wakeup-execution-row-subtitle">
-                                      {record.apiKeyName ||
-                                        t(
-                                          "codex.modelProviders.unnamedKey",
-                                          "未命名 Key",
-                                        )}
-                                    </span>
-                                  </div>
-                                </div>
-                                <span className={`codex-wakeup-execution-badge is-${record.status}`}>
-                                  {record.status === "running" && (
-                                    <RefreshCw size={14} className="loading-spinner" />
-                                  )}
-                                  {statusLabel}
-                                </span>
-                              </div>
-                              <div className="codex-wakeup-execution-row-prompt">
-                                {t("codex.modelProviders.batchTest.protocolSummary", {
-                                  defaultValue:
-                                    "{{protocol}} · {{mode}} · {{model}}",
-                                  protocol:
-                                    record.wireApi === "chat_completions"
-                                      ? t(
-                                          "codex.modelProviders.wireApi.chatCompletions",
-                                          "Chat Completions",
-                                        )
-                                      : t(
-                                          "codex.modelProviders.wireApi.responses",
-                                          "Responses 原生",
-                                        ),
-                                  mode:
-                                    record.accessMode === "gateway"
-                                      ? t(
-                                          "codex.modelProviders.enableMode.gatewayMode",
-                                          "网关模式",
-                                        )
-                                      : t(
-                                          "codex.modelProviders.enableMode.directMode",
-                                          "直连模式",
-                                        ),
-                                  model:
-                                    record.modelId ||
-                                    t(
-                                      "codex.modelProviders.batchTest.modelUnknown",
-                                      "模型待定",
-                                    ),
-                                })}
-                              </div>
-                              {record.prompt && (
-                                <div className="codex-wakeup-execution-row-prompt">
-                                  {t("codex.modelProviders.batchTest.promptLabel", "提示词")}：
-                                  {record.prompt}
-                                </div>
-                              )}
-                              <p
-                                className="codex-wakeup-execution-row-message"
-                                title={
-                                  record.status === "error" && record.error
-                                    ? record.error
-                                    : undefined
-                                }
-                              >
-                                {recordMessage}
-                              </p>
-                              <div className="codex-wakeup-execution-row-meta">
-                                <span>{formatDateTime(record.timestamp)}</span>
-                                <span>{formatDurationMs(record.durationMs)}</span>
-                              </div>
-                            </article>
-                          );
-                        })}
-                        {filteredProviderBatchTestRecords.length === 0 && (
-                          <p className="wakeup-hint">{t("common.none", "暂无")}</p>
-                        )}
-                      </div>
-                    </>
-                  )}
-                </>
-              )}
-            </div>
-            <div className="modal-footer">
-              {batchTestStep === "results" && !batchTestSession?.running && (
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setBatchTestStep("select")}
-                  disabled={batchTestDeleting}
-                >
-                  {t("common.back", "返回")}
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={closeBatchTestModal}
-              >
-                {t("common.close", "关闭")}
-              </button>
-              {batchTestStep === "results" && batchTestSession?.running && (
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() =>
-                    void requestBatchTestCancellation(batchTestSession.runId)
-                  }
-                  disabled={batchTestCancelling}
-                >
-                  {batchTestCancelling && (
-                    <RefreshCw size={14} className="loading-spinner" />
-                  )}
-                  {batchTestCancelling
-                    ? t("common.cancelling", "正在取消...")
-                    : t("common.cancel", "取消")}
-                </button>
-              )}
-              {batchTestStep === "select" && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void handleStartBatchProviderTest()}
-                  disabled={batchTestSelectedCount === 0}
-                >
-                  <Activity size={14} />
-                  {t("codex.modelProviders.batchTest.start", "开始测试")}
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showProviderCustomSortModal && (
-        <div className="modal-overlay">
-          <div
-            className="modal codex-custom-sort-modal"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="modal-header">
-              <div>
-                <h2>
-                  {t(
-                    "codex.modelProviders.sort.customModalTitle",
-                    "自定义供应商排序",
-                  )}
-                </h2>
-                <p className="codex-custom-sort-modal-desc">
-                  {t(
-                    "codex.modelProviders.sort.customModalDesc",
-                    "拖动供应商或使用上下按钮调整展示顺序。",
-                  )}
-                </p>
-              </div>
-              <button
-                className="modal-close"
-                onClick={() => setShowProviderCustomSortModal(false)}
-                aria-label={t("common.close", "关闭")}
-              >
-                <X />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div
-                className={`codex-custom-sort-list ${
-                  draggedProviderCustomSortId ? "is-sorting" : ""
-                }`}
-                onMouseUp={stopProviderCustomSortDragging}
-                onMouseLeave={stopProviderCustomSortDragging}
-              >
-                {providerCustomSortProviders.map((provider, index) => {
-                  const wireApi = resolveProviderWireApi(provider);
-                  const rowClass = [
-                    "codex-custom-sort-row",
-                    draggedProviderCustomSortId === provider.id
-                      ? "is-dragging"
-                      : "",
-                    draggedProviderCustomSortId &&
-                    draggedProviderCustomSortId !== provider.id
-                      ? "is-drop-candidate"
-                      : "",
-                    draggedProviderCustomSortId &&
-                    draggedProviderCustomSortId !== provider.id &&
-                    providerCustomSortDropTargetId === provider.id
-                      ? "is-drop-target"
-                      : "",
-                  ]
-                    .join(" ")
-                    .trim();
-
-                  return (
-                    <div
-                      key={provider.id}
-                      className={rowClass}
-                      onMouseEnter={() =>
-                        handleProviderCustomSortDragMove(provider.id)
-                      }
-                    >
-                      <div className="codex-custom-sort-row-main">
-                        <button
-                          type="button"
-                          className="codex-custom-sort-drag-handle"
-                          onMouseDown={(event) =>
-                            handleProviderCustomSortDragStart(
-                              event,
-                              provider.id,
-                            )
-                          }
-                          title={t(
-                            "codex.modelProviders.sort.customDragHandle",
-                            "拖拽排序",
-                          )}
-                          aria-label={t(
-                            "codex.modelProviders.sort.customDragHandle",
-                            "拖拽排序",
-                          )}
-                        >
-                          <GripVertical size={16} />
-                        </button>
-                        <span className="codex-custom-sort-index">
-                          {index + 1}
-                        </span>
-                        <div className="codex-custom-sort-account">
-                          <div className="codex-custom-sort-account-title">
-                            <span title={provider.name}>{provider.name}</span>
-                            <span className="mini-tag">
-                              {wireApi === "chat_completions"
-                                ? t(
-                                    "codex.modelProviders.batchTest.gatewayProtocol",
-                                    "Chat Completions · 网关",
-                                  )
-                                : t(
-                                    "codex.modelProviders.batchTest.directProtocol",
-                                    "Responses · 网关",
-                                  )}
-                            </span>
-                          </div>
-                          <div className="codex-custom-sort-quota-line codex-custom-sort-provider-meta">
-                            <span title={provider.baseUrl}>
-                              {provider.baseUrl}
-                            </span>
-                            <span>
-                              {t("codex.modelProviders.apiKeysCount", {
-                                defaultValue: "API Key {{count}} 个",
-                                count: provider.apiKeys.length,
-                              })}
-                            </span>
-                            <span>
-                              {t("codex.modelProviders.referencesCount", {
-                                defaultValue: "引用账号 {{count}} 个",
-                                count: providerReferenceMap.get(provider.id) ?? 0,
-                              })}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                      <div className="codex-custom-sort-row-actions">
-                        <button
-                          type="button"
-                          className="folder-icon-btn"
-                          onClick={() =>
-                            moveProviderCustomSortProvider(provider.id, "up")
-                          }
-                          disabled={index === 0}
-                          title={t(
-                            "codex.modelProviders.sort.customMoveUp",
-                            "上移",
-                          )}
-                          aria-label={t(
-                            "codex.modelProviders.sort.customMoveUp",
-                            "上移",
-                          )}
-                        >
-                          <ArrowUp size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="folder-icon-btn"
-                          onClick={() =>
-                            moveProviderCustomSortProvider(provider.id, "down")
-                          }
-                          disabled={
-                            index === providerCustomSortProviders.length - 1
-                          }
-                          title={t(
-                            "codex.modelProviders.sort.customMoveDown",
-                            "下移",
-                          )}
-                          aria-label={t(
-                            "codex.modelProviders.sort.customMoveDown",
-                            "下移",
-                          )}
-                        >
-                          <ArrowDown size={14} />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-                {providerCustomSortProviders.length === 0 && (
-                  <p className="wakeup-hint">{t("common.none", "暂无")}</p>
-                )}
-              </div>
-            </div>
-            <div className="modal-footer">
-              <button
-                className="btn btn-secondary"
-                onClick={resetProviderCustomSortOrder}
-              >
-                <RotateCw size={14} />
-                {t(
-                  "codex.modelProviders.sort.customReset",
-                  "重置自定义顺序",
-                )}
-              </button>
-              <button
-                className="btn btn-primary"
-                onClick={() => setShowProviderCustomSortModal(false)}
-              >
-                {t("common.confirm", "确认")}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showModal && (
-        <div className="modal-overlay">
-          <div
-            className="modal codex-provider-modal"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="modal-header">
-              <h2>
-                {form.providerId
-                  ? t("codex.modelProviders.editTitle", "编辑模型供应商")
-                  : t("codex.modelProviders.createTitle", "新增模型供应商")}
-              </h2>
-              <button
-                className="modal-close"
-                onClick={closeModal}
-                aria-label={t("common.close", "关闭")}
-                disabled={saving}
-              >
-                <X />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="form-group">
-                <label>{t("codex.api.provider.label", "供应商")}</label>
-                <div className="api-provider-chip-list">
-                  <button
-                    className={`api-provider-chip ${selectedPresetId === CODEX_API_PROVIDER_CUSTOM_ID && !selectedSponsorTemplateId ? "active" : ""}`}
-                    onClick={() =>
-                      handleSelectProviderPreset(CODEX_API_PROVIDER_CUSTOM_ID)
-                    }
-                    type="button"
-                    disabled={saving}
-                  >
-                    <span>{t("codex.api.provider.custom", "自定义")}</span>
-                  </button>
-                  {sponsorProviderTemplates.map((template) => (
-                    <button
-                      key={template.id}
-                      className={`api-provider-chip sponsor ${selectedSponsorTemplateId === template.id ? "active" : ""}`}
-                      onClick={() => handleSelectSponsorTemplate(template)}
-                      type="button"
-                      disabled={saving}
-                    >
-                      <span>{template.name}</span>
-                      <Star size={12} className="api-provider-chip-badge" />
-                    </button>
-                  ))}
-                  {CODEX_API_PROVIDER_PRESETS.filter(
-                    (preset) => !preset.isService,
-                  ).map((preset) => (
-                    <button
-                      key={preset.id}
-                      className={`api-provider-chip ${selectedPresetId === preset.id ? "active" : ""}`}
-                      onClick={() => handleSelectProviderPreset(preset.id)}
-                      type="button"
-                      disabled={saving}
-                    >
-                      <span>
-                        {t(
-                          `codex.api.providers.${preset.id}.name`,
-                          preset.name,
-                        )}
-                      </span>
-                      {preset.isPartner && (
-                        <Star size={12} className="api-provider-chip-badge" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              {selectedPreset && selectedPreset.baseUrls.length > 1 && (
-                <div className="form-group">
-                  <label>
-                    {t("codex.api.provider.endpoint", "供应商端点")}
-                  </label>
-                  <div className="api-provider-endpoint-list">
-                    {selectedPreset.baseUrls.map((baseUrl) => (
-                      <button
-                        key={baseUrl}
-                        className={`api-provider-endpoint-chip ${form.baseUrl === baseUrl ? "active" : ""}`}
-                        onClick={() => handleSelectPresetEndpoint(baseUrl)}
-                        type="button"
-                        disabled={saving}
-                      >
-                        {baseUrl}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {selectedPreset && (
-                <div className="api-provider-hint-block">
-                  <p className="api-provider-hint">
-                    {t(
-                      "codex.api.provider.hint",
-                      "已自动填写兼容 Base URL，可继续手动调整。",
-                    )}
-                  </p>
-                  <div className="api-provider-links">
-                    {selectedPreset.website && (
-                      <a
-                        className="btn btn-secondary"
-                        href={selectedPreset.website}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        <ExternalLink size={14} />
-                        {t("codex.api.provider.website", "官网")}
-                      </a>
-                    )}
-                    {selectedPreset.apiKeyUrl && (
-                      <a
-                        className="btn btn-secondary"
-                        href={selectedPreset.apiKeyUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        <KeyRound size={14} />
-                        {t("codex.api.provider.apiKeyPage", "API Key 页面")}
-                      </a>
-                    )}
-                  </div>
-                </div>
-              )}
-              {selectedSponsorTemplate && (
-                <div className="api-provider-hint-block sponsor">
-                  <p className="api-provider-hint">
-                    {t(
-                      "codex.modelProviders.sponsorHint",
-                      "已按专属中转站配置自动填写兼容服务地址。输入 API Key 后，卡片会自动查询余额和用量。",
-                    )}
-                  </p>
-                  <div className="api-provider-links">
-                    {selectedSponsorTemplate.website && (
-                      <a
-                        className="btn btn-secondary"
-                        href={selectedSponsorTemplate.website}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        <ExternalLink size={14} />
-                        {t("codex.api.provider.website", "官网")}
-                      </a>
-                    )}
-                    {selectedSponsorTemplate.apiKeyUrl && (
-                      <a
-                        className="btn btn-secondary"
-                        href={selectedSponsorTemplate.apiKeyUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        <KeyRound size={14} />
-                        {t("codex.api.provider.apiKeyPage", "API Key 页面")}
-                      </a>
-                    )}
-                  </div>
-                </div>
-              )}
-              <div className="form-group">
-                <label>
-                  {t("codex.modelProviders.fields.name", "供应商名称")}
-                </label>
-                <input
-                  className="form-input"
-                  type="text"
-                  value={form.name}
-                  onChange={(event) => mutateForm({ name: event.target.value })}
-                  disabled={saving}
-                />
-              </div>
-              <div className="form-group">
-                <label>
-                  {t("codex.modelProviders.fields.baseUrl", "Base URL")}
-                </label>
-                <input
-                  className="form-input"
-                  type="text"
-                  value={form.baseUrl}
-                  onChange={(event) =>
-                    mutateForm({ baseUrl: event.target.value })
-                  }
-                  disabled={saving}
-                />
-              </div>
-              <div className="form-group">
-                <label className="codex-provider-label-with-help">
-                  <span>{t("codex.modelProviders.fields.wireApi", "协议")}</span>
-                  <span
-                    className="codex-provider-inline-help"
-                    title={t(
-                      "codex.modelProviders.wireApi.help",
-                      "大多数供应商请选择 Responses；仅当供应商明确只支持 Chat Completions 时再切换。如果不确定，优先选 Responses。",
-                    )}
-                    aria-label={t(
-                      "codex.modelProviders.wireApi.helpAria",
-                      "查看协议说明",
-                    )}
-                  >
-                    <HelpCircle size={14} />
-                  </span>
-                </label>
-                <div className="api-provider-chip-list">
-                  <button
-                    type="button"
-                    className={`api-provider-chip ${form.wireApi === "responses" ? "active" : ""}`}
-                    onClick={() =>
-                      mutateForm({
-                        wireApi: "responses",
-                        enableModePreference:
-                          resolveEnableModePreferenceForWireApi("responses"),
-                      })
-                    }
-                    disabled={saving}
-                  >
-                    <span>
-                      {t("codex.modelProviders.wireApi.responses", "Responses 原生")}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`api-provider-chip ${form.wireApi === "chat_completions" ? "active" : ""}`}
-                    onClick={() =>
-                      mutateForm({
-                        wireApi: "chat_completions",
-                        supportsWebsockets: false,
-                        enableModePreference:
-                          resolveEnableModePreferenceForWireApi(
-                            "chat_completions",
-                          ),
-                      })
-                    }
-                    disabled={saving}
-                  >
-                    <span>
-                      {t(
-                        "codex.modelProviders.wireApi.chatCompletions",
-                        "Chat Completions 协议",
-                      )}
-                    </span>
-                  </button>
-                </div>
-              </div>
-              {form.wireApi === "responses" && (
-                <div className="form-group">
-                  <label>
-                    {t(
-                      "codex.modelProviders.fields.supportsWebsockets",
-                      "WebSocket 传输",
-                    )}
-                  </label>
-                  <label className="provider-vision-toggle">
-                    <span className="provider-vision-toggle-copy">
-                      <span className="provider-vision-toggle-title">
-                        {t(
-                          "codex.modelProviders.websockets.title",
-                          "允许 Codex 使用 Responses WebSocket",
-                        )}
-                      </span>
-                      <span className="provider-vision-toggle-desc">
-                        {t(
-                          "codex.modelProviders.websockets.help",
-                          "仅在供应商明确支持 Responses WebSocket 时开启；连接方式可通过 Codex 或代理服务日志确认。",
-                        )}
-                      </span>
-                    </span>
-                    <span className="provider-vision-switch">
-                      <input
-                        type="checkbox"
-                        checked={form.supportsWebsockets}
-                        onChange={(event) =>
-                          mutateForm({ supportsWebsockets: event.target.checked })
-                        }
-                        disabled={saving || selectedPresetId === "openai_official"}
-                      />
-                      <span className="provider-vision-switch-track" />
-                    </span>
-                  </label>
-                </div>
-              )}
-              {form.wireApi === "chat_completions" && (
-                <>
-                  <div className="form-group">
-                    <label>
-                      {t("codex.modelProviders.fields.modelCatalog", "模型目录")}
-                    </label>
-                    <textarea
-                      className="form-input"
-                      rows={4}
-                      value={form.modelCatalogText}
-                      onChange={(event) =>
-                        mutateForm({ modelCatalogText: event.target.value })
-                      }
-                      placeholder={"deepseek-v4-flash\ndeepseek-v4-pro"}
-                      disabled={saving}
-                    />
-                  </div>
-                  <div className="form-group">
-                    <label>
-                      {t(
-                        "codex.modelProviders.fields.visionCapability",
-                        "图片输入能力",
-                      )}
-                    </label>
-                    <label className="provider-vision-toggle">
-                      <span className="provider-vision-toggle-copy">
-                        <span className="provider-vision-toggle-title">
-                          {t(
-                            "codex.modelProviders.vision.providerDefault",
-                            "该供应商默认支持图片输入",
-                          )}
-                        </span>
-                        <span className="provider-vision-toggle-desc">
-                          {t(
-                            "codex.modelProviders.vision.providerDefaultHint",
-                            "关闭时，只有下方列出的模型会允许图片输入；其他模型会在本地网关直接提示不支持。",
-                          )}
-                        </span>
-                      </span>
-                      <span className="provider-vision-switch">
-                        <input
-                          type="checkbox"
-                          checked={form.supportsVision}
-                          onChange={(event) =>
-                            mutateForm({ supportsVision: event.target.checked })
-                          }
-                          disabled={saving}
-                        />
-                        <span className="provider-vision-switch-track" />
-                      </span>
-                    </label>
-                  </div>
-                  <div className="form-group">
-                    <label>
-                      {t(
-                        "codex.modelProviders.fields.visionModels",
-                        "支持图片的模型",
-                      )}
-                    </label>
-                    <textarea
-                      className="form-input"
-                      rows={3}
-                      value={form.visionModelText}
-                      onChange={(event) =>
-                        mutateForm({ visionModelText: event.target.value })
-                      }
-                      placeholder={"qwen-vl-plus\ngpt-4o"}
-                      disabled={saving}
-                    />
-                  <p className="api-provider-hint">
-                    {t(
-                      "codex.modelProviders.vision.modelsHint",
-                      "每行一个模型名。适合同一供应商里只有部分视觉模型支持粘贴图片的情况。",
-                    )}
-                  </p>
-                </div>
-                <div className="form-group">
-                  <label>
-                    {t(
-                      "codex.modelProviders.fields.visionRoutingModel",
-                      "图片请求默认模型",
-                    )}
-                  </label>
-                  <input
-                    className="form-input"
-                    value={form.visionRoutingModel}
-                    onChange={(event) =>
-                      mutateForm({ visionRoutingModel: event.target.value })
-                    }
-                    placeholder={"mimo-v2.5"}
-                    disabled={saving}
-                  />
-                  <p className="api-provider-hint">
-                    {t(
-                      "codex.modelProviders.vision.routingModelHint",
-                      "当前模型不支持图片时，带图片的请求会改用该模型；留空则直接提示不支持。",
-                    )}
-                  </p>
-                </div>
-                <p className="api-provider-hint">
-                  {t(
-                    "codex.modelProviders.gatewayHint",
-                      "第三方供应商启动时会使用本地网关隔离实例并完成协议转换；OpenAI 官方供应商保持直连。",
-                    )}
-                  </p>
-                </>
-              )}
-              <div className="form-group">
-                <label>
-                  {t("codex.modelProviders.fields.website", "官网（可选）")}
-                </label>
-                <input
-                  className="form-input"
-                  type="text"
-                  value={form.website}
-                  onChange={(event) =>
-                    mutateForm({ website: event.target.value })
-                  }
-                  disabled={saving}
-                />
-              </div>
-              <div className="form-group">
-                <label>
-                  {t(
-                    "codex.modelProviders.fields.apiKeyUrl",
-                    "API Key 页面（可选）",
-                  )}
-                </label>
-                <input
-                  className="form-input"
-                  type="text"
-                  value={form.apiKeyUrl}
-                  onChange={(event) =>
-                    mutateForm({ apiKeyUrl: event.target.value })
-                  }
-                  disabled={saving}
-                />
-              </div>
-
-              {currentEditingProvider &&
-                currentEditingProvider.apiKeys.length > 0 && (
-                  <div className="form-group">
-                    <label>
-                      {t(
-                        "codex.modelProviders.existingApiKeys",
-                        "现有 API Keys",
-                      )}
-                    </label>
-                    {currentEditingProvider.apiKeys.length > 5 && (
-                      <div className="search-box codex-provider-key-search">
-                        <Search className="search-icon" size={16} />
-                        <input
-                          type="text"
-                          placeholder={t(
-                            "codex.modelProviders.existingApiKeysSearch",
-                            "搜索已有 API Key…",
-                          )}
-                          value={existingApiKeySearchQuery}
-                          onChange={(event) =>
-                            setExistingApiKeySearchQuery(event.target.value)
-                          }
-                          disabled={saving}
-                        />
-                      </div>
-                    )}
-                    <div className="codex-provider-key-list inline">
-                      {currentEditingProvider.apiKeys
-                        .filter((item) => {
-                          const query = existingApiKeySearchQuery
-                            .trim()
-                            .toLowerCase();
-                          if (!query) return true;
-                          const label = (
-                            item.name ||
-                            t("codex.modelProviders.unnamedKey", "未命名 Key")
-                          ).toLowerCase();
-                          const masked = maskApiKey(item.apiKey).toLowerCase();
-                          return (
-                            label.includes(query) ||
-                            masked.includes(query) ||
-                            item.apiKey.toLowerCase().includes(query)
-                          );
-                        })
-                        .map((item) => (
-                        <div className="codex-provider-key-row" key={item.id}>
-                          <div className="codex-provider-key-text">
-                            <span className="codex-provider-key-name">
-                              {item.name ||
-                                t(
-                                  "codex.modelProviders.unnamedKey",
-                                  "未命名 Key",
-                                )}
-                            </span>
-                            <code>{maskApiKey(item.apiKey)}</code>
-                          </div>
-                          <button
-                            className="action-btn"
-                            onClick={() =>
-                              void handleRenameApiKey(
-                                currentEditingProvider,
-                                item,
-                              )
-                            }
-                            disabled={saving}
-                            title={t("common.rename", "重命名")}
-                          >
-                            <Pencil size={12} />
-                          </button>
-                          <button
-                            className="action-btn danger"
-                            onClick={() =>
-                              void handleDeleteApiKey(
-                                currentEditingProvider,
-                                item,
-                              )
-                            }
-                            disabled={saving}
-                            title={t("common.delete", "删除")}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-              <div className="form-group">
-                <label>
-                  {t(
-                    "codex.modelProviders.fields.newApiKeyName",
-                    "新增 Key 名称（可选）",
-                  )}
-                </label>
-                <input
-                  className="form-input"
-                  type="text"
-                  value={form.newApiKeyName}
-                  onChange={(event) =>
-                    mutateForm({ newApiKeyName: event.target.value })
-                  }
-                  disabled={saving}
-                />
-              </div>
-              <div className="form-group">
-                <label>
-                  {t("codex.modelProviders.fields.newApiKey", "新增 API Key")}
-                </label>
-                <input
-                  className="form-input"
-                  type="text"
-                  value={form.newApiKey}
-                  onChange={(event) =>
-                    mutateForm({ newApiKey: event.target.value })
-                  }
-                  disabled={saving}
-                />
-              </div>
-
-              <div className="provider-save-preview">
-                <div className="provider-save-preview-header">
-                  <div className="provider-save-preview-title">
-                    {t("codex.modelProviders.preview.title", "保存预览")}
-                  </div>
-                  <span className="provider-save-preview-chip primary">
-                    {t("codex.modelProviders.preview.writeNow", "会写入")}
-                  </span>
-                </div>
-                <p className="provider-save-preview-desc">
-                  {t(
-                    "codex.modelProviders.preview.desc",
-                    "保存供应商时会先更新供应商仓库；不会因为这次操作立刻切换官方 Codex 的当前配置。",
-                  )}
-                </p>
-                <div className="provider-save-preview-list">
-                  <div className="provider-save-preview-item primary">
-                    <div className="provider-save-preview-item-head">
-                      <span className="provider-save-preview-item-title">
-                        {t(
-                          "codex.modelProviders.preview.providerStoreTitle",
-                          "模型供应商仓库",
-                        )}
-                      </span>
-                      <span className="provider-save-preview-chip primary">
-                        {t("codex.modelProviders.preview.writeNow", "会写入")}
-                      </span>
-                    </div>
-                    <code>{previewPaths.providerStorePath}</code>
-                    <p>
-                      {t(
-                        "codex.modelProviders.preview.providerStoreDesc",
-                        "保存供应商名称、Base URL、官网/API Key 页面链接，以及本弹框新增的 API Key。",
-                      )}
-                    </p>
-                  </div>
-
-                  <div className="provider-save-preview-item muted">
-                    <div className="provider-save-preview-item-head">
-                      <span className="provider-save-preview-item-title">
-                        {t(
-                          "codex.modelProviders.preview.codexConfigTitle",
-                          "当前 Codex 配置",
-                        )}
-                      </span>
-                      <span className="provider-save-preview-chip muted">
-                        {t(
-                          "codex.modelProviders.preview.noImmediateChange",
-                          "不会立即修改",
-                        )}
-                      </span>
-                    </div>
-                    <code>{previewPaths.codexConfigPath}</code>
-                    <p>
-                      {t(
-                        "codex.modelProviders.preview.codexConfigDesc",
-                        "不会立即改动当前 provider 或 Base URL；只有在保存或切换 Codex API Key 账号时才会更新。",
-                      )}
-                    </p>
-                  </div>
-
-                  <div className="provider-save-preview-item muted">
-                    <div className="provider-save-preview-item-head">
-                      <span className="provider-save-preview-item-title">
-                        {t(
-                          "codex.modelProviders.preview.authFileTitle",
-                          "当前 Codex 登录凭据",
-                        )}
-                      </span>
-                      <span className="provider-save-preview-chip muted">
-                        {t(
-                          "codex.modelProviders.preview.noImmediateChange",
-                          "不会立即修改",
-                        )}
-                      </span>
-                    </div>
-                    <code>{previewPaths.codexAuthPath}</code>
-                    <p>
-                      {t(
-                        "codex.modelProviders.preview.authFileDesc",
-                        "不会因为保存供应商而覆盖当前 auth.json 中的 OPENAI_API_KEY。",
-                      )}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {formError && (
-                <div className="add-status error">
-                  <CircleAlert size={16} />
-                  <span>{formError}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="modal-footer">
-              <button
-                className="btn btn-secondary"
-                onClick={closeModal}
-                disabled={saving}
-              >
-                {t("common.cancel", "取消")}
-              </button>
-              <button
-                className="btn btn-primary codex-provider-save-button"
-                onClick={() => void handleSaveProvider()}
-                disabled={saving}
-              >
-                <span className="codex-provider-save-button-label">
-                  <span aria-hidden={saving}>
-                    {t("common.save", "保存")}
-                  </span>
-                  <span aria-hidden={!saving}>
-                    {t("common.saving", "保存中...")}
-                  </span>
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {apiKeyPickerProviderId && (() => {
-        const provider = providers.find((item) => item.id === apiKeyPickerProviderId);
-        if (!provider) return null;
-        const unnamedKeyLabel = t(
-          "codex.modelProviders.unnamedKey",
-          "未命名 Key",
+            : prev,
         );
-        const filteredApiKeys = provider.apiKeys.filter((item) =>
-          resolveProviderApiKeyLabel(item, provider.name, unnamedKeyLabel)
-            .toLowerCase()
-            .includes(pickerSearchQuery.trim().toLowerCase()),
-        );
-        return (
-          <div className="modal-overlay">
-            <div
-              className="modal codex-provider-picker-modal"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <div className="modal-header">
-                <h2>{t("codex.modelProviders.existingApiKeys", "已有 API Key")}</h2>
-                <button
-                  className="modal-close"
-                  onClick={() => setApiKeyPickerProviderId(null)}
-                  aria-label={t("common.close", "关闭")}
-                >
-                  <X />
-                </button>
-              </div>
-              <div className="modal-body codex-provider-picker-body">
-                <div className="search-box codex-provider-picker-search">
-                  <Search className="search-icon" size={16} />
-                  <input
-                    type="text"
-                    placeholder={t("common.search", "搜索...")}
-                    value={pickerSearchQuery}
-                    onChange={(event) => setPickerSearchQuery(event.target.value)}
-                  />
-                </div>
-                <div className="codex-provider-picker-list">
-                  {filteredApiKeys.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className={`codex-provider-picker-item ${selectedProviderApiKeyMap[provider.id] === item.id || (!selectedProviderApiKeyMap[provider.id] && provider.apiKeys[0]?.id === item.id) ? "active" : ""}`}
-                      onClick={() => {
-                        setSelectedProviderApiKeyMap((previous) => ({
-                          ...previous,
-                          [provider.id]: item.id,
-                        }));
-                        setApiKeyPickerProviderId(null);
-                      }}
-                    >
-                      <span>{resolveProviderApiKeyLabel(item, provider.name, unnamedKeyLabel)}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
+      }}
+      onClose={() => setProviderLaunchPreview(null)}
+      onExecute={executeProviderLaunchPreview}
+    />
+  ) : null;
+  return {
+    accounts,
+    accountEditor, setAccountEditor, editorModelKeyId, selectEditorModelKey, selectAccountEditorProvider,
+    apiKeyPickerProviderId,
+    batchTestCancelling,
+    batchTestDeleting,
+    batchTestError,
+    batchTestFilter,
+    batchTestModalOpen,
+    batchTestModelCustom,
+    batchTestModelId,
+    batchTestModelOptions,
+    batchTestResultSelectedProviderIds,
+    batchTestSearchQuery,
+    batchTestSelectedCount,
+    batchTestSelectedProviderIds,
+    batchTestSession,
+    batchTestStep,
+    closeBatchTestModal,
+    closeModal,
+    currentEditingProvider,
+    providerLaunchDialog,
+    displayInstances,
+    deletingProviders,
+    deletingProviderIds,
+    draggedProviderCustomSortId,
+    editingApiKey,
+    enablingProviderId,
+    error,
+    existingApiKeySearchQuery,
+    filteredProviderBatchTestRecords,
+    filteredProviderIds,
+    filteredProviders,
+    form,
+    formatDateTime,
+    formatDurationMs,
+    formatProviderBatchTestErrorMessage,
+    formatUsageDetailLabel,
+    formatUsageDetailValue,
+    formatUsageQuotaValue,
+    formError,
+    getInstanceName,
+    getProviderInstanceId,
+    getSelectedProviderApiKey,
+    handleBatchDeleteProviders,
+    handleDeleteApiKey,
+    handleDeleteBatchTestResults,
+    handleDeleteProvider,
+    handleEnableProvider,
+    handleOpenUninitializedInstance,
+    handleOpenInstanceConfig,
+    handleProviderCustomSortDragMove,
+    handleProviderCustomSortDragStart,
+    handleProviderInstanceChange,
+    handleProviderOauthBindingChange,
+    handleProviderSortByChange,
+    handleRenameApiKey,
+    handleSaveApiKeyEdit,
+    handleSaveProvider,
+    handleSelectPresetEndpoint,
+    handleSelectProviderPreset,
+    handleSelectSponsorTemplate,
+    handleStartBatchProviderTest,
+    instancePickerProviderId,
+    isAllBatchTestProvidersSelected,
+    isAllProvidersSelected,
+    isCurrentProviderActive,
+    isInstanceReady,
+    isProviderCustomSortActive,
+    isSponsorProvider,
+    loading,
+    maskAccountText,
+    maskApiKey,
+    moveProviderCustomSortProvider,
+    mutateForm,
+    notice,
+    openingInstanceId,
+    openBatchTestModal,
+    openProviderPelican,
+    openCreateModal,
+    openEditModal,
+    parseModelCatalogText,
+    pickerSearchQuery,
+    previewPaths,
+    providerBatchTestCounts,
+    providerBatchTestFilterOptions,
+    providerBatchTestSelectableIds,
+    providerBatchTestVisibleProviders,
+    providerCustomSortDropTargetId,
+    providerCustomSortProviders,
+    providerDetailId,
+    providerFilterOptions,
+    providerNameFilter,
+    providerOauthAccounts,
+    providerOauthAvailableTags,
+    providerOauthEligibleAccounts,
+    providerOauthFilteredAccounts,
+    providerOauthFilterTypes,
+    providerOauthHasExistingBinding,
+    providerOauthPagination,
+    providerOauthSaving,
+    providerOauthError,
+    providerOauthSearchQuery,
+    providerOauthSelectedAccountId,
+    providerOauthSortBy,
+    providerOauthSortDirection,
+    providerOauthTagFilter,
+    providerOauthTarget,
+    providerOauthTierCounts,
+    providerOauthTierFilterOptions,
+    providerReferenceMap,
+    providers,
+    providerSortBy: providerTestOrder ? "test_result" as const : providerSortBy,
+    providerSortDirection,
+    providerUsageMap,
+    relayBalanceDisabled,
+    providerUsageRefreshingAll,
+    providerViewMode,
+    refreshAllProviderUsage,
+    refreshProviderUsage,
+    requestBatchTestCancellation,
+    resetProviderCustomSortOrder,
+    resolveBoundOAuthAccount,
+    resolveEnableModePreferenceForWireApi,
+    resolveInstanceById,
+    resolvePresentation,
+    resolveProviderApiKeyLabel,
+    resolveProviderWireApi,
+    saving,
+    searchQuery,
+    selectedPreset,
+    selectedPresetId,
+    selectedProviderApiKeyMap,
+    selectedProviderIds,
+    selectedProviderOauthAccount,
+    selectedSponsorTemplate,
+    selectedSponsorTemplateId,
+    selectFailedBatchTestResults,
+    setApiKeyPickerProviderId,
+    setBatchTestFilter,
+    setBatchTestModelCustom,
+    setBatchTestModelId,
+    setBatchTestSearchQuery,
+    setBatchTestStep,
+    setEditingApiKey,
+    setExistingApiKeySearchQuery,
+    setInstancePickerProviderId,
+    setNotice,
+    setPickerSearchQuery,
+    setProviderDetailId,
+    setProviderNameFilter,
+    setProviderOauthFilterTypes,
+    setProviderOauthPickerId,
+    setProviderOauthSearchQuery,
+    setProviderOauthSelectedAccountId,
+    setProviderOauthSortBy,
+    setProviderOauthSortDirection,
+    setProviderOauthTagFilter,
+    setProviderSortDirection,
+    setProviderViewMode,
+    setSearchQuery,
+    setSelectedProviderApiKeyMap,
+    setShowProviderCustomSortModal,
+    setShowQuickConfigModal,
+    showModal,
+    showProviderCustomSortModal,
+    showQuickConfigModal,
+    sponsorProviderTemplates,
+    stopProviderCustomSortDragging,
+    t,
+    toggleAllVisibleBatchTestProviders,
+    toggleAllVisibleBatchTestResults,
+    toggleBatchTestProvider,
+    toggleBatchTestResultProvider,
+    toggleProviderOAuthFilterTypeValue,
+    toggleProviderOAuthTagFilterValue,
+    toggleProviderSelected,
+    toggleSelectAllProviders,
+  };
+}
 
-      {instancePickerProviderId && (() => {
-        const provider = providers.find((item) => item.id === instancePickerProviderId);
-        if (!provider) return null;
-        const filteredInstances = displayInstances.filter((instance) =>
-          getInstanceName(instance)
-            .toLowerCase()
-            .includes(pickerSearchQuery.trim().toLowerCase()),
-        );
-        return (
-          <div className="modal-overlay">
-            <div
-              className="modal codex-provider-picker-modal"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <div className="modal-header">
-                <h2>{t("codex.modelProviders.instance.shortLabel", "实例")}</h2>
-                <button
-                  className="modal-close"
-                  onClick={() => setInstancePickerProviderId(null)}
-                  aria-label={t("common.close", "关闭")}
-                >
-                  <X />
-                </button>
-              </div>
-              <div className="modal-body codex-provider-picker-body">
-                <div className="search-box codex-provider-picker-search">
-                  <Search className="search-icon" size={16} />
-                  <input
-                    type="text"
-                    placeholder={t("common.search", "搜索...")}
-                    value={pickerSearchQuery}
-                    onChange={(event) => setPickerSearchQuery(event.target.value)}
-                  />
-                </div>
-                <div className="codex-provider-picker-list">
-                  {filteredInstances.map((instance) => (
-                    <button
-                      key={instance.id}
-                      type="button"
-                      className={`codex-provider-picker-item ${getProviderInstanceId(provider) === instance.id ? "active" : ""}`}
-                      onClick={() => {
-                        void handleProviderInstanceChange(provider, instance.id);
-                        setInstancePickerProviderId(null);
-                      }}
-                    >
-                      <span>
-                        {getInstanceName(instance)}
-                        {instance.running
-                          ? ` · ${t("codex.modelProviders.instance.running", "运行中")}`
-                          : ""}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
-
-      {providerOauthTarget && (
-        <div
-          className="modal-overlay"
-        >
-          <div
-            className="modal-content codex-add-modal codex-oauth-binding-modal"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="modal-header">
-              <h2>{t("codex.api.oauthBinding.title", "绑定 OAuth 账号")}</h2>
-              <button
-                className="modal-close"
-                onClick={() => !providerOauthSaving && setProviderOauthPickerId(null)}
-                aria-label={t("common.close", "关闭")}
-                disabled={providerOauthSaving}
-              >
-                <X />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="add-section">
-                <div className="codex-oauth-binding-context">
-                  <p className="section-desc codex-oauth-binding-desc">
-                    {t(
-                      "codex.modelProviders.oauthBinding.desc",
-                      "可选绑定。只要 OAuth 账号带 refresh_token 即可选择；未绑定时供应商仍按原 API Key 逻辑运行。",
-                    )}
-                  </p>
-                  <div className="section-desc codex-oauth-binding-current-target">
-                    {t("codex.modelProviders.oauthBinding.currentProvider", {
-                      defaultValue: "供应商：{{name}}",
-                      name: providerOauthTarget.name,
-                    })}
-                  </div>
-                </div>
-                <div className="codex-oauth-binding-picker">
-                  <div className="codex-oauth-binding-picker-header">
-                    <label>
-                      {t("codex.api.oauthBinding.selectLabel", "选择 OAuth 账号")}
-                    </label>
-                  </div>
-                  {providerOauthAccounts.length === 0 ? (
-                    <div className="add-status error">
-                      <CircleAlert size={16} />
-                      <span>
-                        {t(
-                          "codex.api.oauthBinding.empty",
-                          "暂无 OAuth 账号，请先添加 OAuth 授权账号。",
-                        )}
-                      </span>
-                    </div>
-                  ) : providerOauthEligibleAccounts.length === 0 ? (
-                    <div className="add-status error">
-                      <CircleAlert size={16} />
-                      <span>
-                        {t(
-                          "codex.api.oauthBinding.emptyEligible",
-                          "没有带 refresh_token 的 OAuth 账号，请重新 OAuth 授权或添加符合条件的 OAuth 账号。",
-                        )}
-                      </span>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="codex-oauth-binding-toolbar">
-                        <div className="search-box codex-oauth-binding-search">
-                          <Search size={16} className="search-icon" />
-                          <input
-                            type="text"
-                            placeholder={t("common.shared.search", "搜索账号...")}
-                            value={providerOauthSearchQuery}
-                            onChange={(event) =>
-                              setProviderOauthSearchQuery(event.target.value)
-                            }
-                            disabled={providerOauthSaving}
-                          />
-                        </div>
-                        <MultiSelectFilterDropdown
-                          options={providerOauthTierFilterOptions}
-                          selectedValues={providerOauthFilterTypes}
-                          allLabel={t("common.shared.filter.all", {
-                            count: providerOauthTierCounts.all,
-                          })}
-                          filterLabel={t("common.shared.filterLabel", "筛选")}
-                          clearLabel={t("accounts.clearFilter", "清空筛选")}
-                          emptyLabel={t("common.none", "暂无")}
-                          ariaLabel={t("common.shared.filterLabel", "筛选")}
-                          onToggleValue={toggleProviderOAuthFilterTypeValue}
-                          onClear={() => setProviderOauthFilterTypes([])}
-                        />
-                        <AccountTagFilterDropdown
-                          availableTags={providerOauthAvailableTags}
-                          selectedTags={providerOauthTagFilter}
-                          onToggleTag={toggleProviderOAuthTagFilterValue}
-                          onClear={() => setProviderOauthTagFilter([])}
-                        />
-                        <SingleSelectFilterDropdown
-                          value={providerOauthSortBy}
-                          options={[
-                            {
-                              value: "last_used",
-                              label: t("accounts.columns.lastUsed", "最后使用"),
-                            },
-                            {
-                              value: "created_at",
-                              label: t("common.shared.sort.createdAt", "按创建时间"),
-                            },
-                            {
-                              value: "account",
-                              label: t("common.shared.columns.account", "账号"),
-                            },
-                            {
-                              value: "plan",
-                              label: t("accounts.sort.plan", "按套餐"),
-                            },
-                          ]}
-                          ariaLabel={t("common.shared.sortLabel", "排序")}
-                          icon={<ArrowDownWideNarrow size={14} />}
-                          disabled={providerOauthSaving}
-                          onChange={(value) =>
-                            setProviderOauthSortBy(value as OAuthBindingSortBy)
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="sort-direction-btn"
-                          onClick={() =>
-                            setProviderOauthSortDirection((prev) =>
-                              prev === "desc" ? "asc" : "desc",
-                            )
-                          }
-                          disabled={providerOauthSaving}
-                          title={
-                            providerOauthSortDirection === "desc"
-                              ? t(
-                                  "common.shared.sort.descTooltip",
-                                  "当前：降序，点击切换为升序",
-                                )
-                              : t(
-                                  "common.shared.sort.ascTooltip",
-                                  "当前：升序，点击切换为降序",
-                                )
-                          }
-                          aria-label={t(
-                            "common.shared.sort.toggleDirection",
-                            "切换排序方向",
-                          )}
-                        >
-                          {providerOauthSortDirection === "desc" ? (
-                            <ArrowDown size={15} />
-                          ) : (
-                            <ArrowUp size={15} />
-                          )}
-                        </button>
-                      </div>
-                      {providerOauthFilteredAccounts.length === 0 ? (
-                        <div className="group-account-empty">
-                          <span>
-                            {t("common.shared.noMatch.title", "没有匹配的账号")}
-                          </span>
-                        </div>
-                      ) : (
-                        <div className="codex-oauth-binding-list">
-                          {providerOauthPagination.pageItems.map((account) => {
-                            const presentation = resolvePresentation(account);
-                            const subscriptionInfo =
-                              getCodexSubscriptionPresentation(
-                                account.subscription_active_until,
-                                t,
-                              );
-                            const selected =
-                              providerOauthSelectedAccountId === account.id;
-                            const emailText = maskAccountText(
-                              account.email ||
-                                account.account_name ||
-                                presentation.displayName ||
-                                account.id,
-                            );
-                            return (
-                              <label
-                                key={account.id}
-                                className={`codex-oauth-binding-row ${selected ? "is-selected" : ""}`}
-                                aria-label={emailText}
-                                aria-disabled={providerOauthSaving}
-                                onClick={(event) => {
-                                  if (providerOauthSaving) {
-                                    event.preventDefault();
-                                    return;
-                                  }
-                                  setProviderOauthSelectedAccountId(account.id);
-                                }}
-                              >
-                                <input
-                                  type="radio"
-                                  name="codex-provider-oauth-binding-account"
-                                  checked={selected}
-                                  onChange={() =>
-                                    setProviderOauthSelectedAccountId(account.id)
-                                  }
-                                  disabled={providerOauthSaving}
-                                />
-                                <div className="codex-oauth-binding-row-main">
-                                  <span
-                                    className="codex-oauth-binding-row-name"
-                                    title={emailText}
-                                  >
-                                    {emailText}
-                                  </span>
-                                  <span
-                                    className={`tier-badge codex-oauth-binding-row-plan ${presentation.planClass || "unknown"}`}
-                                    title={presentation.planLabel}
-                                  >
-                                    {presentation.planLabel}
-                                  </span>
-                                  <span
-                                    className={`codex-oauth-binding-row-term ${subscriptionInfo.tone}`}
-                                    title={subscriptionInfo.titleText}
-                                  >
-                                    <Clock size={12} />
-                                    <span>
-                                      {t("codex.subscription.label", "有效期")}
-                                    </span>
-                                    <strong>{subscriptionInfo.valueText}</strong>
-                                    <span>{subscriptionInfo.detailText}</span>
-                                  </span>
-                                </div>
-                              </label>
-                            );
-                          })}
-                        </div>
-                      )}
-                      <PaginationControls
-                        totalItems={providerOauthPagination.totalItems}
-                        currentPage={providerOauthPagination.currentPage}
-                        totalPages={providerOauthPagination.totalPages}
-                        pageSize={providerOauthPagination.pageSize}
-                        pageSizeOptions={providerOauthPagination.pageSizeOptions}
-                        rangeStart={providerOauthPagination.rangeStart}
-                        rangeEnd={providerOauthPagination.rangeEnd}
-                        canGoPrevious={providerOauthPagination.canGoPrevious}
-                        canGoNext={providerOauthPagination.canGoNext}
-                        onPageSizeChange={providerOauthPagination.setPageSize}
-                        onPreviousPage={providerOauthPagination.goToPreviousPage}
-                        onNextPage={providerOauthPagination.goToNextPage}
-                      />
-                    </>
-                  )}
-                </div>
-                <div className="api-key-edit-actions">
-                  {providerOauthHasExistingBinding && (
-                    <button
-                      className="btn btn-secondary codex-oauth-binding-clear"
-                      onClick={() =>
-                        void handleProviderOauthBindingChange(
-                          providerOauthTarget,
-                          null,
-                        )
-                      }
-                      disabled={providerOauthSaving}
-                    >
-                      {t("codex.api.oauthBinding.clearAction", "解除绑定")}
-                    </button>
-                  )}
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() => setProviderOauthPickerId(null)}
-                    disabled={providerOauthSaving}
-                  >
-                    {t("common.cancel", "取消")}
-                  </button>
-                  <button
-                    className="btn btn-primary"
-                    onClick={() =>
-                      selectedProviderOauthAccount &&
-                      void handleProviderOauthBindingChange(
-                        providerOauthTarget,
-                        selectedProviderOauthAccount.id,
-                      )
-                    }
-                    disabled={
-                      providerOauthSaving ||
-                      !selectedProviderOauthAccount ||
-                      providerOauthEligibleAccounts.length === 0
-                    }
-                  >
-                    {providerOauthSaving
-                      ? t("common.saving", "保存中...")
-                      : t("common.save", "保存")}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {providerDetailId && (() => {
-        const provider = providers.find((item) => item.id === providerDetailId);
-        if (!provider) return null;
-        const usageState = providerUsageMap[provider.id];
-        const primaryApiKey = getSelectedProviderApiKey(provider);
-        const usageSummary = usageState?.summary;
-        const resolvedWireApi = resolveProviderWireApi(provider);
-        const usageMode =
-          usageSummary?.mode === "new_api" || usageSummary?.mode === "sub2api"
-            ? usageSummary.mode
-            : provider.integrationType ?? null;
-        const coreDetailKeys =
-          usageMode === "new_api"
-            ? new Set(["mode", "totalGranted", "totalAvailable", "expiresAt"])
-            : usageMode === "sub2api"
-              ? new Set(["mode", "remaining", "todayRequests", "todayTokens"])
-              : new Set<string>();
-        const detailMetrics: CodexServicePanelMetricItem[] = [
-          {
-            key: "wireApi",
-            label: t("codex.modelProviders.fields.wireApi", "协议"),
-            value:
-              resolvedWireApi === "chat_completions"
-                ? t(
-                    "codex.modelProviders.wireApi.chatCompletions",
-                    "Chat Completions 协议",
-                  )
-                : t(
-                    "codex.modelProviders.wireApi.responses",
-                    "Responses 原生",
-                  ),
-            rawKey: "wireApi",
-          },
-          {
-            key: "supportsWebsockets",
-            label: t(
-              "codex.modelProviders.fields.supportsWebsockets",
-              "WebSocket 传输",
-            ),
-            value:
-              resolvedWireApi === "responses" && provider.supportsWebsockets
-                ? t("codex.modelProviders.websockets.enabled", "已启用")
-                : t("codex.modelProviders.websockets.disabled", "已停用"),
-            rawKey: "supportsWebsockets",
-          },
-          {
-            key: "oauthBinding",
-            label: t("codex.api.oauthBinding.label", "OAuth 绑定"),
-            value:
-              resolveBoundOAuthAccount(provider)?.account_name ||
-              resolveBoundOAuthAccount(provider)?.email ||
-              resolveBoundOAuthAccount(provider)?.id ||
-              t("codex.api.oauthBinding.unbound", "未绑定"),
-            rawKey: "boundOauthAccountId",
-          },
-          ...(resolvedWireApi === "chat_completions"
-            ? [
-                {
-                  key: "enableMode",
-                  label: t("codex.modelProviders.enableMode.label", "接入方式"),
-                  value: t(
-                    "codex.modelProviders.enableMode.gatewayMode",
-                    "网关模式",
-                  ),
-                  rawKey: "enableMode",
-                },
-              ]
-            : [
-                {
-                  key: "enableMode",
-                  label: t("codex.modelProviders.enableMode.label", "接入方式"),
-                  value: t(
-                    "codex.modelProviders.enableMode.directMode",
-                    "直连模式",
-                  ),
-                  rawKey: "enableMode",
-                },
-              ]),
-          {
-            key: "vision",
-            label: t("codex.modelProviders.vision.allModels", "图片输入"),
-            value: provider.supportsVision
-              ? t("common.yes", "是")
-              : t("common.no", "否"),
-            rawKey: "supportsVision",
-          },
-          {
-            key: "modelCatalog",
-            label: t("codex.modelProviders.modelCatalog", "模型"),
-            value:
-              (provider.modelCatalog?.length ?? 0) > 0
-                ? (provider.modelCatalog ?? []).join(", ")
-                : t("codex.modelProviders.modelCatalogEmpty", "未配置模型目录"),
-            rawKey: "modelCatalog",
-          },
-          ...((usageSummary?.details ?? [])
-            .filter((item) => !coreDetailKeys.has(item.key))
-            .map((item) => ({
-              key: item.key,
-              label: formatUsageDetailLabel(item.key, item.label),
-              value: formatUsageDetailValue(item, usageSummary?.unit),
-              rawKey: item.key,
-            })) as CodexServicePanelMetricItem[]),
-        ];
-
-        const newApiQuota = resolveNewApiQuotaSnapshot(usageSummary);
-        const coreMetrics: CodexServicePanelMetricItem[] =
-          usageMode === "new_api"
-            ? [
-                {
-                  key: "totalGranted",
-                  label: t("codex.modelProviders.usage.fields.totalGranted", "授予额度"),
-                  value: formatUsageDetailValue(
-                    {
-                      key: "totalGranted",
-                      value: String(newApiQuota.granted ?? "-"),
-                    },
-                    usageSummary?.unit,
-                  ),
-                },
-                {
-                  key: "totalAvailable",
-                  label: t("codex.modelProviders.usage.fields.totalAvailable", "可用额度"),
-                  value: formatUsageDetailValue(
-                    {
-                      key: "totalAvailable",
-                      value: String(newApiQuota.available ?? "-"),
-                    },
-                    usageSummary?.unit,
-                  ),
-                },
-                {
-                  key: "expiresAt",
-                  label: t("codex.modelProviders.usage.fields.expiresAt", "过期时间"),
-                  value: formatUsageDetailValue(
-                    {
-                      key: "expiresAt",
-                      value: String(newApiQuota.expiresAt ?? "-"),
-                    },
-                    usageSummary?.unit,
-                  ),
-                },
-              ]
-            : usageMode === "sub2api"
-              ? [
-                  {
-                    key: "accountBalance",
-                    label: t("codex.modelProviders.usage.accountBalance", "账户余额"),
-                    value: formatUsageQuotaValue(
-                      usageSummary,
-                      usageSummary?.remaining ??
-                        usageSummary?.balance ??
-                        usageSummary?.quotaRemaining,
-                    ),
-                  },
-                  {
-                    key: "todayRequests",
-                    label: t("codex.modelProviders.usage.fields.todayRequests", "今日请求"),
-                    value: String(usageSummary?.todayRequests ?? 0),
-                  },
-                  {
-                    key: "todayTokens",
-                    label: t("codex.modelProviders.usage.fields.todayTokens", "今日 Token"),
-                    value: (usageSummary?.todayTotalTokens ?? 0).toLocaleString("en-US"),
-                  },
-                ]
-              : [];
-
-        const actions: CodexServicePanelActionItem[] = [
-          {
-            key: "refresh",
-            label: t("common.shared.refreshQuota", "刷新配额"),
-            variant: "secondary",
-            icon: (
-              <RefreshCw
-                size={14}
-                className={usageState?.loading ? "loading-spinner" : ""}
-              />
-            ),
-            disabled: !primaryApiKey || usageState?.loading,
-            onClick: () => {
-              if (primaryApiKey) {
-                void refreshProviderUsage(provider, primaryApiKey);
-              }
-            },
-          },
-          {
-            key: "edit",
-            label: t("instances.actions.edit", "编辑"),
-            variant: "secondary",
-            icon: <Pencil size={14} />,
-            onClick: () => {
-              setProviderDetailId(null);
-              openEditModal(provider);
-            },
-          },
-          {
-            key: "oauth",
-            label: t("codex.api.oauthBinding.action", "绑定 OAuth"),
-            variant: "secondary",
-            icon: <Link2 size={14} />,
-            onClick: () => {
-              setProviderDetailId(null);
-              setProviderOauthPickerId(provider.id);
-            },
-          },
-        ];
-
-        if (provider.website || provider.apiKeyUrl || provider.baseUrl) {
-          actions.push({
-            key: "website",
-            label: t("codex.modelProviders.website", "官网"),
-            variant: "secondary",
-            icon: <ExternalLink size={14} />,
-            onClick: () => {
-              const targetUrl = normalizeApiKeyFunOfficialUrl(
-                provider.website || provider.apiKeyUrl || provider.baseUrl,
-              );
-              if (!targetUrl) return;
-              window.open(targetUrl, "_blank", "noopener,noreferrer");
-            },
-          });
-        }
-
-        return (
-          <CodexServicePanelModal
-            open={true}
-            title={t("codex.modelProviders.usage.detailTitle", "服务面板")}
-            subtitle={provider.name}
-            baseUrl={provider.baseUrl}
-            apiKeyDisplay={primaryApiKey ? maskApiKey(primaryApiKey.apiKey) : "-"}
-            rawApiKey={primaryApiKey?.apiKey}
-            coreMetrics={coreMetrics}
-            detailMetrics={detailMetrics}
-            actions={actions}
-            onClose={() => setProviderDetailId(null)}
-            emptyDetailText={t("codex.cockpitApi.noStats", "暂无统计")}
-          />
-        );
-      })()}
-    </div>
-  );
+/** 组合业务 Controller 与独立 View，保持原组件公开调用入口不变。 */
+export function CodexModelProviderManager(props: CodexModelProviderManagerProps) {
+  const controller = useCodexModelProviderManagerController(props);
+  return <>
+    {(props.active ?? true) && <CodexModelProviderManagerView {...controller} />}
+    <CodexModelProviderEditor {...controller} />
+  </>;
 }

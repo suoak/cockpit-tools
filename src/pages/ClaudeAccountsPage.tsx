@@ -1,3 +1,9 @@
+import { AccountOverviewToolbar } from '../components/AccountOverviewToolbar';
+import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
+import { ProviderAccountProxyButton } from '../components/codex/ProviderAccountProxyButton';
+import { LaunchPathSettingsButton } from '../components/LaunchPathSettingsButton';
+import { useDurableUiBooleanSetting, useDurableUiSetting } from '../hooks/useDurableUiSetting';
+import { previewDurableUiSetting } from '../utils/durableUiSettings';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
@@ -35,25 +41,29 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { AccountLastUsed } from '../components/AccountLastUsed';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import md5 from 'blueimp-md5';
 import { ModalErrorMessage, useModalErrorState } from '../components/ModalErrorMessage';
 import { ExportJsonModal } from '../components/ExportJsonModal';
+import { AccountSelectionToolbar } from '../components/AccountSelectionToolbar';
 import { ManualHelpIconButton } from '../components/ManualHelpIconButton';
 import { QuickSettingsPopover } from '../components/QuickSettingsPopover';
 import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
 import { TagEditModal } from '../components/TagEditModal';
 import { ClaudeIcon } from '../components/icons/ClaudeIcon';
+import { ClaudeCliUserConfigAction } from '../components/claude/ClaudeCliUserConfigAction';
+import { ClaudeDesktopRuntimeManager } from '../components/claude/ClaudeDesktopRuntimeManager';
 import { ModelProviderUsagePanel } from '../components/model-provider/ModelProviderUsagePanel';
 import { PlatformGroupSwitcher } from '../components/platform/PlatformGroupSwitcher';
 import { useEscClose } from '../hooks/useEscClose';
 import { useEnterConfirm } from '../hooks/useEnterConfirm';
 import { useExportJsonModal } from '../hooks/useExportJsonModal';
 import { useLaunchTerminalOptions } from '../hooks/useLaunchTerminalOptions';
+import { usePlatformAccountGroups } from '../hooks/usePlatformAccountGroups';
 import { getProviderCurrentAccountId, type ProviderCurrentPlatform } from '../services/providerCurrentAccountService';
 import {
   isModelProviderUsageUnavailableError,
@@ -65,6 +75,8 @@ import { isPrivacyModeEnabledByDefault, maskSensitiveValue, persistPrivacyModeEn
 import * as claudeService from '../services/claudeService';
 import * as claudeInstanceService from '../services/claudeInstanceService';
 import { useClaudeAccountStore } from '../stores/useClaudeAccountStore';
+import { useAccountFormLoad } from '../hooks/useAccountFormLoad';
+import { AccountFormReadDialog } from '../components/AccountFormReadDialog';
 import { useClaudeInstanceStore } from '../stores/useClaudeInstanceStore';
 import {
   findGroupByPlatform,
@@ -78,7 +90,6 @@ import type {
   ClaudeDesktopGatewayModelMapping,
   ClaudeDesktopLoginStartResponse,
   ClaudeDesktopLoginProgressPayload,
-  ClaudeOAuthStartResponse,
 } from '../types/claude';
 import { isMenuVisiblePlatform, type PlatformId } from '../types/platform';
 import {
@@ -106,7 +117,6 @@ import {
   findClaudeApiProviderPresetById,
   inferClaudeApiKeyField,
   normalizeClaudeApiProviderBaseUrl,
-  type ClaudeApiProviderPreset,
 } from '../utils/claudeProviderPresets';
 import {
   CLAUDE_DESKTOP_GATEWAY_DEFAULT_MODELS,
@@ -122,13 +132,22 @@ import {
   type ApiKeyFunPrefillPayload,
 } from '../utils/apiKeyFunPrefill';
 import { getPlatformLabel } from '../utils/platformMeta';
+import {
+  applyClaudeApiProviderTemplateValue,
+  getClaudeApiProviderTemplateInitialValues,
+  resolveClaudeApiProviderExtraEnv,
+} from '../utils/claudeApiProviderTemplates';
+import {
+  persistLastClaudeCliWorkingDir,
+  readLastClaudeCliWorkingDir,
+  sanitizeClaudeCliInstanceName,
+} from '../utils/claudeCliLaunchPreferences';
 import { ClaudeInstancesContent } from './ClaudeInstancesPage';
 import type { InstanceProfile } from '../types/instance';
 
 const CLAUDE_FLOW_NOTICE_COLLAPSED_KEY = 'agtools.claude.flow_notice_collapsed';
 const CLAUDE_ACCOUNTS_VIEW_MODE_KEY = 'agtools.claude.accounts_view_mode';
 const CLAUDE_API_KEY_USAGE_CACHE_KEY = 'agtools.claude.apiKeyUsage.cache.v1';
-const CLAUDE_CLI_LAST_WORKING_DIR_KEY = 'agtools.claude.cli.last_working_dir';
 const CLAUDE_API_KEY_USAGE_REFRESH_THROTTLE_MS = 10 * 1000;
 const CLAUDE_DESKTOP_LOGIN_PROGRESS_EVENT = 'claude:desktop-login-progress';
 const claudeApiKeyUsageInFlight = new Set<string>();
@@ -273,72 +292,10 @@ function normalizePathForCompare(value?: string | null): string {
   return (value || '').trim();
 }
 
-function sanitizeClaudeCliInstanceName(value: string): string {
-  return value.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim() || 'Claude CLI';
-}
-
-function readLastClaudeCliWorkingDir(): string {
-  try {
-    return localStorage.getItem(CLAUDE_CLI_LAST_WORKING_DIR_KEY)?.trim() || '';
-  } catch {
-    return '';
-  }
-}
-
-function persistLastClaudeCliWorkingDir(value: string): void {
-  const trimmed = value.trim();
-  if (!trimmed) return;
-  try {
-    localStorage.setItem(CLAUDE_CLI_LAST_WORKING_DIR_KEY, trimmed);
-  } catch {
-    // Ignore storage errors. The selected workspace is only a UI convenience.
-  }
-}
-
-function getClaudeApiProviderTemplateInitialValues(
-  preset?: ClaudeApiProviderPreset | null,
-): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(preset?.templateValues ?? {}).map(([key, config]) => [
-      key,
-      config.editorValue ?? config.defaultValue ?? '',
-    ]),
-  );
-}
-
-function applyClaudeApiProviderTemplateValue(
-  value: string,
-  templateValues: Record<string, string>,
-): string {
-  return value.replace(/\$\{([A-Z0-9_]+)\}/g, (matched, key: string) => templateValues[key] ?? matched);
-}
-
-function resolveClaudeApiProviderExtraEnv(
-  preset: ClaudeApiProviderPreset | null | undefined,
-  templateValues: Record<string, string>,
-): Record<string, string> | null {
-  const entries = Object.entries(preset?.extraEnv ?? {}).map(([key, value]) => [
-    key,
-    applyClaudeApiProviderTemplateValue(value, templateValues),
-  ]);
-  return entries.length > 0 ? Object.fromEntries(entries) : null;
-}
-
 function formatDate(timestamp: number): string {
   if (!timestamp) return '-';
   const value = timestamp > 10_000_000_000 ? timestamp : timestamp * 1000;
   return new Date(value).toLocaleString();
-}
-
-function readInitialViewMode(): ViewMode {
-  try {
-    const value = localStorage.getItem(CLAUDE_ACCOUNTS_VIEW_MODE_KEY);
-    if (value === 'grid' || value === 'list') return value;
-    if (value === 'compact') return 'list';
-  } catch {
-    // ignore storage failures
-  }
-  return 'grid';
 }
 
 function readClaudeApiKeyUsageCache(): Record<string, ClaudeApiKeyUsageState> {
@@ -619,7 +576,7 @@ function normalizeClaudeDesktopGatewayMappings(
       desktopModel,
       upstreamModel,
       labelOverride: upstreamModel,
-      ...(mapping.supports1m === true ? { supports1m: true } : {}),
+      ...(typeof mapping.supports1m === 'boolean' ? { supports1m: mapping.supports1m } : {}),
     });
   });
   return result;
@@ -697,8 +654,9 @@ function isClaudeApiKeyFunAccount(account: ClaudeAccount): boolean {
   return (
     providerId === CLAUDE_APIKEY_FUN_PROVIDER_ID ||
     sourceTag === 'apikey_fun' ||
+    providerName === 'apikey.fan' ||
     providerName === 'apikey.fun' ||
-    Boolean(baseUrl && /(^https?:\/\/)?([^/]+\.)?apikey\.fun(\/|$)/i.test(baseUrl))
+    Boolean(baseUrl && /(^https?:\/\/)?([^/]+\.)?apikey\.(?:fan|fun)(\/|$)/i.test(baseUrl))
   );
 }
 
@@ -720,17 +678,6 @@ function buildClaudeQuotaSummaryItems(account: ClaudeAccount, t: TFunction): Cla
     },
   ];
   return items;
-}
-
-function isClaudeOAuthAuthorizeInput(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed) return false;
-  try {
-    const url = new URL(trimmed);
-    return /(^|\.)claude\.com$/i.test(url.hostname) && url.pathname === '/cai/oauth/authorize';
-  } catch {
-    return trimmed.includes('claude.com/cai/oauth/authorize') || trimmed.includes('code=true&client_id=');
-  }
 }
 
 function getClaudeCurrentPlatform(subPlatform: ClaudeSubPlatform): ProviderCurrentPlatform {
@@ -789,17 +736,14 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
       })),
     [claudePlatformId, claudePlatformLabel, currentPlatformGroup, switchablePlatforms, t],
   );
-  const [viewMode, setViewMode] = useState<ViewMode>(readInitialViewMode);
+  const storedViewMode = useDurableUiSetting(CLAUDE_ACCOUNTS_VIEW_MODE_KEY);
+  const viewMode: ViewMode = storedViewMode === 'list' || storedViewMode === 'compact' ? 'list' : 'grid';
+  const setViewMode = (mode: ViewMode) => previewDurableUiSetting(CLAUDE_ACCOUNTS_VIEW_MODE_KEY, mode);
   const [searchQuery, setSearchQuery] = useState('');
   const [privacyModeEnabled, setPrivacyModeEnabled] = useState(isPrivacyModeEnabledByDefault);
   const [message, setMessage] = useState<{ text: string; tone?: 'error' | 'success' } | null>(null);
-  const [isFlowNoticeCollapsed, setIsFlowNoticeCollapsed] = useState(() => {
-    try {
-      return localStorage.getItem(CLAUDE_FLOW_NOTICE_COLLAPSED_KEY) === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [isFlowNoticeCollapsed, setIsFlowNoticeCollapsed] =
+    useDurableUiBooleanSetting(CLAUDE_FLOW_NOTICE_COLLAPSED_KEY);
   const [showAddModal, setShowAddModal] = useState(false);
   const [addTab, setAddTab] = useState<AddTab>('desktop');
   const [jsonInput, setJsonInput] = useState('');
@@ -825,20 +769,23 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
   const [desktopGatewayModelsError, setDesktopGatewayModelsError] = useState<string | null>(null);
   const [desktopGatewayModelsMessage, setDesktopGatewayModelsMessage] = useState<string | null>(null);
   const [editingDesktopGatewayAccountId, setEditingDesktopGatewayAccountId] = useState<string | null>(null);
+  const gatewayRead = useAccountFormLoad();
+  const [gatewayReadError, setGatewayReadError] = useState<string | null>(null);
   const desktopGatewayModelsFetchSignatureRef = useRef('');
   const desktopGatewayModelsFetchRequestRef = useRef(0);
+  // Keep React row identity separate from editable values and the persisted mapping shape.
+  const desktopGatewayMappingRowKeysRef = useRef(
+    new WeakMap<ClaudeDesktopGatewayModelMapping, string>(),
+  );
+  const desktopGatewayMappingRowKeySequenceRef = useRef(0);
   const [desktopLogin, setDesktopLogin] = useState<ClaudeDesktopLoginStartResponse | null>(null);
   const [desktopLoginProgress, setDesktopLoginProgress] = useState<ClaudeDesktopLoginProgressPayload | null>(null);
   const [desktopAccountNameInput, setDesktopAccountNameInput] = useState('');
   const [desktopStarting, setDesktopStarting] = useState(false);
   const [desktopCompleting, setDesktopCompleting] = useState(false);
   const [cliImportingLocal, setCliImportingLocal] = useState(false);
-  const [oauthLogin, setOauthLogin] = useState<ClaudeOAuthStartResponse | null>(null);
-  const [oauthCallbackInput, setOauthCallbackInput] = useState('');
-  const [oauthEmailHint, setOauthEmailHint] = useState('');
-  const [oauthStarting, setOauthStarting] = useState(false);
-  const [oauthCompleting, setOauthCompleting] = useState(false);
-  const [oauthCopied, setOauthCopied] = useState(false);
+  const [cliLoginAction, setCliLoginAction] = useState<'open' | 'status' | null>(null);
+  const [cliLoginStatus, setCliLoginStatus] = useState<boolean | null>(null);
   const [refreshing, setRefreshing] = useState<string | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [verifyingAccountId, setVerifyingAccountId] = useState<string | null>(null);
@@ -849,13 +796,16 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
   const apiKeyUsageManualRefreshAtRef = useRef<Record<string, number>>(claudeApiKeyUsageManualRefreshAt);
   const desktopLoginProgressIdRef = useRef<string | null>(null);
   const desktopLoginProgressUnlistenRef = useRef<UnlistenFn | null>(null);
-  const oauthPrepareAttemptedRef = useRef(false);
   const [switching, setSwitching] = useState<string | null>(null);
   const [cliLaunchingAccountId, setCliLaunchingAccountId] = useState<string | null>(null);
   const [cliLaunchModal, setCliLaunchModal] = useState<ClaudeCliLaunchModalState | null>(null);
   const [currentAccountId, setCurrentAccountId] = useState<string | null>(null);
   const [tagAccountId, setTagAccountId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const clearSelection = useCallback(() => {
+    setSelectedIds(new Set());
+  }, []);
+  const grouping = usePlatformAccountGroups('claude_manager', clearSelection);
   const [editingAccountNoteId, setEditingAccountNoteId] = useState<string | null>(null);
   const [editingAccountNoteValue, setEditingAccountNoteValue] = useState('');
   const [savingAccountNote, setSavingAccountNote] = useState(false);
@@ -877,6 +827,34 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     scrollKey: accountNoteErrorScrollKey,
     set: setAccountNoteError,
   } = useModalErrorState();
+
+  const getDesktopGatewayMappingRowKey = useCallback((mapping: ClaudeDesktopGatewayModelMapping) => {
+    const existingKey = desktopGatewayMappingRowKeysRef.current.get(mapping);
+    if (existingKey) return existingKey;
+    desktopGatewayMappingRowKeySequenceRef.current += 1;
+    const nextKey = `claude-gateway-mapping-${desktopGatewayMappingRowKeySequenceRef.current}`;
+    desktopGatewayMappingRowKeysRef.current.set(mapping, nextKey);
+    return nextKey;
+  }, []);
+
+  const updateDesktopGatewayModelMapping = useCallback((
+    index: number,
+    updater: (mapping: ClaudeDesktopGatewayModelMapping) => ClaudeDesktopGatewayModelMapping,
+  ) => {
+    setDesktopGatewayModelMappings((previous) => {
+      const current = previous[index];
+      if (!current) return previous;
+      const updated = updater(current);
+      if (updated === current) return previous;
+      desktopGatewayMappingRowKeysRef.current.set(
+        updated,
+        getDesktopGatewayMappingRowKey(current),
+      );
+      const next = [...previous];
+      next[index] = updated;
+      return next;
+    });
+  }, [getDesktopGatewayMappingRowKey]);
 
   const exportModal = useExportJsonModal({
     exportFilePrefix: activeSubPlatform === 'desktop' ? 'claude_desktop_accounts' : 'claude_cli_accounts',
@@ -939,11 +917,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     setDesktopLogin(null);
     setDesktopLoginProgress(null);
     setDesktopAccountNameInput('');
-    setOauthLogin(null);
-    setOauthCallbackInput('');
-    setOauthEmailHint('');
-    setOauthCopied(false);
-    oauthPrepareAttemptedRef.current = false;
+    setCliLoginStatus(null);
     setAddModalError(null);
   }, [activeSubPlatform, cleanupDesktopLoginProgressListener, getDefaultAddTab, setAddModalError]);
 
@@ -951,12 +925,9 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     if (desktopLogin?.loginId) {
       void claudeService.claudeDesktopLoginCancel(desktopLogin.loginId);
     }
-    if (oauthLogin?.loginId) {
-      void claudeService.claudeOauthLoginCancel(oauthLogin.loginId);
-    }
     resetAddModalState();
     setShowAddModal(false);
-  }, [desktopLogin?.loginId, oauthLogin?.loginId, resetAddModalState]);
+  }, [desktopLogin?.loginId, resetAddModalState]);
 
   useEscClose(showAddModal, closeAddModal);
   useEscClose(Boolean(cliLaunchModal), () => setCliLaunchModal(null));
@@ -978,22 +949,6 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     void store.fetchAccounts();
     void refreshCurrentAccountId();
   }, [refreshCurrentAccountId, store.fetchAccounts]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(CLAUDE_FLOW_NOTICE_COLLAPSED_KEY, String(isFlowNoticeCollapsed));
-    } catch {
-      // ignore storage failures
-    }
-  }, [isFlowNoticeCollapsed]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(CLAUDE_ACCOUNTS_VIEW_MODE_KEY, viewMode);
-    } catch {
-      // ignore storage failures
-    }
-  }, [viewMode]);
 
   useEffect(() => {
     setActiveSection(routeInitialSection);
@@ -1102,7 +1057,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
 
   const filteredAccounts = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
-    return [...currentSubPlatformAccounts]
+    let result = [...currentSubPlatformAccounts]
       .filter((account) => {
         if (!query) return true;
         return [
@@ -1114,17 +1069,22 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
           account.account_note ?? '',
           ...(account.tags || []),
         ].some((value) => value.toLowerCase().includes(query));
-      })
-      .sort((a, b) => {
-        const currentFirstDiff = compareCurrentAccountFirst(
-          a.id,
-          b.id,
-          currentAccountId,
-        );
-        if (currentFirstDiff !== 0) return currentFirstDiff;
-        return (b.last_used || b.created_at) - (a.last_used || a.created_at);
       });
-  }, [searchQuery, currentSubPlatformAccounts, currentAccountId]);
+
+    if (grouping.activeGroupId) {
+      result = grouping.filterAccountsByGroup(result);
+    }
+
+    return result.sort((a, b) => {
+      const currentFirstDiff = compareCurrentAccountFirst(
+        a.id,
+        b.id,
+        currentAccountId,
+      );
+      if (currentFirstDiff !== 0) return currentFirstDiff;
+      return (b.last_used || b.created_at) - (a.last_used || a.created_at);
+    });
+  }, [searchQuery, currentSubPlatformAccounts, grouping, currentAccountId]);
 
   const filteredIds = useMemo(
     () => filteredAccounts.map((account) => account.id),
@@ -1218,10 +1178,6 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
       return next;
     });
   }, [filteredIds]);
-
-  const clearSelection = useCallback(() => {
-    setSelectedIds(new Set());
-  }, []);
 
   const openAddModal = () => {
     resetAddModalState(activeSubPlatform);
@@ -1348,22 +1304,25 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
       : '';
   };
 
+  const loadDesktopGatewayEditor = (account: ClaudeAccount) => {
+    if (account.api_key) {
+      openEditDesktopGatewayModal(account);
+      return;
+    }
+    gatewayRead.start(async () => {
+      const liveAccount = (await claudeService.listClaudeAccounts()).find(item => item.id === account.id);
+      if (!liveAccount || !isClaudeDesktopGatewayAccount(liveAccount)) throw new Error(t('common.failed'));
+      return liveAccount;
+    }, openEditDesktopGatewayModal, error => setGatewayReadError(error ?
+      t('messages.actionFailed', { action: t('claude.desktopGateway.label'), error: String(error) }) : null));
+  };
+
   const selectAddTab = (tab: AddTab) => {
     if (editingDesktopGatewayAccountId) return;
     setAddModalError(null);
     if (tab !== 'desktop' && desktopLogin?.loginId) {
       void claudeService.claudeDesktopLoginCancel(desktopLogin.loginId);
       setDesktopLogin(null);
-    }
-    if (tab !== 'oauth' && oauthLogin?.loginId) {
-      void claudeService.claudeOauthLoginCancel(oauthLogin.loginId);
-      setOauthLogin(null);
-      setOauthCallbackInput('');
-      setOauthCopied(false);
-      oauthPrepareAttemptedRef.current = false;
-    }
-    if (tab === 'oauth' && addTab !== 'oauth') {
-      oauthPrepareAttemptedRef.current = false;
     }
     if (tab === 'desktopGateway' && addTab !== 'desktopGateway') {
       applyDesktopGatewayProviderPreset(DEFAULT_CLAUDE_DESKTOP_GATEWAY_PROVIDER_ID);
@@ -1563,89 +1522,23 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     }
   };
 
-  const prepareOAuthLogin = useCallback(async (): Promise<ClaudeOAuthStartResponse | null> => {
-    if (oauthLogin) return oauthLogin;
-    if (oauthStarting) return null;
-    setOauthStarting(true);
+  const handleOfficialCliLogin = async (action: 'open' | 'status') => {
+    setCliLoginAction(action);
+    setCliLoginStatus(null);
     setAddModalError(null);
     try {
-      const login = await claudeService.claudeOauthLoginPrepare();
-      setOauthLogin(login);
-      setOauthCallbackInput('');
-      setOauthCopied(false);
-      return login;
+      if (action === 'open') {
+        await claudeService.openClaudeCliLogin();
+      } else {
+        setCliLoginStatus(await claudeService.getClaudeCliLoginStatus());
+      }
     } catch (error) {
-      setAddModalError(String(error).replace(/^Error:\s*/, ''));
-      return null;
+      const message = String(error).replace(/^Error:\s*/, '');
+      setAddModalError(message === 'CLAUDE_CLI_AUTH_STATUS_UNAVAILABLE'
+        ? t('claude.officialCliLogin.statusUnavailable')
+        : message);
     } finally {
-      setOauthStarting(false);
-    }
-  }, [oauthLogin, oauthStarting, setAddModalError]);
-
-  useEffect(() => {
-    if (!showAddModal || addTab !== 'oauth' || oauthLogin || oauthStarting || oauthPrepareAttemptedRef.current) {
-      return;
-    }
-    oauthPrepareAttemptedRef.current = true;
-    void prepareOAuthLogin();
-  }, [addTab, oauthLogin, oauthStarting, prepareOAuthLogin, showAddModal]);
-
-  const handleOpenOAuthUrl = async () => {
-    const login = oauthLogin ?? await prepareOAuthLogin();
-    if (!login?.verificationUri) return;
-    try {
-      await openUrl(login.verificationUri);
-    } catch (error) {
-      setAddModalError(
-        t('claude.oauth.openFailed', '打开授权链接失败：{{error}}', {
-          error: String(error).replace(/^Error:\s*/, ''),
-        }),
-      );
-    }
-  };
-
-  const handleCopyOAuthUrl = async () => {
-    if (!oauthLogin?.verificationUri) return;
-    await navigator.clipboard.writeText(oauthLogin.verificationUri);
-    setOauthCopied(true);
-    window.setTimeout(() => setOauthCopied(false), 1200);
-  };
-
-  const handleCompleteOAuth = async () => {
-    if (!oauthLogin) return;
-    const callbackOrCode = oauthCallbackInput.trim();
-    if (!callbackOrCode) {
-      setAddModalError(t('claude.oauth.callbackRequired', '请粘贴授权完成后的回调链接或 code'));
-      return;
-    }
-    if (isClaudeOAuthAuthorizeInput(callbackOrCode)) {
-      setAddModalError(
-        t(
-          'claude.oauth.authorizeUrlNotCallback',
-          '这里粘贴的是上方授权入口链接，不是授权完成后的 code。请先在浏览器完成授权，然后复制最终页面地址或页面显示的 code。',
-        ),
-      );
-      return;
-    }
-    setOauthCompleting(true);
-    setAddModalError(null);
-    try {
-      const account = await claudeService.claudeOauthLoginComplete(
-        oauthLogin.loginId,
-        callbackOrCode,
-        oauthEmailHint,
-      );
-      await store.fetchAccounts();
-      setMessage({
-        text: t('claude.oauth.importSuccess', 'Claude OAuth 授权导入成功：{{name}}', {
-          name: account.email,
-        }),
-      });
-      closeAddModal();
-    } catch (error) {
-      setAddModalError(String(error).replace(/^Error:\s*/, ''));
-    } finally {
-      setOauthCompleting(false);
+      setCliLoginAction(null);
     }
   };
 
@@ -1960,11 +1853,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
       const displayName = maskAccountText(getClaudeAccountDisplayEmail(account));
       setMessage({
         text: isClaudeDesktopGatewayAccount(account)
-          ? t(
-            'claude.desktopGateway.switchSuccess',
-            '已应用 Claude Desktop 供应商配置：{{name}}。',
-            { name: displayName },
-          )
+          ? t('claude.desktopGateway.switchSuccess', { name: displayName })
           : t('messages.switched', {
             email: displayName,
           }),
@@ -2075,7 +1964,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
           ? {
               ...prev,
               executeMessage: null,
-              executeError: t('instances.messages.accountMissing', '账号不存在'),
+              executeError: t('instances.quota.accountMissing', '账号不存在'),
             }
           : prev,
       );
@@ -2510,26 +2399,6 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     return (
       <div className={variant === 'card' ? 'card-actions' : 'action-buttons'}>
         <button
-          className={buttonClass}
-          onClick={() => setTagAccountId(account.id)}
-          title={t('accounts.editTags', '编辑标签')}
-        >
-          <Tag size={14} />
-        </button>
-        {renderAccountNoteButton(
-          account,
-          `${buttonClass} ${account.account_note?.trim() ? 'active' : ''}`,
-        )}
-        {isDesktopGateway && (
-          <button
-            className={buttonClass}
-            onClick={() => openEditDesktopGatewayModal(account)}
-            title={t('common.edit', '编辑')}
-          >
-            <Pencil size={14} />
-          </button>
-        )}
-        <button
           className={`${buttonClass} ${!isCurrent ? 'success' : ''}`}
           onClick={() => void (isCliSubPlatform ? handleLaunchClaudeCli(account) : handleSwitch(account))}
           disabled={
@@ -2540,14 +2409,14 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
           title={
             isCliSubPlatform
               ? isDesktopRuntime
-                  ? t('claude.desktopOAuth.cliUnsupported', 'Claude 账号不能启动 Claude Code CLI')
-                  : t('claude.cli.quickLaunch', 'CLI 启动')
+                  ? t('claude.desktopOAuth.cliUnsupported')
+                  : t('common.cliQuickLaunch', 'CLI 启动')
               : isApiKey
                 ? t('claude.apiKey.switchDisabled', 'API Key 账号不能写入本地登录态')
                 : isDesktopGateway
-                  ? t('claude.desktopGateway.switchHint', '应用供应商配置并启动 Claude Desktop')
+                  ? t('claude.desktopGateway.switchHint')
                   : isClaudeCodeOAuth
-                    ? t('claude.oauth.switchHint', '切换到本机 Claude Code')
+                    ? t('claude.oauth.switchHint')
                     : isDesktopRuntime
                       ? t('claude.desktopOAuth.switchHint', '切换到官方 Claude')
                       : t('common.shared.switchAccount', '切换账号')
@@ -2568,6 +2437,26 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
             className={refreshing === account.id || isApiKeyUsageLoading ? 'loading-spinner' : ''}
           />
         </button>
+        <button
+          className={buttonClass}
+          onClick={() => setTagAccountId(account.id)}
+          title={t('accounts.editTags', '编辑标签')}
+        >
+          <Tag size={14} />
+        </button>
+        {renderAccountNoteButton(
+          account,
+          `${buttonClass} ${account.account_note?.trim() ? 'active' : ''}`,
+        )}
+        {isDesktopGateway && (
+          <button
+            className={buttonClass}
+            onClick={() => loadDesktopGatewayEditor(account)}
+            title={t('common.edit', '编辑')}
+          >
+            <Pencil size={14} />
+          </button>
+        )}
         {canExportJson && (
           <button
             className={buttonClass}
@@ -2628,7 +2517,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     return (
       <div className="account-sub-line claude-api-key-line">
         <span className="codex-login-subline" title={apiKey ? masked : '-'}>
-          {t('claude.apiKey.label', 'API Key')}: {masked}
+          {t('claude.apiKey.keyLabel', 'API Key')}: {masked}
         </span>
         {apiKey && (
           <button
@@ -2800,15 +2689,14 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
     desktopStarting ||
     desktopCompleting ||
     cliImportingLocal ||
-    oauthStarting ||
-    oauthCompleting;
+    cliLoginAction !== null;
 
   return (
     <div className="ghcp-accounts-page codex-accounts-page claude-accounts-page">
       <div className="page-top-strip">
         <div className="page-top-strip-left">
           <span className="page-top-strip-label">
-            {t('settings.general.account', 'Accounts')}
+            {t('settings.general.accountManagement', 'Account')}
           </span>
           <ManualHelpIconButton className="platform-header-help" />
         </div>
@@ -2896,7 +2784,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
             </div>
           )}
 
-          <div className="toolbar">
+          <AccountOverviewToolbar>
             <div className="toolbar-left">
               <div className="search-box">
                 <Search size={16} className="search-icon" />
@@ -2939,30 +2827,68 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
               >
                 <RefreshCw size={14} className={refreshingAll ? 'loading-spinner' : ''} />
               </button>
-              <button
-                className="btn btn-secondary icon-only"
-                onClick={togglePrivacyMode}
-                title={privacyModeEnabled ? t('privacy.showSensitive', '显示邮箱') : t('privacy.hideSensitive', '隐藏邮箱')}
-              >
-                {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
-              </button>
-              {(selectedVisibleIds.length > 0 ? selectedExportableIds.length > 0 : filteredExportableIds.length > 0) && (
+              <ResponsiveDisclosure>
                 <button
-                  className="btn btn-secondary export-btn icon-only"
-                  onClick={() => void handleExport(selectedVisibleIds.length > 0 ? selectedExportableIds : filteredExportableIds)}
-                  disabled={exportModal.preparing}
-                  title={
-                    selectedVisibleIds.length > 0
-                      ? `${t('common.shared.export.title', '导出')} (${selectedExportableIds.length})`
-                      : t('common.shared.export.title', '导出')
-                  }
+                  className="btn btn-secondary icon-only"
+                  onClick={togglePrivacyMode}
+                  title={privacyModeEnabled ? t('privacy.showSensitive', '显示邮箱') : t('privacy.hideSensitive', '隐藏邮箱')}
                 >
-                  <Upload size={14} />
+                  {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
                 </button>
-              )}
-              {isDesktopSubPlatform && <QuickSettingsPopover type="claude" />}
+                {(selectedVisibleIds.length > 0 ? selectedExportableIds.length > 0 : filteredExportableIds.length > 0) && (
+                  <button
+                    className="btn btn-secondary export-btn icon-only"
+                    onClick={() => void handleExport(selectedVisibleIds.length > 0 ? selectedExportableIds : filteredExportableIds)}
+                    disabled={exportModal.preparing}
+                    title={
+                      selectedVisibleIds.length > 0
+                        ? `${t('common.shared.export.title', '导出')} (${selectedExportableIds.length})`
+                        : t('common.shared.export.title', '导出')
+                    }
+                  >
+                    <Upload size={14} />
+                  </button>
+                )}
+                {isDesktopSubPlatform && <QuickSettingsPopover type="claude" />}
+                {!isDesktopSubPlatform && <LaunchPathSettingsButton app="claude_cli" iconOnly />}
+              </ResponsiveDisclosure>
             </div>
-          </div>
+          </AccountOverviewToolbar>
+
+          {(subPlatformAccountsCount > 0 || grouping.groups.length > 0) && (
+            <AccountSelectionToolbar
+              selectedCount={selectedVisibleIds.length}
+              allSelected={isAllFilteredSelected}
+              disabled={filteredIds.length === 0}
+              onToggleSelectAll={toggleSelectAllFiltered}
+              onClearSelection={clearSelection}
+              grouping={grouping}
+              accounts={currentSubPlatformAccounts}
+              selectedIds={selectedVisibleIds}
+              actions={(
+                <>
+                  {selectedExportableIds.length > 0 && (
+                    <button
+                      className="btn btn-secondary icon-only"
+                      onClick={() => void handleExport(selectedExportableIds)}
+                      disabled={exportModal.preparing}
+                      title={`${t('common.shared.export.title', '导出')} (${selectedExportableIds.length})`}
+                    >
+                      <Upload size={14} />
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-danger icon-only"
+                    onClick={openBatchDeleteConfirm}
+                    disabled={selectedDeletableIds.length === 0}
+                    title={`${t('common.delete', '删除')} (${selectedDeletableIds.length})`}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </>
+              )}
+            />
+          )}
 
           {store.loading && store.accounts.length === 0 ? (
             <div className="loading-container">
@@ -2991,57 +2917,6 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
             </div>
           ) : (
             <>
-              <div className="codex-overview-selection-bar">
-                <div className="codex-overview-selection-left">
-                  <label className="codex-overview-select-all">
-                    <input
-                      type="checkbox"
-                      checked={isAllFilteredSelected}
-                      onChange={toggleSelectAllFiltered}
-                    />
-                    <span>{t('common.selectAll', '全选')}</span>
-                  </label>
-                  {selectedVisibleIds.length > 0 && (
-                    <>
-                      <span className="codex-overview-selected-count">
-                        {t('claude.selection.selected', '已选 {{count}}', {
-                          count: selectedVisibleIds.length,
-                        })}
-                      </span>
-                      <button
-                        type="button"
-                        className="codex-overview-clear-selection-btn"
-                        onClick={clearSelection}
-                      >
-                        {t('messages.clearSelection', '取消选择')}
-                      </button>
-                    </>
-                  )}
-                </div>
-                {selectedVisibleIds.length > 0 && (
-                  <div className="codex-overview-selection-actions">
-                    {selectedExportableIds.length > 0 && (
-                      <button
-                        className="btn btn-secondary icon-only"
-                        onClick={() => void handleExport(selectedExportableIds)}
-                        disabled={exportModal.preparing}
-                        title={`${t('common.shared.export.title', '导出')} (${selectedExportableIds.length})`}
-                      >
-                        <Upload size={14} />
-                      </button>
-                    )}
-                    <button
-                      className="btn btn-danger icon-only"
-                      onClick={openBatchDeleteConfirm}
-                      disabled={selectedDeletableIds.length === 0}
-                      title={`${t('common.delete', '删除')} (${selectedDeletableIds.length})`}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                )}
-              </div>
-
               {viewMode === 'grid' ? (
                 <div className="codex-accounts-grid">
                   {filteredAccounts.map((account) => {
@@ -3061,7 +2936,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                     const cardTitle = isDesktopGateway
                       ? gatewayProviderTitle
                       : isProviderAccount
-                      ? apiProviderLabel || displayEmail || t('claude.apiKey.label', 'API Key')
+                      ? apiProviderLabel || displayEmail || t('claude.apiKey.keyLabel', 'API Key')
                       : displayEmail;
                     const apiBaseUrlText = account.api_base_url?.trim()
                       || t('claude.apiKey.officialEndpoint', '官方默认');
@@ -3102,11 +2977,10 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                                 {apiBaseUrlLine}
                               </span>
                             </div>
-                            {account.account_note?.trim() && (
-                              <div className="account-sub-line">
-                                {renderAccountNoteButton(account)}
-                              </div>
-                            )}
+                            <div className="account-sub-line provider-account-proxy-row">
+                              {account.account_note?.trim() && renderAccountNoteButton(account)}
+                              <ProviderAccountProxyButton platform="claude_manager" accountId={account.id} />
+                            </div>
                           </>
                         ) : (
                           <>
@@ -3117,6 +2991,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                                 </span>
                               )}
                               {renderAccountNoteButton(account)}
+                              <ProviderAccountProxyButton platform="claude_manager" accountId={account.id} />
                             </div>
                             {account.account_uuid && (
                               <div className="account-sub-line">
@@ -3143,7 +3018,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                           renderQuotaSummary(account, 'card')
                         )}
                         <div className="codex-card-bottom">
-                          <span className="card-date">{formatDate(account.created_at)}</span>
+                          <AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} createdAt={account.created_at} formatDate={formatDate} />
                           <div className="card-footer">
                             {renderAccountActions(account, 'card')}
                           </div>
@@ -3165,9 +3040,9 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                           />
                         </th>
                         <th style={{ width: 260 }}>{t('common.shared.columns.account', '账号')}</th>
-                        <th style={{ width: 140 }}>{t('accounts.columns.plan', '套餐')}</th>
+                        <th style={{ width: 140 }}>{t('common.shared.columns.plan', '套餐')}</th>
                         <th>{t('claude.quota.title', '额度')}</th>
-                        <th style={{ width: 180 }}>{t('accounts.columns.createdAt', '创建时间')}</th>
+                        <th style={{ width: 180 }}>{t('common.shared.columns.createdAt', '创建时间')}</th>
                         <th className="sticky-action-header table-action-header">{t('common.shared.columns.actions', '操作')}</th>
                       </tr>
                     </thead>
@@ -3237,7 +3112,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                             </td>
                             <td>{isProviderAccount ? null : renderPlanControl(account)}</td>
                             <td>{isProviderAccount ? renderApiKeyStatsPanel(account) : renderQuotaSummary(account, 'table')}</td>
-                            <td>{formatDate(account.created_at)}</td>
+                            <td><AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} createdAt={account.created_at} formatDate={formatDate} /></td>
                             <td className="sticky-action-cell table-action-cell">
                               {renderAccountActions(account, 'table')}
                             </td>
@@ -3255,7 +3130,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
 
       {showAddModal && (
         <div className="modal-overlay">
-          <div className="modal ghcp-add-modal claude-add-modal" onClick={(event) => event.stopPropagation()}>
+          <div className="modal ghcp-add-modal platform-account-add-modal claude-add-modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
               <h2>
                 {t(
@@ -3303,7 +3178,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                     type="button"
                   >
                     <Globe size={14} />
-                    <span className="modal-tab-label">{t('claude.addTabs.oauth', 'OAuth')}</span>
+                    <span className="modal-tab-label">{t('claude.officialCliLogin.tab')}</span>
                   </button>
                   <button
                     className={`modal-tab ${addTab === 'apikey' ? 'active' : ''}`}
@@ -3368,6 +3243,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                       '首次使用时会下载并校验 Electron 登录组件到本地应用数据目录；安装包不内置，之后复用本地缓存。',
                     )}
                   </p>
+                  <ClaudeDesktopRuntimeManager disabled={addModalBusy || Boolean(desktopLogin)} onError={setAddModalError} onSuccess={(text) => setMessage({ text })} />
                   {desktopStarting && desktopLoginProgress && (
                     <div className="claude-desktop-login-progress" role="status" aria-live="polite">
                       <div className="claude-desktop-login-progress__head">
@@ -3419,97 +3295,30 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
               )}
               {addTab === 'oauth' && (
                 <div className="add-section">
-                  <div className="add-method-card">
-                    <div className="method-icon">
-                      <Globe size={20} />
-                    </div>
-                    <div>
-                      <h3>{t('claude.oauth.title', 'Claude OAuth 授权')}</h3>
-                      <p>
-                        {t(
-                          'claude.oauth.desc',
-                          '打开 Claude 官方 OAuth 授权页，完成后粘贴回调链接或 code 导入账号。',
-                        )}
-                      </p>
-                    </div>
-                  </div>
-                  <p className="oauth-hint">
-                    {t(
-                      'claude.oauth.proRequiredHint',
-                      'Claude 官方 OAuth 通常用于 Claude Code 授权；如果页面停在升级或无权限页面，可改用 Claude 登录。',
-                    )}
-                  </p>
-                  <div className="oauth-url-section">
-                    <p className="section-desc">
-                      {t(
-                        'claude.oauth.openInstruction',
-                        '点击下方按钮，在浏览器中完成 Claude OAuth 授权。',
-                      )}
+                  <p className="section-desc">{t('claude.officialCliLogin.description')}</p>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-full"
+                    disabled={addModalBusy}
+                    onClick={() => void handleOfficialCliLogin('open')}
+                  >
+                    <Globe size={14} />
+                    {t('claude.officialCliLogin.open')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-full"
+                    disabled={addModalBusy}
+                    onClick={() => void handleOfficialCliLogin('status')}
+                  >
+                    {cliLoginAction === 'status' && <RefreshCw size={14} className="loading-spinner" />}
+                    {t('claude.officialCliLogin.check')}
+                  </button>
+                  {cliLoginStatus !== null && (
+                    <p className="section-desc" role="status">
+                      {t(cliLoginStatus ? 'claude.officialCliLogin.signedIn' : 'claude.officialCliLogin.signedOut')}
                     </p>
-                    <label className="oauth-url-label">
-                      {t('claude.oauth.authUrl', '授权链接')}
-                    </label>
-                    <div className="oauth-url-box">
-                      <input
-                        value={
-                          oauthLogin?.verificationUri
-                            ?? (oauthStarting ? t('claude.oauth.preparing', '正在生成授权链接...') : '')
-                        }
-                        readOnly
-                        aria-label={t('claude.oauth.authUrl', '授权链接')}
-                      />
-                      <button
-                        type="button"
-                        className="oauth-copy-button"
-                        onClick={() => void handleCopyOAuthUrl()}
-                        disabled={!oauthLogin?.verificationUri}
-                      >
-                        {oauthCopied ? <Check size={14} /> : <Copy size={14} />}
-                        {oauthCopied ? t('common.success', '成功') : t('common.copy', '复制')}
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-full"
-                      onClick={() => void handleOpenOAuthUrl()}
-                      disabled={addModalBusy || !oauthLogin?.verificationUri}
-                    >
-                      {oauthStarting ? <RefreshCw size={14} className="loading-spinner" /> : <Globe size={14} />}
-                      {oauthStarting ? t('common.loading', '加载中...') : t('claude.oauth.openInBrowser', '在浏览器中打开')}
-                    </button>
-                    <p className="section-desc">
-                      {t(
-                        'claude.oauth.waiting',
-                        '完成授权后，将最终页面地址或页面显示的 code 粘贴到下方。',
-                      )}
-                    </p>
-                    <div className="oauth-url-box oauth-manual-input">
-                      <input
-                        value={oauthCallbackInput}
-                        onChange={(event) => {
-                          setOauthCallbackInput(event.target.value);
-                          setAddModalError(null);
-                        }}
-                        placeholder={t('claude.oauth.callbackPlaceholder', '粘贴回调链接或授权 code')}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => void handleCompleteOAuth()}
-                        disabled={addModalBusy || !oauthLogin}
-                      >
-                        {oauthCompleting ? <RefreshCw size={14} className="loading-spinner" /> : <Download size={14} />}
-                        {oauthCompleting ? t('common.loading', '加载中...') : t('claude.oauth.complete', '完成导入')}
-                      </button>
-                    </div>
-                    <div className="oauth-url-box oauth-manual-input">
-                      <input
-                        value={oauthEmailHint}
-                        onChange={(event) => setOauthEmailHint(event.target.value)}
-                        placeholder={t('claude.oauth.emailPlaceholder', '邮箱（无法自动识别时填写）')}
-                      />
-                    </div>
-                  </div>
+                  )}
                 </div>
               )}
               {(addTab === 'apikey' || addTab === 'desktopGateway') && (
@@ -3821,14 +3630,16 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                                   const showCustomDesktopInput =
                                     desktopDropdownValue === CLAUDE_DESKTOP_GATEWAY_CUSTOM_DESKTOP_MODEL;
                                   return (
-                                    <div className="claude-gateway-mapping-row" key={`${index}-${mapping.upstreamModel}-${mapping.desktopModel}`}>
+                                    <div className="claude-gateway-mapping-row" key={getDesktopGatewayMappingRowKey(mapping)}>
                                       <input
                                         className="form-input"
                                         value={mapping.upstreamModel}
                                         onChange={(event) => {
-                                          const next = [...desktopGatewayModelMappings];
-                                          next[index] = { ...mapping, upstreamModel: event.target.value };
-                                          setDesktopGatewayModelMappings(next);
+                                          const value = event.target.value;
+                                          updateDesktopGatewayModelMapping(index, (current) => ({
+                                            ...current,
+                                            upstreamModel: value,
+                                          }));
                                           setDesktopGatewayModelsError(null);
                                           setAddModalError(null);
                                         }}
@@ -3840,17 +3651,15 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                                           value={desktopDropdownValue}
                                           options={desktopModelOptions}
                                           onChange={(value) => {
-                                            const next = [...desktopGatewayModelMappings];
-                                            next[index] = {
-                                              ...mapping,
+                                            updateDesktopGatewayModelMapping(index, (current) => ({
+                                              ...current,
                                               desktopModel:
                                                 value === CLAUDE_DESKTOP_GATEWAY_CUSTOM_DESKTOP_MODEL
                                                   ? desktopModelInOptions
                                                     ? ''
-                                                    : mapping.desktopModel
+                                                    : current.desktopModel
                                                   : value,
-                                            };
-                                            setDesktopGatewayModelMappings(next);
+                                            }));
                                             setDesktopGatewayModelsError(null);
                                             setAddModalError(null);
                                           }}
@@ -3863,9 +3672,11 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                                             className="form-input"
                                             value={mapping.desktopModel}
                                             onChange={(event) => {
-                                              const next = [...desktopGatewayModelMappings];
-                                              next[index] = { ...mapping, desktopModel: event.target.value };
-                                              setDesktopGatewayModelMappings(next);
+                                              const value = event.target.value;
+                                              updateDesktopGatewayModelMapping(index, (current) => ({
+                                                ...current,
+                                                desktopModel: value,
+                                              }));
                                               setDesktopGatewayModelsError(null);
                                               setAddModalError(null);
                                             }}
@@ -3882,9 +3693,11 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                                           type="checkbox"
                                           checked={mapping.supports1m === true}
                                           onChange={(event) => {
-                                            const next = [...desktopGatewayModelMappings];
-                                            next[index] = { ...mapping, supports1m: event.target.checked };
-                                            setDesktopGatewayModelMappings(next);
+                                            const checked = event.target.checked;
+                                            updateDesktopGatewayModelMapping(index, (current) => ({
+                                              ...current,
+                                              supports1m: checked,
+                                            }));
                                             setDesktopGatewayModelsError(null);
                                             setAddModalError(null);
                                           }}
@@ -4058,7 +3871,7 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
                   disabled={addModalBusy}
                 >
                   <FileJson size={14} />
-                  {t('common.shared.import.file', '选择文件')}
+                  {t('common.shared.import.file')}
                 </button>
                 <button
                   className="btn btn-primary"
@@ -4109,11 +3922,15 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
               <div className="add-status success">
                 <Check size={16} />
                 <span>
-                  {t('accounts.switched', '已切换至 {{email}}', {
-                    email: maskAccountText(cliLaunchModal.accountEmail),
-                  })}
+                  {maskAccountText(cliLaunchModal.accountEmail)}
                 </span>
               </div>
+              <ClaudeCliUserConfigAction
+                key={cliLaunchModal.accountId}
+                accountId={cliLaunchModal.accountId}
+                disabled={cliLaunchModal.preparing || cliLaunchModal.executing}
+                onApplied={() => { void refreshCurrentAccountId('cli'); }}
+              />
               <div className="form-group">
                 <label>{t('instances.columns.instance', '实例')}</label>
                 <input
@@ -4291,6 +4108,8 @@ export function ClaudeAccountsPage({ subPlatform = 'desktop' }: ClaudeAccountsPa
         </div>
       )}
 
+      {gatewayRead.status !== 'ready' && <AccountFormReadDialog title={t('claude.desktopGateway.label')}
+        status={gatewayRead.status} error={gatewayReadError} onRetry={gatewayRead.retry} onClose={gatewayRead.reset} />}
       <TagEditModal
         isOpen={Boolean(tagAccount)}
         initialTags={tagAccount?.tags || []}

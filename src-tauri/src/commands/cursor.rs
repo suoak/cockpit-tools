@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 
@@ -5,8 +7,10 @@ use crate::models::cursor::CursorAccount;
 use crate::modules::{cursor_account, cursor_oauth, logger};
 
 #[tauri::command]
-pub fn list_cursor_accounts() -> Result<Vec<CursorAccount>, String> {
-    cursor_account::list_accounts_checked()
+pub async fn list_cursor_accounts() -> Result<Vec<CursorAccount>, String> {
+    tauri::async_runtime::spawn_blocking(cursor_account::list_accounts_checked)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -84,7 +88,38 @@ pub async fn refresh_all_cursor_tokens(app: AppHandle) -> Result<i32, String> {
 
     let results = cursor_account::refresh_all_tokens().await?;
     let success_count = results.iter().filter(|(_, r)| r.is_ok()).count();
+    finish_cursor_batch_refresh(&app, success_count, started_at);
+    Ok(success_count as i32)
+}
 
+#[tauri::command]
+pub async fn retry_cursor_failed_quotas(app: AppHandle, account_ids: Vec<String>) -> Vec<String> {
+    let started_at = Instant::now();
+    let mut seen = HashSet::new();
+    let ids = account_ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    let results = cursor_account::refresh_tokens_for_ids(ids).await;
+    let total = results.len();
+    let failed_ids = failed_cursor_quota_refresh_ids(results);
+    finish_cursor_batch_refresh(&app, total - failed_ids.len(), started_at);
+    failed_ids
+}
+
+fn failed_cursor_quota_refresh_ids(
+    results: Vec<(String, Result<CursorAccount, String>)>,
+) -> Vec<String> {
+    results
+        .into_iter()
+        .filter_map(|(id, result)| match result {
+            Ok(account) if account.quota_query_last_error.is_none() => None,
+            _ => Some(id),
+        })
+        .collect()
+}
+
+fn finish_cursor_batch_refresh(app: &AppHandle, success_count: usize, started_at: Instant) {
     if success_count > 0 {
         if let Err(e) = cursor_account::run_quota_alert_if_needed() {
             logger::log_warn(&format!(
@@ -94,13 +129,12 @@ pub async fn refresh_all_cursor_tokens(app: AppHandle) -> Result<i32, String> {
         }
     }
 
-    let _ = crate::modules::tray::update_tray_menu(&app);
+    let _ = crate::modules::tray::update_tray_menu(app);
     logger::log_info(&format!(
         "[Cursor Command] 批量刷新完成: success={}, elapsed={}ms",
         success_count,
         started_at.elapsed().as_millis()
     ));
-    Ok(success_count as i32)
 }
 
 #[tauri::command]
@@ -108,6 +142,7 @@ pub fn add_cursor_account_with_token(
     app: AppHandle,
     access_token: String,
 ) -> Result<CursorAccount, String> {
+    let access_token = cursor_account::normalize_pasted_access_token(&access_token)?;
     let email = "unknown".to_string();
     let payload = crate::models::cursor::CursorImportPayload {
         email,
@@ -157,21 +192,40 @@ pub async fn cursor_oauth_login_complete(
         login_id
     ));
     let payload = cursor_oauth::complete_login(&login_id).await?;
-    let mut account = cursor_account::upsert_account(payload)?;
-
-    match cursor_account::refresh_account_async(&account.id).await {
-        Ok(refreshed) => account = refreshed,
-        Err(e) => {
-            logger::log_warn(&format!("[Cursor OAuth] 登录后自动刷新配额失败: {}", e));
-        }
-    }
+    let account = cursor_account::upsert_account(payload)?;
 
     let _ = crate::modules::tray::update_tray_menu(&app);
+    schedule_cursor_oauth_refresh(app, account.id.clone());
     logger::log_info(&format!(
         "[Cursor Command] OAuth 登录完成: account_id={}, email={}",
         account.id, account.email
     ));
     Ok(account)
+}
+
+fn schedule_cursor_oauth_refresh(app: AppHandle, account_id: String) {
+    static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+    let started = ACTIVE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(account_id.clone());
+    if !started {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = cursor_account::refresh_account_async(&account_id).await {
+            logger::log_warn(&format!("[Cursor OAuth] 登录后自动刷新配额失败: {error}"));
+        }
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&account_id);
+        let _ = crate::modules::tray::update_tray_menu(&app);
+        let _ = app.emit(
+            "accounts:changed",
+            serde_json::json!({"platformId":"cursor", "accountId":account_id, "reason":"oauth-refresh"}),
+        );
+    });
 }
 
 #[tauri::command]
@@ -194,17 +248,22 @@ pub async fn inject_cursor_account(app: AppHandle, account_id: String) -> Result
     let account = cursor_account::load_account(&account_id)
         .ok_or_else(|| format!("Cursor account not found: {}", account_id))?;
 
-    cursor_account::inject_to_cursor(&account_id)?;
-    crate::modules::provider_current_state::set_current_account_id(
-        "cursor",
-        Some(account_id.as_str()),
-    )?;
+
+    let db_path = cursor_account::get_default_cursor_state_db_path()?;
+    let written_before_start = db_path.is_file();
+    if written_before_start {
+        cursor_account::inject_to_cursor(&account_id)?;
+        crate::modules::provider_current_state::set_current_account_id("cursor", Some(&account_id))?;
+    }
 
     if let Err(err) = crate::modules::cursor_instance::update_default_settings(
         Some(Some(account_id.clone())),
         None,
         Some(false),
     ) {
+        if !written_before_start {
+            return Err(err);
+        }
         logger::log_warn(&format!("更新 Cursor 默认实例绑定账号失败: {}", err));
     }
 
@@ -212,15 +271,20 @@ pub async fn inject_cursor_account(app: AppHandle, account_id: String) -> Result
         match crate::commands::cursor_instance::cursor_start_instance("__default__".to_string())
             .await
         {
-            Ok(_) => None,
+            Ok(_) => {
+                if !written_before_start {
+                    crate::modules::provider_current_state::set_current_account_id("cursor", Some(&account_id))?;
+                }
+                None
+            },
             Err(err) => {
-                if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 Cursor 失败") {
+                if written_before_start && (err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 Cursor 失败")) {
                     logger::log_warn(&format!("Cursor 默认实例启动失败: {}", err));
                     if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("APP_PATH_NOT_FOUND:")
                     {
                         let _ = app.emit(
                             "app:path_missing",
-                            serde_json::json!({ "app": "cursor", "retry": { "kind": "default" } }),
+                            serde_json::json!({ "app": "cursor", "retry": { "kind": "launchOnly" } }),
                         );
                     }
                     Some(err)

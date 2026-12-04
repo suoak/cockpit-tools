@@ -1,14 +1,19 @@
 use crate::models::codex::{CodexAccount, CodexQuota, CodexQuotaErrorInfo, CodexResetCredit};
+#[path = "codex_reset_credit_history.rs"]
+pub mod reset_history;
+#[path = "codex_reset_credit_policy.rs"]
+pub(crate) mod reset_credit_policy;
 use crate::modules::{codex_account, codex_agent_identity, logger};
-use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, REFERER, USER_AGENT,
-};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, REFERER, USER_AGENT};
 use reqwest::{Method, StatusCode};
+use reset_credit_policy::ResetCreditConsumeError;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::Arc;
 
 // 使用 wham/usage 端点（Quotio 使用的）
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const PROFILE_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
 const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const RESET_CREDITS_CONSUME_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
@@ -20,10 +25,10 @@ const LEGACY_NEW_API_PROVIDER_ID: &str = "new_api";
 const COCKPIT_API_PLAN_TYPE: &str = "Cockpit Api";
 const LEGACY_NEW_API_EXCLUSIVE_PLAN_TYPE: &str = "NEW_API_EXCLUSIVE";
 const COCKPIT_API_BASE_URL: &str = "https://chongcodex.cn/v1";
+const CODEX_DESKTOP_ORIGINATOR: &str = "Codex Desktop";
 const CHATGPT_WEB_REFERER: &str = "https://chatgpt.com/";
 const CHATGPT_WEB_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 const RESET_CREDITS_MOCK_JSON_ENV: &str = "CODEX_RESET_CREDITS_MOCK_JSON";
-const SUBSCRIPTION_RETRY_INTERVAL_SECONDS: i64 = 30 * 60;
 const HTTP_ERROR_BODY_DISPLAY_MAX_CHARS: usize = 4000;
 
 fn get_header_value(headers: &HeaderMap, name: &str) -> String {
@@ -111,19 +116,72 @@ fn extract_error_code_from_message(message: &str) -> Option<String> {
     }
 }
 
-fn write_quota_error(account: &mut CodexAccount, message: String) {
+/// Only recognize errors emitted by local proxy preparation. Do not inspect
+/// upstream HTTP bodies or quota_error.code: an upstream can return the same code.
+pub(crate) fn is_local_proxy_error(message: &str) -> bool {
+    let message = message.trim();
+    let message = message
+        .strip_prefix("Token 已过期，刷新 Token 失败: ")
+        .unwrap_or(message);
+    let message = message
+        .strip_prefix("Token 已过期且刷新失败: ")
+        .unwrap_or(message);
+    super::codex_proxy_engine_preflight::is_prerequisite_error(message)
+        || matches!(
+            message,
+            "PROXY_RUNTIME_LIMIT"
+                | "PROXY_RUNTIME_BUSY"
+                | "PROXY_RUNTIME_READ_TIMEOUT"
+                | "PROXY_RUNTIME_CAPACITY"
+                | "PROXY_RUNTIME_FAILED"
+                | "PROXY_RUNTIME_NOT_READY"
+                | "PROXY_ENGINE_STOPPED"
+                | "PROXY_ENGINE_STOP_FAILED"
+                | "PROXY_STATUS_FAILED"
+                | "PROXY_CLIENT_FAILED"
+                | "PROXY_INVALID_URL"
+                | "PROXY_UNSUPPORTED_PROTOCOL"
+                | "PROXY_ENGINE_CONFIG_INVALID"
+                | "PROXY_RESOURCE_INVALID"
+                | "PROXY_UNSUPPORTED_OPTION"
+                | "PROXY_RESOURCE_SELECTION_REQUIRED"
+                | "PROXY_BINDING_CHANGED"
+                | "PROXY_ACCOUNT_UNSUPPORTED"
+                | "UNIFIED_PROXY_LOADING"
+                | "UNIFIED_PROXY_TIMEOUT"
+                | "UNIFIED_PROXY_STORAGE"
+                | "UNIFIED_PROXY_INVALID"
+        )
+}
+
+/// Returns whether persistence is needed. Local infrastructure failures leave
+/// both cached quota and any genuine upstream error untouched.
+pub(crate) fn write_quota_error(account: &mut CodexAccount, message: String) -> bool {
+    if is_local_proxy_error(&message) {
+        if account
+            .quota_error
+            .as_ref()
+            .is_some_and(|previous| is_local_proxy_error(&previous.message))
+        {
+            account.quota_error = None;
+            return true;
+        }
+        return false;
+    }
     account.quota_error = Some(CodexQuotaErrorInfo {
         code: extract_error_code_from_message(&message),
         message,
         timestamp: chrono::Utc::now().timestamp(),
     });
+    codex_account::observe_known_access_token_revocation(account);
+    true
 }
 
 /// 使用率窗口（5小时/周）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WindowInfo {
     #[serde(rename = "used_percent")]
-    used_percent: Option<i32>,
+    used_percent: Option<f64>,
     #[serde(rename = "limit_window_seconds")]
     limit_window_seconds: Option<i64>,
     #[serde(rename = "reset_after_seconds")]
@@ -165,19 +223,25 @@ struct UsageResponse {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CodexResetCreditsSnapshot {
-    available_count: Option<i64>,
-    credits: Vec<CodexResetCredit>,
-    next_expires_at: Option<i64>,
+    pub(crate) available_count: Option<i64>,
+    pub(crate) credits: Vec<CodexResetCredit>,
+    pub(crate) next_expires_at: Option<i64>,
+    // Never select using the lenient display parser: malformed timestamps and
+    // scalar IDs must not become spendable non-expiring cards.
+    #[serde(skip)]
+    pub(crate) selection: Result<Vec<reset_credit_policy::ResetCreditCandidate>, ()>,
 }
 
 fn normalize_remaining_percentage(window: &WindowInfo) -> Result<i32, String> {
     let used = window
         .used_percent
         .ok_or_else(|| "配额窗口缺少 used_percent".to_string())?;
-    if !(0..=100).contains(&used) {
+    if !used.is_finite() || !(0.0..=100.0).contains(&used) {
         return Err(format!("配额窗口 used_percent 超出范围: {}", used));
     }
-    Ok(100 - used)
+    // Keep a positive fractional allowance usable. Integer reserve thresholds
+    // retain their exact boundary under ceil; raw_data keeps full precision.
+    Ok((100.0 - used).ceil() as i32)
 }
 
 fn normalize_window_minutes(window: &WindowInfo) -> Option<i64> {
@@ -207,16 +271,6 @@ pub struct FetchQuotaResult {
     pub plan_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RefreshQuotaOptions {
-    pub force_subscription_refresh: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SubscriptionRefreshOptions {
-    force: bool,
-}
-
 #[derive(Debug, Clone)]
 struct SubscriptionStatusSnapshot {
     account_id: Option<String>,
@@ -224,10 +278,28 @@ struct SubscriptionStatusSnapshot {
     subscription_active_until: Option<String>,
 }
 
+impl SubscriptionStatusSnapshot {
+    fn is_free_without_active_subscription(&self) -> bool {
+        self.plan_type
+            .as_deref()
+            .is_some_and(|plan| plan.eq_ignore_ascii_case("free"))
+            && subscription_missing_or_expired(self.subscription_active_until.as_deref())
+    }
+}
+
+pub(super) fn has_confirmed_free_subscription(account: &CodexAccount) -> bool {
+    account.subscription_query_last_success_at.is_some()
+        && account.subscription_active_until.is_none()
+        && account
+            .plan_type
+            .as_deref()
+            .is_some_and(|plan| plan.eq_ignore_ascii_case("free"))
+}
+
 #[derive(Debug, Clone)]
-struct AccountCheckRecord {
-    key: Option<String>,
-    node: serde_json::Value,
+pub(crate) struct AccountCheckRecord {
+    pub(crate) key: Option<String>,
+    pub(crate) node: serde_json::Value,
 }
 
 fn now_timestamp() -> i64 {
@@ -378,6 +450,7 @@ fn parse_reset_credits_snapshot(payload: serde_json::Value) -> CodexResetCredits
         available_count,
         credits,
         next_expires_at,
+        selection: reset_credit_policy::parse_candidates(&payload),
     }
 }
 
@@ -423,7 +496,7 @@ fn normalize_optional_json_scalar(value: Option<&serde_json::Value>) -> Option<S
     }
 }
 
-fn parse_subscription_timestamp(raw: &str) -> Option<i64> {
+pub(crate) fn parse_subscription_timestamp(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -431,7 +504,7 @@ fn parse_subscription_timestamp(raw: &str) -> Option<i64> {
 
     if trimmed.chars().all(|ch| ch.is_ascii_digit()) {
         let mut timestamp = trimmed.parse::<i64>().ok()?;
-        if timestamp > 1_000_000_000_000 {
+        if timestamp >= 1_000_000_000_000 {
             timestamp /= 1000;
         }
         return Some(timestamp);
@@ -452,46 +525,6 @@ fn subscription_missing_or_expired(raw: Option<&str>) -> bool {
     timestamp <= now_timestamp()
 }
 
-fn mark_subscription_retry_pending(account: &mut CodexAccount, error: Option<String>) {
-    let now = now_timestamp();
-    account.subscription_query_last_attempt_at = Some(now);
-    account.subscription_query_next_retry_at = Some(now + SUBSCRIPTION_RETRY_INTERVAL_SECONDS);
-    account.subscription_query_last_error =
-        error.and_then(|message| normalize_optional_ref(Some(&message)));
-}
-
-fn clear_subscription_retry_pending(account: &mut CodexAccount) {
-    account.subscription_query_next_retry_at = None;
-    account.subscription_query_last_error = None;
-}
-
-fn normalize_subscription_retry_state(account: &mut CodexAccount) {
-    if !subscription_missing_or_expired(account.subscription_active_until.as_deref()) {
-        clear_subscription_retry_pending(account);
-    }
-}
-
-fn should_attempt_subscription_refresh(
-    account: &CodexAccount,
-    options: SubscriptionRefreshOptions,
-) -> bool {
-    if !subscription_missing_or_expired(account.subscription_active_until.as_deref())
-        && !options.force
-    {
-        return false;
-    }
-
-    if options.force {
-        return true;
-    }
-
-    let now = now_timestamp();
-    account
-        .subscription_query_next_retry_at
-        .map(|next_retry_at| next_retry_at <= now)
-        .unwrap_or(true)
-}
-
 fn extract_account_record_field(
     record: &serde_json::Map<String, serde_json::Value>,
     keys: &[&str],
@@ -504,7 +537,9 @@ fn extract_account_record_field(
     None
 }
 
-fn collect_subscription_account_records(payload: &serde_json::Value) -> Vec<AccountCheckRecord> {
+pub(crate) fn collect_subscription_account_records(
+    payload: &serde_json::Value,
+) -> Vec<AccountCheckRecord> {
     let mut records = Vec::new();
 
     if let Some(accounts_value) = payload.get("accounts") {
@@ -545,6 +580,52 @@ fn collect_subscription_account_records(payload: &serde_json::Value) -> Vec<Acco
     records
 }
 
+pub(crate) fn account_check_record_parts(
+    item: &AccountCheckRecord,
+) -> Option<(
+    &serde_json::Map<String, serde_json::Value>,
+    Option<&serde_json::Map<String, serde_json::Value>>,
+)> {
+    let record = item.node.as_object()?;
+    let account_record = record
+        .get("account")
+        .and_then(|value| value.as_object())
+        .unwrap_or(record);
+    let entitlement = record
+        .get("entitlement")
+        .and_then(|value| value.as_object());
+    Some((account_record, entitlement))
+}
+
+pub(crate) fn account_check_record_plan_type(item: &AccountCheckRecord) -> Option<String> {
+    let (account_record, entitlement) = account_check_record_parts(item)?;
+    entitlement
+        .and_then(|value| extract_account_record_field(value, &["subscription_plan"]))
+        .or_else(|| extract_account_record_field(account_record, &["plan_type", "planType"]))
+}
+
+pub(crate) fn account_check_record_is_default(item: &AccountCheckRecord) -> bool {
+    account_check_record_parts(item)
+        .and_then(|(account_record, _)| account_record.get("is_default"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+fn account_check_workspace_id(
+    item: &AccountCheckRecord,
+    expected_account_id: Option<&str>,
+) -> Option<String> {
+    let (record, _) = account_check_record_parts(item)?;
+    extract_account_record_field(record, &["account_id", "id", "chatgpt_account_id", "workspace_id"])
+        .or_else(|| {
+            // The map can be keyed by organization as well as workspace. Use
+            // its key as a workspace ID only when it matches the known ID.
+            expected_account_id
+                .filter(|expected| item.key.as_deref().map(str::trim) == Some(*expected))
+                .map(str::to_owned)
+        })
+}
+
 fn parse_account_check_snapshot(
     payload: &serde_json::Value,
     account: &CodexAccount,
@@ -554,67 +635,78 @@ fn parse_account_check_snapshot(
         return Err("accounts/check 返回里没有可用账号".to_string());
     }
 
+    let preferred_organization_id = normalize_optional_ref(account.organization_id.as_deref())
+        .or_else(|| {
+            codex_account::extract_chatgpt_organization_id_from_access_token(
+                &account.tokens.access_token,
+            )
+        });
     let preferred_account_id =
         normalize_optional_ref(account.account_id.as_deref()).or_else(|| {
             codex_account::extract_chatgpt_account_id_from_access_token(
                 &account.tokens.access_token,
             )
         });
-    let ordering_first_key = payload
-        .get("account_ordering")
-        .and_then(|value| value.as_array())
-        .and_then(|items| items.first())
-        .and_then(|value| value.as_str())
-        .and_then(|value| normalize_optional_ref(Some(value)));
 
+    let organization_matches = |item: &AccountCheckRecord| {
+        preferred_organization_id.as_deref().is_some_and(|preferred| {
+            normalize_optional_ref(item.key.as_deref()).as_deref() == Some(preferred)
+        })
+    };
     let selected = records
         .iter()
-        .find(|item| {
-            let Some(record) = item.node.as_object() else {
-                return false;
-            };
-            let account_record = record
-                .get("account")
-                .and_then(|value| value.as_object())
-                .unwrap_or(record);
-            let candidate_id = extract_account_record_field(
-                account_record,
-                &["account_id", "id", "chatgpt_account_id", "workspace_id"],
-            );
-            candidate_id == preferred_account_id
+        .find(|item| organization_matches(item))
+        .or_else(|| {
+            let preferred = preferred_account_id.as_deref()?;
+            records.iter().find(|item| {
+                account_check_workspace_id(item, Some(preferred)).as_deref() == Some(preferred)
+            })
+        })
+        .or_else(|| {
+            records
+                .iter()
+                .find(|item| account_check_record_is_default(item))
         })
         .or_else(|| {
             records.iter().find(|item| {
-                item.key
-                    .as_deref()
-                    .and_then(|value| normalize_optional_ref(Some(value)))
-                    == ordering_first_key
+                account_check_record_plan_type(item)
+                    .is_some_and(|plan_type| !plan_type.eq_ignore_ascii_case("free"))
             })
         })
-        .unwrap_or(&records[0]);
+        .or_else(|| records.first())
+        .ok_or_else(|| "accounts/check 返回里没有可用账号".to_string())?;
 
-    let record = selected
-        .node
-        .as_object()
+    let (account_record, entitlement) = account_check_record_parts(selected)
         .ok_or_else(|| "accounts/check 账号记录格式不正确".to_string())?;
-    let account_record = record
-        .get("account")
-        .and_then(|value| value.as_object())
-        .unwrap_or(record);
-    let entitlement = record
-        .get("entitlement")
-        .and_then(|value| value.as_object());
-
-    let account_id = extract_account_record_field(
-        account_record,
-        &["account_id", "id", "chatgpt_account_id", "workspace_id"],
-    );
-    let plan_type = entitlement
-        .and_then(|value| extract_account_record_field(value, &["subscription_plan"]))
-        .or_else(|| extract_account_record_field(account_record, &["plan_type", "planType"]));
+    let account_id = account_check_workspace_id(selected, preferred_account_id.as_deref());
+    if preferred_account_id.is_some()
+        && account_id != preferred_account_id
+        && !organization_matches(selected)
+    {
+        // The default record can belong to a different workspace. Use the
+        // existing account-specific subscription query for the known workspace.
+        return Ok(SubscriptionStatusSnapshot {
+            account_id: preferred_account_id,
+            plan_type: None,
+            subscription_active_until: None,
+        });
+    }
     let subscription_active_until = entitlement
-        .and_then(|value| extract_account_record_field(value, &["expires_at"]))
-        .or_else(|| extract_account_record_field(account_record, &["expires_at"]));
+        .and_then(|value| extract_subscription_expiry(value, &["expires_at"]))
+        .or_else(|| extract_subscription_expiry(account_record, &["expires_at"]));
+    let account_plan = extract_account_record_field(account_record, &["plan_type", "planType"]);
+    let entitlement_plan =
+        entitlement.and_then(|value| extract_account_record_field(value, &["subscription_plan"]));
+    let expired_entitlement = subscription_active_until.as_deref()
+        .and_then(parse_subscription_timestamp)
+        .is_some_and(|expiry| expiry <= now_timestamp());
+    let plan_type = if expired_entitlement
+        && account_plan.as_deref().is_some_and(|plan| plan.eq_ignore_ascii_case("free"))
+    {
+        account_plan
+    } else {
+        entitlement_plan.or(account_plan)
+    };
 
     Ok(SubscriptionStatusSnapshot {
         account_id,
@@ -623,22 +715,28 @@ fn parse_account_check_snapshot(
     })
 }
 
+fn extract_subscription_expiry(
+    record: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
+    keys.iter()
+        .filter_map(|key| normalize_optional_json_scalar(record.get(*key)))
+        .find(|value| parse_subscription_timestamp(value).is_some())
+}
+
 fn parse_subscription_snapshot(
     payload: &serde_json::Value,
     fallback_account_id: &str,
 ) -> SubscriptionStatusSnapshot {
+    let record = payload.as_object();
     SubscriptionStatusSnapshot {
         account_id: normalize_optional_ref(Some(fallback_account_id)),
-        plan_type: normalize_optional_json_scalar(
-            payload
-                .get("subscription_plan")
-                .or_else(|| payload.get("plan_type")),
-        ),
-        subscription_active_until: normalize_optional_json_scalar(
-            payload
-                .get("active_until")
-                .or_else(|| payload.get("expires_at")),
-        ),
+        plan_type: record.and_then(|record| {
+            extract_account_record_field(record, &["subscription_plan", "plan_type"])
+        }),
+        subscription_active_until: record.and_then(|record| {
+            extract_subscription_expiry(record, &["active_until", "expires_at"])
+        }),
     }
 }
 
@@ -681,7 +779,11 @@ fn build_subscription_headers(
 async fn fetch_subscription_account_check(
     account: &CodexAccount,
 ) -> Result<SubscriptionStatusSnapshot, String> {
-    let client = reqwest::Client::new();
+    let builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
+    let client = crate::modules::codex_proxy_runtime::client_builder(account, builder)
+        .await?
+        .build()
+        .map_err(|_| "PROXY_CLIENT_FAILED")?;
     let headers =
         build_subscription_headers(account, "/backend-api/accounts/check/v4-2023-04-27", None)?;
     let timezone_offset_min = current_chatgpt_timezone_offset_min();
@@ -731,7 +833,11 @@ async fn fetch_subscriptions_snapshot(
     account: &CodexAccount,
     account_id: &str,
 ) -> Result<SubscriptionStatusSnapshot, String> {
-    let client = reqwest::Client::new();
+    let builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
+    let client = crate::modules::codex_proxy_runtime::client_builder(account, builder)
+        .await?
+        .build()
+        .map_err(|_| "PROXY_CLIENT_FAILED")?;
     let headers = build_subscription_headers(account, "/backend-api/subscriptions", None)?;
 
     let response = client
@@ -778,14 +884,28 @@ async fn fetch_subscriptions_snapshot(
 async fn fetch_subscription_status_snapshot(
     account: &CodexAccount,
 ) -> Result<SubscriptionStatusSnapshot, String> {
-    let mut snapshot = fetch_subscription_account_check(account).await?;
+    let snapshot = fetch_subscription_account_check(account).await?;
+    resolve_subscription_status_snapshot(account, snapshot, async |account_id| {
+        fetch_subscriptions_snapshot(account, account_id).await
+    })
+    .await
+}
 
-    let should_query_subscriptions =
-        subscription_missing_or_expired(snapshot.subscription_active_until.as_deref());
-    if !should_query_subscriptions {
+async fn resolve_subscription_status_snapshot(
+    account: &CodexAccount,
+    mut snapshot: SubscriptionStatusSnapshot,
+    fetch_subscriptions: impl AsyncFnOnce(&str) -> Result<SubscriptionStatusSnapshot, String>,
+) -> Result<SubscriptionStatusSnapshot, String> {
+    // The account check can confirm a downgrade to Free while the paid
+    // subscriptions endpoint no longer accepts the same access token.
+    if snapshot.is_free_without_active_subscription() {
         return Ok(snapshot);
     }
 
+    // A future entitlement date can differ from the end of the paid
+    // subscription. Prefer the workspace's subscription record when available.
+    let has_active_entitlement =
+        !subscription_missing_or_expired(snapshot.subscription_active_until.as_deref());
     let account_id = snapshot
         .account_id
         .clone()
@@ -794,63 +914,72 @@ async fn fetch_subscription_status_snapshot(
             codex_account::extract_chatgpt_account_id_from_access_token(
                 &account.tokens.access_token,
             )
-        })
-        .ok_or_else(|| "未获取到 account_id，无法请求 subscriptions".to_string())?;
+        });
+    let Some(account_id) = account_id else {
+        return if has_active_entitlement {
+            Ok(snapshot)
+        } else {
+            Err("未获取到 account_id，无法请求 subscriptions".to_string())
+        };
+    };
 
-    let subscriptions = fetch_subscriptions_snapshot(account, &account_id).await?;
+    let subscriptions = match fetch_subscriptions(&account_id).await {
+        Ok(subscriptions) => subscriptions,
+        Err(_) if has_active_entitlement => {
+            logger::log_warn("Codex 订阅明细查询失败，使用本次账号检查的有效期");
+            return Ok(snapshot);
+        }
+        Err(error) => return Err(error),
+    };
     snapshot.account_id = Some(account_id);
-    if subscriptions.plan_type.is_some() {
-        snapshot.plan_type = subscriptions.plan_type;
+    if !has_active_entitlement {
+        snapshot.plan_type = subscriptions.plan_type.or(snapshot.plan_type);
     }
-    if subscriptions.subscription_active_until.is_some() {
-        snapshot.subscription_active_until = subscriptions.subscription_active_until;
-    }
+    snapshot.subscription_active_until = subscriptions
+        .subscription_active_until
+        .or(snapshot.subscription_active_until);
     Ok(snapshot)
 }
 
-async fn refresh_subscription_state(
-    account: &mut CodexAccount,
-    options: SubscriptionRefreshOptions,
-) -> Result<bool, String> {
-    normalize_subscription_retry_state(account);
-    if !should_attempt_subscription_refresh(account, options) {
-        return Ok(false);
-    }
-
+async fn refresh_subscription_state(account: &mut CodexAccount) -> Result<(), String> {
+    account.subscription_query_last_attempt_at = Some(now_timestamp());
+    account.subscription_query_next_retry_at = None;
     let snapshot = match fetch_subscription_status_snapshot(account).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            mark_subscription_retry_pending(account, Some(error.clone()));
+            account.subscription_query_last_error = Some(error.clone());
             return Err(error);
         }
     };
 
-    let mut changed = false;
-    if snapshot.account_id.is_some() && account.account_id != snapshot.account_id {
-        account.account_id = snapshot.account_id.clone();
-        changed = true;
+    apply_subscription_snapshot(account, snapshot);
+    Ok(())
+}
+
+fn apply_subscription_snapshot(account: &mut CodexAccount, snapshot: SubscriptionStatusSnapshot) {
+    let is_free = snapshot.is_free_without_active_subscription();
+    if snapshot.account_id.is_some() {
+        account.account_id = snapshot.account_id;
     }
-
-    let previous_plan = account.plan_type.clone();
-    let previous_subscription = account.subscription_active_until.clone();
-    sync_subscription_from_token(
-        account,
-        snapshot.plan_type.clone(),
-        snapshot.subscription_active_until.clone(),
-    );
-    changed = changed
-        || previous_plan != account.plan_type
-        || previous_subscription != account.subscription_active_until;
-
-    account.subscription_query_last_attempt_at = Some(now_timestamp());
-    if subscription_missing_or_expired(account.subscription_active_until.as_deref()) {
-        mark_subscription_retry_pending(account, Some("订阅接口未返回有效订阅时间".to_string()));
-    } else {
+    if snapshot.plan_type.is_some() {
+        account.plan_type = snapshot.plan_type;
+    }
+    if is_free || snapshot
+        .subscription_active_until
+        .as_deref()
+        .and_then(parse_subscription_timestamp)
+        .is_some()
+    {
+        account.subscription_active_until = if is_free {
+            None
+        } else {
+            snapshot.subscription_active_until
+        };
         account.subscription_query_last_success_at = Some(now_timestamp());
-        clear_subscription_retry_pending(account);
+        account.subscription_query_last_error = None;
+    } else {
+        account.subscription_query_last_error = Some("订阅接口未返回有效订阅时间".into());
     }
-
-    Ok(changed)
 }
 
 async fn refresh_account_tokens(account: &mut CodexAccount, reason: &str) -> Result<(), String> {
@@ -868,16 +997,44 @@ async fn refresh_account_tokens(account: &mut CodexAccount, reason: &str) -> Res
 
 /// 查询单个账号的配额
 pub async fn fetch_quota(account: &CodexAccount) -> Result<FetchQuotaResult, String> {
+    fetch_quota_at(account, USAGE_URL, false).await
+}
+
+async fn fetch_quota_at(
+    account: &CodexAccount,
+    usage_url: &str,
+    import_preview: bool,
+) -> Result<FetchQuotaResult, String> {
+    use crate::modules::codex_device_restrictions as restrictions;
+    let observation_started = restrictions::now();
     let account_id = account.account_id.clone().or_else(|| {
         codex_account::extract_chatgpt_account_id_from_access_token(&account.tokens.access_token)
     });
 
     logger::log_info(&format!(
         "Codex 配额请求: {} (account_id: {:?})",
-        USAGE_URL, account_id
+        usage_url, account_id
     ));
+    crate::modules::codex_auth_diagnostic::log_event(
+        "quota_request_start",
+        serde_json::json!({
+            "account_id": account.id,
+            "email": account.email,
+            "account_id_claim": account.account_id,
+            "token_generation": account.token_generation,
+            "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+        }),
+    );
 
-    let response = send_codex_api_request(account, Method::GET, USAGE_URL, None).await?;
+    let response = send_codex_api_request_with_agent_auth_base_url(
+        account,
+        Method::GET,
+        usage_url,
+        None,
+        codex_agent_identity::AGENT_IDENTITY_AUTH_API_BASE_URL,
+        import_preview,
+    )
+    .await?;
     let status = response.status;
     let headers = response.headers;
     let body = response.body;
@@ -889,15 +1046,35 @@ pub async fn fetch_quota(account: &CodexAccount) -> Result<FetchQuotaResult, Str
 
     logger::log_info(&format!(
         "Codex 配额响应元信息: url={}, status={}, request-id={}, x-request-id={}, cf-ray={}, body_len={}",
-        USAGE_URL, status, request_id, x_request_id, cf_ray, body_len
+        usage_url, status, request_id, x_request_id, cf_ray, body_len
     ));
 
     if !status.is_success() {
+        if restrictions::explicit_message(&body) {
+            restrictions::observe_account(account, restrictions::QUOTA, "usage_response", observation_started, true).await;
+            return Err(restrictions::paused_message());
+        }
         let detail_code = extract_detail_code_from_body(&body);
+
+        crate::modules::codex_auth_diagnostic::log_event(
+            "quota_request_failed",
+            serde_json::json!({
+                "account_id": account.id,
+                "email": account.email,
+                "status": status.as_u16(),
+                "detail_code": detail_code.clone(),
+                "request_id": request_id.clone(),
+                "x_request_id": x_request_id.clone(),
+                "cf_ray": cf_ray.clone(),
+                "body_length": body_len,
+                "token_generation": account.token_generation,
+                "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+            }),
+        );
 
         logger::log_error(&format!(
             "Codex 配额接口返回非成功状态: url={}, status={}, request-id={}, x-request-id={}, cf-ray={}, detail_code={:?}, body_len={}, body={}",
-            USAGE_URL,
+            usage_url,
             status,
             request_id,
             x_request_id,
@@ -912,18 +1089,42 @@ pub async fn fetch_quota(account: &CodexAccount) -> Result<FetchQuotaResult, Str
             error_message.push_str(&format!(" [error_code:{}]", code));
         }
         error_message.push_str(&format!(" [body_len:{}]", body_len));
+        if let Some(value) = headers.get("retry-after").and_then(|v| v.to_str().ok()) {
+            let seconds = value.parse::<u64>().ok().or_else(|| chrono::DateTime::parse_from_rfc2822(value).ok()
+                .map(|at| at.timestamp().saturating_sub(chrono::Utc::now().timestamp()).max(0) as u64));
+            if let Some(seconds) = seconds {
+                error_message.push_str(&format!(" [retry_after_seconds:{}]", seconds));
+            }
+        }
         append_http_error_diagnostics(&mut error_message, &headers, &body);
         return Err(error_message);
     }
 
     // 解析响应
+    validate_usage_identity(account, &body)?;
     let usage: UsageResponse =
         serde_json::from_str(&body).map_err(|e| format!("解析 JSON 失败: {}", e))?;
 
     let quota = parse_quota_from_usage(&usage, &body)?;
     let plan_type = usage.plan_type.clone();
 
+    restrictions::observe_account(account, restrictions::QUOTA, "usage_response", observation_started, false).await;
     Ok(FetchQuotaResult { quota, plan_type })
+}
+
+fn validate_usage_identity(account: &CodexAccount, body: &str) -> Result<(), String> {
+    let payload: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    for (key, expected) in [
+        ("account_id", account.account_id.as_deref()),
+        ("user_id", account.user_id.as_deref()),
+    ] {
+        if let (Some(expected), Some(actual)) = (expected, payload.get(key).and_then(|v| v.as_str())) {
+            if expected != actual {
+                return Err("CODEX_QUOTA_IDENTITY_MISMATCH".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 从使用率响应中解析配额信息
@@ -979,6 +1180,11 @@ fn parse_quota_from_usage(usage: &UsageResponse, raw_body: &str) -> Result<Codex
 }
 
 fn is_new_api_account(account: &CodexAccount) -> bool {
+    // Older WorkBuddy links carry the generic Cockpit Api plan label, but
+    // their credentials and credits do not belong to the relay quota API.
+    if codex_account::is_workbuddy_upstream_provider(account) {
+        return false;
+    }
     account
         .api_provider_id
         .as_deref()
@@ -1000,8 +1206,74 @@ fn is_new_api_account(account: &CodexAccount) -> bool {
             .unwrap_or(false)
 }
 
+pub(crate) const RELAY_BALANCE_DISABLED: &str = "PROVIDER_RELAY_BALANCE_DISABLED";
+
+pub(crate) fn relay_balance_disabled() -> bool {
+    crate::modules::config::get_user_config().codex_hide_relay_quota
+}
+
+pub(crate) fn account_relay_balance_disabled(account: &CodexAccount) -> bool {
+    account.is_api_key_auth() && is_new_api_account(account) && relay_balance_disabled()
+}
+
 pub fn supports_quota_refresh(account: &CodexAccount) -> bool {
-    !account.is_api_key_auth() || is_new_api_account(account)
+    !account.is_api_key_auth() || (is_new_api_account(account) && !relay_balance_disabled())
+}
+
+fn supports_quota_refresh_for_priority(
+    account: &CodexAccount,
+    priority: crate::modules::codex_quota_refresh_scheduler::RefreshPriority,
+) -> bool {
+    supports_quota_refresh(account)
+        || (priority == crate::modules::codex_quota_refresh_scheduler::RefreshPriority::Manual
+            && codex_account::is_workbuddy_upstream_provider(account))
+}
+
+/// Refresh the linked source without persisting credits as Codex quota windows.
+async fn refresh_workbuddy_credits_with<F, Fut>(
+    account: &CodexAccount,
+    refresh: F,
+) -> Result<CodexQuota, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    codex_account::clear_workbuddy_codex_quota(account)?;
+    let source_id = account
+        .api_credential_ref
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    let result = refresh(source_id.to_string()).await;
+    // The WorkBuddy refresh can commit cached-data error state before returning.
+    // Notify both pages on success and failure without inventing a Codex quota.
+    if let Some(app) = crate::get_app_handle() {
+        use tauri::Emitter;
+        let _ = app.emit(
+            "accounts:changed",
+            json!({"platformId": "workbuddy", "accountId": source_id, "reason": "refresh"}),
+        );
+    }
+    result?;
+    Ok(workbuddy_quota_unavailable())
+}
+
+// Explicit presence flags mean callers cannot interpret zeroes as exhausted windows.
+fn workbuddy_quota_unavailable() -> CodexQuota {
+    CodexQuota {
+        hourly_percentage: 0,
+        hourly_reset_time: None,
+        hourly_window_minutes: None,
+        hourly_window_present: Some(false),
+        weekly_percentage: 0,
+        weekly_reset_time: None,
+        weekly_window_minutes: None,
+        weekly_window_present: Some(false),
+        reset_credits_available: None,
+        reset_credits: Vec::new(),
+        reset_credits_next_expires_at: None,
+        raw_data: None,
+    }
 }
 
 fn normalize_api_base_url_for_match(raw: Option<&str>) -> Option<String> {
@@ -1168,17 +1440,18 @@ fn build_codex_api_headers(
                 .map_err(|e| format!("构建 Authorization 头失败: {}", e))?,
         );
     }
-    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    headers.insert(REFERER, HeaderValue::from_static(CHATGPT_WEB_REFERER));
-    headers.insert(USER_AGENT, HeaderValue::from_static(CHATGPT_WEB_USER_AGENT));
-    headers.insert("OpenAI-Beta", HeaderValue::from_static("codex-1"));
-    headers.insert("oai-language", HeaderValue::from_static("zh-CN"));
-    headers.insert("originator", HeaderValue::from_static("Codex Desktop"));
-    headers.insert("sec-fetch-site", HeaderValue::from_static("none"));
-    headers.insert("sec-fetch-mode", HeaderValue::from_static("no-cors"));
-    headers.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
-    headers.insert("priority", HeaderValue::from_static("u=4, i"));
+    // 与官方 codex `default_client` 一致：只带 originator + codex 形态 User-Agent，
+    // 不伪装成 chatgpt.com 网页请求（不写 Referer / sec-fetch-* / OpenAI-Beta / oai-language）。
+    // 请求体的 Content-Type 由 `.json(body)` 自动补齐，与官方 consume 请求一致。
+    headers.insert(
+        USER_AGENT,
+        HeaderValue::from_str(&codex_desktop_user_agent())
+            .map_err(|e| format!("构建 User-Agent 头失败: {}", e))?,
+    );
+    headers.insert(
+        "originator",
+        HeaderValue::from_static(CODEX_DESKTOP_ORIGINATOR),
+    );
 
     if account
         .agent_identity
@@ -1199,10 +1472,72 @@ fn build_codex_api_headers(
     Ok(headers)
 }
 
+/// 官方 codex 的 User-Agent 形态：`<originator>/<version> (<os> <os_version>; <arch>)`。
+///
+/// 桌面端还会在尾部追加终端/宿主信息，本工具无法复现该段，只保留官方形态的前缀部分。
+fn codex_desktop_user_agent() -> String {
+    let os_type = match std::env::consts::OS {
+        "macos" => "Mac OS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        value => value,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        value => value,
+    };
+    let os_version = sysinfo::System::os_version().unwrap_or_default();
+    let os_label = if os_version.trim().is_empty() {
+        os_type.to_string()
+    } else {
+        format!("{} {}", os_type, os_version.trim())
+    };
+
+    format!(
+        "{}/{version} ({os_label}; {arch})",
+        CODEX_DESKTOP_ORIGINATOR,
+        version = crate::modules::codex_oauth::official_client_version()
+    )
+}
+
 struct CodexApiResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: String,
+}
+
+pub(crate) async fn fetch_profile_lifetime_tokens(account: &CodexAccount) -> Result<Option<u64>, String> {
+    fetch_profile_lifetime_tokens_at(account, PROFILE_USAGE_URL).await
+}
+
+async fn fetch_profile_lifetime_tokens_at(
+    account: &CodexAccount,
+    url: &str,
+) -> Result<Option<u64>, String> {
+    if account.is_api_key_auth()
+        || account.is_agent_identity_auth()
+        || account.is_web_session_auth()
+        || codex_account::is_pending_oauth_account(account)
+        || account.tokens.access_token.trim().is_empty()
+    {
+        return Err("CODEX_PROFILE_USAGE_OAUTH_REQUIRED".into());
+    }
+
+    let response = send_codex_api_request(account, Method::GET, url, None).await?;
+    if !response.status.is_success() {
+        return Err(format!("CODEX_PROFILE_USAGE_HTTP_{}", response.status.as_u16()));
+    }
+    #[derive(Deserialize)]
+    struct ProfileUsage {
+        stats: Option<ProfileUsageStats>,
+    }
+    #[derive(Deserialize)]
+    struct ProfileUsageStats {
+        lifetime_tokens: Option<u64>,
+    }
+    let profile: ProfileUsage = serde_json::from_str(&response.body)
+        .map_err(|_| "CODEX_PROFILE_USAGE_INVALID_RESPONSE".to_string())?;
+    Ok(profile.stats.and_then(|stats| stats.lifetime_tokens))
 }
 
 async fn send_codex_api_request(
@@ -1217,6 +1552,7 @@ async fn send_codex_api_request(
         url,
         json_body,
         codex_agent_identity::AGENT_IDENTITY_AUTH_API_BASE_URL,
+        false,
     )
     .await
 }
@@ -1227,12 +1563,19 @@ async fn send_codex_api_request_with_agent_auth_base_url(
     url: &str,
     json_body: Option<&serde_json::Value>,
     agent_auth_base_url: &str,
+    import_preview: bool,
 ) -> Result<CodexApiResponse, String> {
     let account_id = account.account_id.clone().or_else(|| {
         codex_account::extract_chatgpt_account_id_from_access_token(&account.tokens.access_token)
     });
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+    use crate::modules::codex_proxy_runtime;
+    let builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
+    let builder = if import_preview {
+        codex_proxy_runtime::import_preview_client_builder(account, builder).await?
+    } else {
+        codex_proxy_runtime::client_builder(account, builder).await?
+    };
+    let client = builder
         .build()
         .map_err(|error| format!("创建 Codex 上游客户端失败: {}", error))?;
     let mut current = account.clone();
@@ -1292,7 +1635,7 @@ async fn send_codex_api_request_with_agent_auth_base_url(
     Err("Agent Identity task 恢复后请求仍失败".to_string())
 }
 
-async fn fetch_reset_credits(account: &CodexAccount) -> Result<CodexResetCreditsSnapshot, String> {
+pub(crate) async fn fetch_reset_credits(account: &CodexAccount) -> Result<CodexResetCreditsSnapshot, String> {
     if let Some(payload) = mock_reset_credits_payload() {
         logger::log_info("Codex reset credit 查询使用显式 mock JSON");
         return Ok(parse_reset_credits_snapshot(payload));
@@ -1334,7 +1677,31 @@ async fn fetch_reset_credits(account: &CodexAccount) -> Result<CodexResetCredits
 pub async fn fetch_account_reset_credits(
     account_id: &str,
 ) -> Result<CodexResetCreditsSnapshot, String> {
+    fetch_account_reset_credits_checked(account_id, None).await
+}
+
+pub(crate) async fn fetch_account_reset_credits_for_identity(
+    account_id: &str,
+    expected_identity: &str,
+) -> Result<CodexResetCreditsSnapshot, String> {
+    fetch_account_reset_credits_checked(account_id, Some(expected_identity)).await
+}
+
+fn check_reset_identity(account: &CodexAccount, expected: Option<&str>) -> Result<(), String> {
+    if expected.is_some_and(|identity| {
+        crate::modules::codex_reset_automation::account_identity(account) != identity
+    }) {
+        return Err(crate::modules::codex_reset_automation::message("conflict"));
+    }
+    Ok(())
+}
+
+async fn fetch_account_reset_credits_checked(
+    account_id: &str,
+    expected_identity: Option<&str>,
+) -> Result<CodexResetCreditsSnapshot, String> {
     let mut account = codex_account::prepare_account_for_injection(account_id).await?;
+    check_reset_identity(&account, expected_identity)?;
     if account.is_api_key_auth() {
         return Err("API Key 账号不支持主动重置额度".to_string());
     }
@@ -1343,29 +1710,95 @@ pub async fn fetch_account_reset_credits(
         && crate::modules::codex_oauth::is_token_expired(&account.tokens.access_token)
     {
         refresh_account_tokens(&mut account, "查询主动重置记录前 Token 已过期").await?;
+        check_reset_identity(&account, expected_identity)?;
         sync_subscription_expiry_from_current_id_token(&mut account);
-        normalize_subscription_retry_state(&mut account);
-        codex_account::save_account(&account)?;
+        codex_account::save_account_preserving_egress_proxy(&account)?;
     }
 
     match fetch_reset_credits(&account).await {
         Ok(snapshot) => Ok(snapshot),
         Err(error) if !account.is_agent_identity_auth() && is_unauthorized_error(&error) => {
             refresh_account_tokens(&mut account, "主动重置记录接口返回 401").await?;
+            check_reset_identity(&account, expected_identity)?;
             sync_subscription_expiry_from_current_id_token(&mut account);
-            normalize_subscription_retry_state(&mut account);
-            codex_account::save_account(&account)?;
+            codex_account::save_account_preserving_egress_proxy(&account)?;
             fetch_reset_credits(&account).await
         }
         Err(error) => Err(error),
     }
 }
 
+// Matches the official Codex backend-client consume response. HTTP 2xx
+// acknowledges the request; only the outcome confirms a redemption.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResetCreditConsumeOutcome {
+    Reset,
+    NothingToReset,
+    NoCredit,
+    AlreadyRedeemed,
+}
+
+impl ResetCreditConsumeOutcome {
+    pub(crate) fn into_result(self) -> Result<(), String> {
+        use crate::modules::codex_reset_automation::message;
+        match self {
+            Self::Reset | Self::AlreadyRedeemed => Ok(()),
+            Self::NothingToReset => Err(message("nothingToReset")),
+            Self::NoCredit => Err(message("noCredits")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResetCreditReceipt {
+    pub credit_id: Option<String>,
+    pub windows_reset: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResetCreditConsumeResponse {
+    pub outcome: ResetCreditConsumeOutcome,
+    pub receipt: Option<ResetCreditReceipt>,
+}
+
+fn parse_reset_credit_consume_response(body: &str) -> Result<ResetCreditConsumeResponse, String> {
+    let unknown_outcome = || crate::modules::codex_reset_automation::message("unknownOutcome");
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| unknown_outcome())?;
+    let code = value.get("code").ok_or_else(unknown_outcome)?;
+    let outcome = ResetCreditConsumeOutcome::deserialize(code).map_err(|_| unknown_outcome())?;
+    let credit_id = matches!(
+        outcome,
+        ResetCreditConsumeOutcome::Reset | ResetCreditConsumeOutcome::AlreadyRedeemed
+    )
+    .then(|| {
+        value
+            .pointer("/credit/id")
+            .and_then(serde_json::Value::as_str)
+    })
+    .flatten()
+    .filter(|id| !id.trim().is_empty())
+    .map(str::to_owned);
+    let windows_reset = value
+        .get("windows_reset")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|count| u32::try_from(count).ok());
+    let receipt = (credit_id.is_some() || windows_reset.is_some()).then_some(ResetCreditReceipt {
+        credit_id,
+        windows_reset,
+    });
+    Ok(ResetCreditConsumeResponse { outcome, receipt })
+}
+
 async fn post_reset_credit_once(
     account: &CodexAccount,
     redeem_request_id: &str,
-) -> Result<(), String> {
-    let request_body = json!({ "redeem_request_id": redeem_request_id });
+    expected_identity: &str,
+    credit_id: Option<&str>,
+) -> Result<ResetCreditConsumeResponse, ResetCreditConsumeError> {
+    check_reset_identity(account, Some(expected_identity))?;
+    let request_body = reset_credit_policy::consume_body(redeem_request_id, credit_id)
+        .map_err(|_| crate::modules::codex_reset_automation::message("selectionUnavailable"))?;
     let response = send_codex_api_request(
         account,
         Method::POST,
@@ -1389,54 +1822,75 @@ async fn post_reset_credit_once(
     ));
 
     if status.is_success() {
-        return Ok(());
+        return Ok(parse_reset_credit_consume_response(&body)?);
     }
 
     let detail_code = extract_detail_code_from_body(&body);
+    let conflict_code = detail_code.clone().or_else(|| {
+        serde_json::from_str::<serde_json::Value>(&body)
+            .ok()?
+            .get("detail")?
+            .as_str()
+            .map(str::to_owned)
+    });
     let mut error_message = format!("主动重置接口返回错误 {}", status);
-    if let Some(code) = detail_code {
+    if let Some(code) = &detail_code {
         error_message.push_str(&format!(" [error_code:{}]", code));
     }
     error_message.push_str(&format!(" [body_len:{}]", body.len()));
     append_http_error_diagnostics(&mut error_message, &headers, &body);
-    Err(error_message)
+    // An unknown conflict may represent an in-flight redemption. Keep its
+    // idempotency key unless the response explicitly identifies a rejected card.
+    let rejection_code = credit_id.and(conflict_code.as_deref()).map(str::trim);
+    Err(ResetCreditConsumeError::from_http_status(status.as_u16(), rejection_code, error_message))
 }
 
 fn is_unauthorized_error(message: &str) -> bool {
     message.contains("401") || message.contains(&StatusCode::UNAUTHORIZED.to_string())
 }
 
-pub async fn consume_reset_credit(account_id: &str) -> Result<(), String> {
+pub(crate) async fn consume_reset_credit_with_request_id(
+    account_id: &str,
+    redeem_request_id: &str,
+    expected_identity: &str,
+    credit_id: Option<&str>,
+) -> Result<ResetCreditConsumeResponse, ResetCreditConsumeError> {
+    // Validate even in explicit mock mode, without weakening the saved shape.
+    reset_credit_policy::consume_body(redeem_request_id, credit_id)
+        .map_err(|_| crate::modules::codex_reset_automation::message("selectionUnavailable"))?;
     let mut account = codex_account::prepare_account_for_injection(account_id).await?;
+    check_reset_identity(&account, Some(expected_identity))?;
     if account.is_api_key_auth() {
-        return Err("API Key 账号不支持主动重置额度".to_string());
+        return Err("API Key 账号不支持主动重置额度".to_string().into());
     }
     if mock_reset_credits_payload().is_some() {
         logger::log_info(&format!(
             "Codex 主动重置使用显式 mock JSON 空操作: account_id={}",
             account_id
         ));
-        return Ok(());
+        return Ok(ResetCreditConsumeResponse {
+            outcome: ResetCreditConsumeOutcome::Reset,
+            receipt: None,
+        });
     }
 
     if !account.is_agent_identity_auth()
         && crate::modules::codex_oauth::is_token_expired(&account.tokens.access_token)
     {
         refresh_account_tokens(&mut account, "主动重置前 Token 已过期").await?;
+        check_reset_identity(&account, Some(expected_identity))?;
         sync_subscription_expiry_from_current_id_token(&mut account);
-        normalize_subscription_retry_state(&mut account);
-        codex_account::save_account(&account)?;
+        codex_account::save_account_preserving_egress_proxy(&account)?;
     }
 
-    let redeem_request_id = uuid::Uuid::new_v4().to_string();
-    match post_reset_credit_once(&account, &redeem_request_id).await {
-        Ok(()) => Ok(()),
-        Err(error) if !account.is_agent_identity_auth() && is_unauthorized_error(&error) => {
+    match post_reset_credit_once(&account, redeem_request_id, expected_identity, credit_id).await {
+        Ok(outcome) => Ok(outcome),
+        Err(ResetCreditConsumeError::Unauthorized(_)) if !account.is_agent_identity_auth() => {
             refresh_account_tokens(&mut account, "主动重置接口返回 401").await?;
+            check_reset_identity(&account, Some(expected_identity))?;
             sync_subscription_expiry_from_current_id_token(&mut account);
-            normalize_subscription_retry_state(&mut account);
-            codex_account::save_account(&account)?;
-            post_reset_credit_once(&account, &redeem_request_id).await
+            codex_account::save_account_preserving_egress_proxy(&account)?;
+            post_reset_credit_once(&account, redeem_request_id, expected_identity, credit_id).await
         }
         Err(error) => Err(error),
     }
@@ -1480,6 +1934,12 @@ fn sync_subscription_from_token(
 }
 
 fn sync_subscription_expiry_from_current_id_token(account: &mut CodexAccount) {
+    if has_confirmed_free_subscription(account)
+        || (account.subscription_query_last_success_at.is_some()
+            && account.subscription_active_until.is_some())
+    {
+        return;
+    }
     if let Ok((_, _, _, subscription_active_until, _, _)) =
         codex_account::extract_user_info(&account.tokens.id_token)
     {
@@ -1490,31 +1950,64 @@ fn sync_subscription_expiry_from_current_id_token(account: &mut CodexAccount) {
 /// 刷新账号配额并保存（包含 token 自动刷新）
 async fn refresh_account_quota_once(
     account_id: &str,
-    options: RefreshQuotaOptions,
+    runtime_snapshot: &codex_account::CodexQuotaRuntimeSnapshot,
 ) -> Result<CodexQuota, String> {
-    let mut account = match codex_account::prepare_account_for_injection(account_id).await {
+    let mut account = match codex_account::prepare_account_for_quota_query_with_runtime_snapshot(
+        account_id,
+        runtime_snapshot,
+    )
+    .await
+    {
         Ok(account) => account,
         Err(error) => {
+            if codex_account::is_refresh_ownership_deferred_error(&error) {
+                logger::log_warn(&format!(
+                    "Codex 额度查询暂缓 Token 轮换，保留已有额度: account_id={}, reason={}",
+                    account_id, error
+                ));
+                if let Some(existing_quota) =
+                    codex_account::load_account(account_id).and_then(|account| account.quota)
+                {
+                    return Ok(existing_quota);
+                }
+                return Err("暂未获取到最新额度，请稍后重试".to_string());
+            }
             if let Some(mut stored_account) = codex_account::load_account(account_id) {
-                write_quota_error(&mut stored_account, error.clone());
-                if let Err(save_error) = codex_account::save_account(&stored_account) {
-                    logger::log_warn(&format!(
-                        "准备 Codex 账号失败后写入配额错误失败: {}",
-                        save_error
-                    ));
+                if write_quota_error(&mut stored_account, error.clone()) {
+                    if let Err(save_error) = codex_account::save_account_preserving_egress_proxy(&stored_account) {
+                        logger::log_warn(&format!(
+                            "准备 Codex 账号失败后写入配额错误失败: {}",
+                            save_error
+                        ));
+                    }
                 }
             }
             return Err(error);
         }
     };
+    if codex_account::is_workbuddy_upstream_provider(&account) {
+        return refresh_workbuddy_credits_with(&account, |source_id| async move {
+            let source =
+                crate::modules::workbuddy_account::refresh_account_token(&source_id).await?;
+            if let Some(error) = source.quota_query_last_error {
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await;
+    }
     if account.is_api_key_auth() {
         if is_new_api_account(&account) {
+            if account_relay_balance_disabled(&account) {
+                return Err(RELAY_BALANCE_DISABLED.into());
+            }
             let result = match fetch_new_api_quota(&account).await {
                 Ok(result) => result,
                 Err(e) => {
-                    write_quota_error(&mut account, e.clone());
-                    if let Err(save_err) = codex_account::save_account(&account) {
-                        logger::log_warn(&format!("写入 Cockpit Api 配额错误失败: {}", save_err));
+                    if write_quota_error(&mut account, e.clone()) {
+                        if let Err(save_err) = codex_account::save_account_preserving_egress_proxy(&account) {
+                            logger::log_warn(&format!("写入 Cockpit Api 配额错误失败: {}", save_err));
+                        }
                     }
                     return Err(e);
                 }
@@ -1522,38 +2015,40 @@ async fn refresh_account_quota_once(
             if result.plan_type.is_some() {
                 sync_subscription_from_token(&mut account, result.plan_type.clone(), None);
             }
-            normalize_subscription_retry_state(&mut account);
-            account.quota = Some(result.quota.clone());
+            account.replace_quota_preserving_team_history(result.quota.clone(), now_timestamp());
             account.quota_error = None;
             account.usage_updated_at = Some(now_timestamp());
-            codex_account::save_account(&account)?;
+            codex_account::save_account_preserving_egress_proxy(&account)?;
+            crate::modules::codex_quota_sync::publish(&account);
             return Ok(result.quota);
         }
-        account.quota = None;
-        account.quota_error = None;
-        account.usage_updated_at = None;
-        let _ = codex_account::save_account(&account);
         return Err("API Key 账号不支持刷新配额，请在网页端查看。".to_string());
     }
     if account.is_agent_identity_auth() {
+        let query_started = std::time::Instant::now();
         let result = match fetch_quota(&account).await {
             Ok(result) => result,
             Err(error) => {
-                write_quota_error(&mut account, error.clone());
-                if let Err(save_error) = codex_account::save_account(&account) {
-                    logger::log_warn(&format!("写入 Agent Identity 配额错误失败: {}", save_error));
+                let saved_error = error.clone();
+                let saved = tokio::task::spawn_blocking(move || {
+                    codex_account::save_quota_sync_failure(&account, saved_error, query_started)
+                })
+                .await;
+                if !matches!(saved, Ok(Ok(()))) {
+                    logger::log_warn(
+                        "[Codex Quota Sync] failed to persist Agent Identity refresh failure",
+                    );
                 }
                 return Err(error);
             }
         };
-        account = codex_account::load_account(&account.id).unwrap_or(account);
-        if result.plan_type.is_some() {
-            sync_subscription_from_token(&mut account, result.plan_type.clone(), None);
-        }
-        account.quota = Some(result.quota.clone());
-        account.quota_error = None;
-        account.usage_updated_at = Some(now_timestamp());
-        codex_account::save_account(&account)?;
+        let quota = result.quota.clone();
+        let plan_type = result.plan_type;
+        tokio::task::spawn_blocking(move || {
+            codex_account::save_refreshed_quota(&account, quota, plan_type, query_started)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
         return Ok(result.quota);
     }
 
@@ -1564,68 +2059,72 @@ async fn refresh_account_quota_once(
                 logger::log_info(&format!("账号 {} 的 Token 刷新成功", account.email));
 
                 sync_subscription_expiry_from_current_id_token(&mut account);
-                normalize_subscription_retry_state(&mut account);
 
-                codex_account::save_account(&account)?;
+                codex_account::save_account_preserving_egress_proxy(&account)?;
             }
             Err(e) => {
                 logger::log_error(&format!("账号 {} Token 刷新失败: {}", account.email, e));
                 let message = e;
-                write_quota_error(&mut account, message.clone());
-                if let Err(save_err) = codex_account::save_account(&account) {
-                    logger::log_warn(&format!("写入 Codex 配额错误失败: {}", save_err));
+                if write_quota_error(&mut account, message.clone()) {
+                    if let Err(save_err) = codex_account::save_account_preserving_egress_proxy(&account) {
+                        logger::log_warn(&format!("写入 Codex 配额错误失败: {}", save_err));
+                    }
                 }
                 return Err(message);
             }
         }
     }
 
-    let subscription_options = SubscriptionRefreshOptions {
-        force: options.force_subscription_refresh,
-    };
+    let quota_query_started = std::time::Instant::now();
     let result = match fetch_quota(&account).await {
         Ok(result) => result,
         Err(e) => {
-            if let Err(subscription_error) =
-                refresh_subscription_state(&mut account, subscription_options).await
-            {
-                logger::log_warn(&format!(
-                    "Codex 账号 {} 刷新配额失败后补拉订阅信息失败: {}",
-                    account.email, subscription_error
-                ));
-            }
-            write_quota_error(&mut account, e.clone());
-            if let Err(save_err) = codex_account::save_account(&account) {
-                logger::log_warn(&format!("写入 Codex 配额错误失败: {}", save_err));
+            let error = e.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                codex_account::save_quota_sync_failure(&account, error, quota_query_started)
+            })
+            .await;
+            if !matches!(saved, Ok(Ok(()))) {
+                logger::log_warn("[Codex Quota Sync] failed to persist refresh failure");
             }
             return Err(e);
         }
     };
 
-    // 从 usage 响应中的 plan_type 更新订阅标识
-    if result.plan_type.is_some() {
-        sync_subscription_from_token(&mut account, result.plan_type.clone(), None);
-    }
-
-    if let Err(subscription_error) =
-        refresh_subscription_state(&mut account, subscription_options).await
-    {
-        logger::log_warn(&format!(
-            "Codex 账号 {} 刷新订阅信息失败，保留现有订阅标识: {}",
-            account.email, subscription_error
-        ));
-    }
-
-    account.quota = Some(result.quota.clone());
-    account.quota_error = None;
-    account.usage_updated_at = Some(now_timestamp());
-    codex_account::save_account(&account)?;
-
+    // Commit only quota fields against the current credential/workspace identity.
+    let fresh_quota = result.quota.clone();
+    let fresh_plan = result.plan_type.clone();
+    tokio::task::spawn_blocking(move || {
+        codex_account::save_refreshed_quota(&account, fresh_quota, fresh_plan, quota_query_started)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    crate::modules::codex_local_access::confirm_gateway_quota_refresh(
+        account_id, &result.quota, quota_query_started,
+    );
+    crate::modules::codex_local_access::clear_native_quota_cooldown_after_refresh(
+        account_id, &result.quota, quota_query_started,
+    ).await;
     Ok(result.quota)
 }
 
-pub async fn refresh_account_quota(account_id: &str) -> Result<CodexQuota, String> {
-    let result = refresh_account_quota_once(account_id, RefreshQuotaOptions::default()).await;
+async fn refresh_account_quota_with_runtime_snapshot(
+    account_id: &str,
+    runtime_snapshot: &codex_account::CodexQuotaRuntimeSnapshot,
+) -> Result<CodexQuota, String> {
+    crate::modules::codex_auth_diagnostic::log_event(
+        "quota_refresh_flow_start",
+        serde_json::json!({"account_id": account_id}),
+    );
+    let result = refresh_account_quota_once(account_id, runtime_snapshot).await;
+    crate::modules::codex_auth_diagnostic::log_event(
+        "quota_refresh_flow_finished",
+        serde_json::json!({
+            "account_id": account_id,
+            "success": result.is_ok(),
+            "error": result.as_ref().err(),
+        }),
+    );
     crate::modules::codex_local_access::reevaluate_bound_oauth_quota_reserve_after_refresh(
         account_id,
         result.is_ok(),
@@ -1634,25 +2133,130 @@ pub async fn refresh_account_quota(account_id: &str) -> Result<CodexQuota, Strin
     result
 }
 
-pub async fn refresh_account_quota_with_options(
+pub async fn refresh_account_quota(account_id: &str) -> Result<CodexQuota, String> {
+    crate::modules::codex_quota_refresh_scheduler::refresh_account(account_id, None).await
+}
+
+pub async fn refresh_account_quota_background(account_id: &str) -> Result<CodexQuota, String> {
+    crate::modules::codex_quota_refresh_scheduler::refresh_account_background(account_id, None)
+        .await
+}
+
+pub(crate) async fn refresh_active_account_quota(
     account_id: &str,
-    options: RefreshQuotaOptions,
+    runtime: Option<Arc<codex_account::CodexQuotaRuntimeSnapshot>>,
 ) -> Result<CodexQuota, String> {
-    let result = refresh_account_quota_once(account_id, options).await;
+    // Revalidate settings after queueing; disabling refresh must cancel pending sync.
+    let id = account_id.to_string();
+    let allowed = tokio::task::spawn_blocking(move || {
+        crate::modules::codex_quota_sync::is_eligible(&id)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !allowed {
+        return Err("CODEX_QUOTA_SYNC_DISABLED".into());
+    }
+    let runtime = match runtime {
+        Some(runtime) => runtime,
+        None => Arc::new(codex_account::CodexQuotaRuntimeSnapshot::capture().await?),
+    };
+    let sync_started = std::time::Instant::now();
+    let mut result = refresh_account_quota_once(account_id, &runtime).await;
+    if result.is_ok() && !crate::modules::codex_quota_sync::observed_since(account_id, sync_started) {
+        // Ownership deferral returns cached quota for existing manual callers.
+        // The activity worker must back off instead of treating it as a new GET.
+        result = Err("CODEX_QUOTA_SYNC_DEFERRED".into());
+    }
     crate::modules::codex_local_access::reevaluate_bound_oauth_quota_reserve_after_refresh(
-        account_id,
-        result.is_ok(),
+        account_id, result.is_ok(),
+    ).await;
+    result
+}
+
+pub(crate) async fn refresh_account_quota_unqueued(
+    account_id: &str,
+    runtime_snapshot: Option<&codex_account::CodexQuotaRuntimeSnapshot>,
+) -> Result<CodexQuota, String> {
+    let account = codex_account::load_account(account_id)
+        .ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if account.is_api_key_auth()
+        || account.is_agent_identity_auth()
+        || account.is_web_session_auth()
+    {
+        let runtime_snapshot = codex_account::CodexQuotaRuntimeSnapshot::empty();
+        return refresh_account_quota_with_runtime_snapshot(account_id, &runtime_snapshot).await;
+    }
+    if let Some(runtime_snapshot) = runtime_snapshot {
+        return refresh_account_quota_with_runtime_snapshot(account_id, runtime_snapshot).await;
+    }
+    let runtime_snapshot = codex_account::CodexQuotaRuntimeSnapshot::capture().await?;
+    refresh_account_quota_with_runtime_snapshot(account_id, &runtime_snapshot).await
+}
+
+/// OAuth 刚完成时使用授权回调返回并已落库的凭据查询配额。
+///
+/// 此时旧官方运行态可能仍持有同一账号的旧 auth.json，因此不能走常规额度准备逻辑，
+/// 否则 live authority 同步会把刚授权的新 Token 覆盖回旧 Token。
+pub async fn refresh_freshly_authorized_account_quota(
+    account_id: &str,
+    expected_token_generation: u64,
+) -> Result<CodexQuota, String> {
+    let account = codex_account::load_account(account_id)
+        .ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if account.token_generation != expected_token_generation {
+        return Err("授权完成后的账号凭据已发生变化，已跳过本次配额刷新".to_string());
+    }
+    if crate::modules::codex_oauth::is_token_expired(&account.tokens.access_token) {
+        return Err("授权返回的 access_token 已过期，无法刷新配额".to_string());
+    }
+
+    let query_started = std::time::Instant::now();
+    let result = match fetch_quota(&account).await {
+        Ok(result) => result,
+        Err(error) => {
+            if let Some(mut latest) = codex_account::load_account(account_id) {
+                if latest.token_generation == expected_token_generation {
+                    if write_quota_error(&mut latest, error.clone()) {
+                        if let Err(save_error) = codex_account::save_account_preserving_egress_proxy(&latest) {
+                            logger::log_warn(&format!(
+                                "写入 OAuth 授权后配额错误失败: account_id={}, error={}",
+                                account_id, save_error
+                            ));
+                        }
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+
+    codex_account::save_refreshed_quota(
+        &account, result.quota.clone(), result.plan_type.clone(), query_started,
+    )?;
+
+    crate::modules::codex_local_access::reevaluate_bound_oauth_quota_reserve_after_refresh(
+        account_id, true,
     )
     .await;
-    result
+    Ok(result.quota)
 }
 
 pub async fn probe_import_account_quota(account: &CodexAccount) -> Result<CodexQuota, String> {
+    probe_import_account_quota_at(account, USAGE_URL).await
+}
+
+async fn probe_import_account_quota_at(account: &CodexAccount, usage_url: &str) -> Result<CodexQuota, String> {
+    if codex_account::is_workbuddy_upstream_provider(account) {
+        return Ok(workbuddy_quota_unavailable());
+    }
     if account.is_agent_identity_auth() {
-        return fetch_quota(account).await.map(|result| result.quota);
+        return fetch_quota_at(account, usage_url, true).await.map(|result| result.quota);
     }
     if account.is_api_key_auth() {
         if is_new_api_account(account) {
+            if account_relay_balance_disabled(account) {
+                return Err(RELAY_BALANCE_DISABLED.into());
+            }
             return fetch_new_api_quota(account)
                 .await
                 .map(|result| result.quota);
@@ -1664,13 +2268,15 @@ pub async fn probe_import_account_quota(account: &CodexAccount) -> Result<CodexQ
         return Err("access_token 已过期，无法在导入前查询额度".to_string());
     }
 
-    fetch_quota(account).await.map(|result| result.quota)
+    fetch_quota_at(account, usage_url, true).await.map(|result| result.quota)
 }
 
 pub async fn refresh_account_subscription_info(
     account_id: &str,
-    force: bool,
 ) -> Result<CodexAccount, String> {
+    let _flight = super::codex_subscription_refresh::account_gate(account_id)
+        .lock_owned()
+        .await;
     let mut account = codex_account::prepare_account_for_injection(account_id).await?;
     if account.is_api_key_auth() {
         return Err("API Key 账号不支持刷新订阅信息".to_string());
@@ -1680,32 +2286,46 @@ pub async fn refresh_account_subscription_info(
         account = codex_account::load_account(&account.id).unwrap_or(account);
         if quota.plan_type.is_some() {
             sync_subscription_from_token(&mut account, quota.plan_type, None);
-            codex_account::save_account(&account)?;
+            account = codex_account::save_account_preserving_egress_proxy(&account)?;
         }
         return Ok(account);
     }
 
     if crate::modules::codex_oauth::is_token_expired(&account.tokens.access_token) {
         refresh_account_tokens(&mut account, "订阅信息刷新前 Token 已过期").await?;
-        sync_subscription_expiry_from_current_id_token(&mut account);
-        normalize_subscription_retry_state(&mut account);
     }
 
-    match refresh_subscription_state(&mut account, SubscriptionRefreshOptions { force }).await {
-        Ok(_) => {
-            codex_account::save_account(&account)?;
-            Ok(account)
-        }
-        Err(error) => {
-            if let Err(save_err) = codex_account::save_account(&account) {
-                logger::log_warn(&format!("写入订阅刷新状态失败: {}", save_err));
-            }
-            Err(error)
-        }
-    }
+    query_and_save_subscription(account).await
 }
 
-const CODEX_QUOTA_REFRESH_MAX_CONCURRENT: usize = 5;
+pub(crate) async fn query_and_save_subscription(
+    mut account: CodexAccount,
+) -> Result<CodexAccount, String> {
+    let original = account.clone();
+    let result = refresh_subscription_state(&mut account).await;
+    let saved = tokio::task::spawn_blocking(move || {
+        codex_account::save_subscription_refresh(&original, &account)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Err(error) = result {
+        if let Err(save_error) = saved {
+            logger::log_warn(&format!("写入订阅刷新状态失败: {save_error}"));
+        }
+        return Err(error);
+    }
+    saved
+}
+
+fn attach_runtime_snapshot_to_account_ids(
+    account_ids: Vec<String>,
+    runtime_snapshot: Arc<codex_account::CodexQuotaRuntimeSnapshot>,
+) -> Vec<(String, Arc<codex_account::CodexQuotaRuntimeSnapshot>)> {
+    account_ids
+        .into_iter()
+        .map(|account_id| (account_id, runtime_snapshot.clone()))
+        .collect()
+}
 
 /// 按账号 ID 列表限流并发刷新配额（分组/勾选批量共用）。
 ///
@@ -1721,17 +2341,53 @@ pub async fn refresh_quotas_for_account_ids_with_options(
     account_ids: &[String],
     respect_group_quota_refresh: bool,
 ) -> Result<Vec<(String, Result<CodexQuota, String>)>, String> {
-    use futures::future::join_all;
+    refresh_quotas_for_account_ids_with_options_and_runtime_snapshot(
+        account_ids,
+        respect_group_quota_refresh,
+        None,
+        crate::modules::codex_quota_refresh_scheduler::RefreshPriority::Manual,
+    )
+    .await
+}
+
+pub async fn refresh_quotas_for_account_ids_in_background(
+    account_ids: &[String],
+    respect_group_quota_refresh: bool,
+) -> Result<Vec<(String, Result<CodexQuota, String>)>, String> {
+    refresh_quotas_for_account_ids_with_options_and_runtime_snapshot(
+        account_ids,
+        respect_group_quota_refresh,
+        None,
+        crate::modules::codex_quota_refresh_scheduler::RefreshPriority::Background,
+    )
+    .await
+}
+
+async fn refresh_quotas_for_account_ids_with_options_and_runtime_snapshot(
+    account_ids: &[String],
+    respect_group_quota_refresh: bool,
+    runtime_snapshot: Option<Arc<codex_account::CodexQuotaRuntimeSnapshot>>,
+    priority: crate::modules::codex_quota_refresh_scheduler::RefreshPriority,
+) -> Result<Vec<(String, Result<CodexQuota, String>)>, String> {
+    use futures_util::StreamExt;
     use std::collections::HashSet;
-    use std::sync::Arc;
-    use tokio::sync::Semaphore;
+
+    let background_epoch = crate::modules::codex_quota_refresh_scheduler::background_epoch();
+    if priority == crate::modules::codex_quota_refresh_scheduler::RefreshPriority::Manual {
+        crate::modules::codex_quota_refresh_scheduler::cancel_queued_background_refreshes(None);
+    }
 
     if account_ids.is_empty() {
         return Ok(Vec::new());
     }
 
     let effective_ids: Vec<String> = if respect_group_quota_refresh {
-        codex_account::filter_account_ids_by_quota_refresh_policy(account_ids)
+        let ids = account_ids.to_vec();
+        tokio::task::spawn_blocking(move || {
+            codex_account::filter_account_ids_by_quota_refresh_policy(&ids)
+        })
+        .await
+        .map_err(|error| error.to_string())?
     } else {
         account_ids
             .iter()
@@ -1757,301 +2413,106 @@ pub async fn refresh_quotas_for_account_ids_with_options(
         return Ok(Vec::new());
     }
 
-    let semaphore = Arc::new(Semaphore::new(CODEX_QUOTA_REFRESH_MAX_CONCURRENT));
-    let tasks: Vec<_> = unique_ids
-        .into_iter()
-        .map(|account_id| {
-            let semaphore = semaphore.clone();
-            async move {
-                let _permit = semaphore
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| format!("获取 Codex 刷新并发许可失败: {}", e))?;
-                let result = refresh_account_quota(&account_id).await;
-                Ok::<(String, Result<CodexQuota, String>), String>((account_id, result))
-            }
+    let needs_runtime_snapshot = unique_ids.iter().any(|account_id| {
+        codex_account::load_account(account_id).is_some_and(|account| {
+            !account.is_api_key_auth()
+                && !account.is_agent_identity_auth()
+                && !account.is_web_session_auth()
         })
-        .collect();
-
-    let mut results = Vec::with_capacity(tasks.len());
-    for task in join_all(tasks).await {
-        match task {
-            Ok(item) => results.push(item),
-            Err(err) => return Err(err),
+    });
+    let runtime_snapshot = match runtime_snapshot {
+        Some(runtime_snapshot) => runtime_snapshot,
+        None if needs_runtime_snapshot => {
+            Arc::new(codex_account::CodexQuotaRuntimeSnapshot::capture().await?)
         }
-    }
-    Ok(results)
+        None => Arc::new(codex_account::CodexQuotaRuntimeSnapshot::empty()),
+    };
+    let mut requests = futures_util::stream::iter(attach_runtime_snapshot_to_account_ids(
+        unique_ids,
+        runtime_snapshot,
+    ))
+    .map(|(account_id, runtime_snapshot)| async move {
+        let result = crate::modules::codex_quota_refresh_scheduler::refresh_account_with_priority(
+            &account_id,
+            Some(runtime_snapshot),
+            priority,
+            Some(background_epoch),
+        )
+        .await;
+        (account_id, result)
+    })
+    .buffered(4)
+    .collect::<Vec<_>>()
+    .await;
+    requests.retain(|(_, result)| !matches!(result, Err(error) if error == RELAY_BALANCE_DISABLED));
+    Ok(requests)
 }
 
 /// 刷新所有账号配额（自动跳过分组「不刷新」账号）
 pub async fn refresh_all_quotas() -> Result<Vec<(String, Result<CodexQuota, String>)>, String> {
-    let disabled = codex_account::load_quota_refresh_disabled_account_ids();
-    let account_ids: Vec<String> = codex_account::list_accounts()
-        .into_iter()
-        .filter(supports_quota_refresh)
-        .filter(|account| !disabled.contains(&account.id))
-        .map(|account| account.id)
-        .collect();
-    refresh_quotas_for_account_ids_with_options(&account_ids, false).await
+    refresh_all_quotas_with_options(
+        false,
+        crate::modules::codex_quota_refresh_scheduler::RefreshPriority::Manual,
+    )
+    .await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        build_codex_api_headers, normalize_http_error_body_for_display,
-        normalize_remaining_percentage, parse_reset_credits_snapshot,
-        send_codex_api_request_with_agent_auth_base_url, WindowInfo,
-        HTTP_ERROR_BODY_DISPLAY_MAX_CHARS,
-    };
-    use crate::models::codex::{CodexAccount, CodexAgentIdentity, CodexTokens};
-    use base64::{engine::general_purpose, Engine as _};
-    use ed25519_dalek::{pkcs8::EncodePrivateKey, SigningKey};
-    use rand::rngs::OsRng;
-    use reqwest::Method;
-    use serde_json::json;
-    use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+/// 后台自动刷新所有账号配额；运行中的 OAuth 账号由官方 app-server 自己维护凭据，
+/// 避免外部轮换 refresh_token 后让已运行进程进入 Auth/relogin。
+pub async fn refresh_all_quotas_for_background(
+) -> Result<Vec<(String, Result<CodexQuota, String>)>, String> {
+    refresh_all_quotas_with_options(
+        true,
+        crate::modules::codex_quota_refresh_scheduler::RefreshPriority::Background,
+    )
+    .await
+}
 
-    fn agent_identity_test_account() -> CodexAccount {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        let private_key = signing_key.to_pkcs8_der().expect("encode PKCS#8");
-        let mut account = CodexAccount::new(
-            format!("agent-quota-{}", uuid::Uuid::new_v4()),
-            "agent@example.com".to_string(),
-            CodexTokens {
-                id_token: String::new(),
-                access_token: String::new(),
-                refresh_token: None,
-            },
-        );
-        account.account_id = Some("team-test".to_string());
-        account.agent_identity = Some(CodexAgentIdentity {
-            agent_runtime_id: "runtime-test".to_string(),
-            agent_private_key: general_purpose::STANDARD.encode(private_key.as_bytes()),
-            task_id: Some("task-old".to_string()),
-            account_id: "team-test".to_string(),
-            chatgpt_user_id: "user-test".to_string(),
-            email: Some(account.email.clone()),
-            plan_type: Some("k12".to_string()),
-            chatgpt_account_is_fedramp: true,
-        });
-        account
-    }
-
-    fn assertion_task_id(request: &str) -> Option<String> {
-        let authorization = request.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("authorization")
-                .then(|| value.trim())
-        })?;
-        let encoded = authorization.strip_prefix("AgentAssertion ")?;
-        let payload = general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
-        serde_json::from_slice::<serde_json::Value>(&payload)
-            .ok()?
-            .get("task_id")?
-            .as_str()
-            .map(str::to_string)
-    }
-
-    async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> String {
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 2048];
-        let header_end = loop {
-            let read = stream.read(&mut chunk).await.expect("read request");
-            assert!(read > 0, "connection closed before request headers");
-            bytes.extend_from_slice(&chunk[..read]);
-            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-                break index + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&bytes[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while bytes.len() < header_end + content_length {
-            let read = stream.read(&mut chunk).await.expect("read request body");
-            assert!(read > 0, "connection closed before request body");
-            bytes.extend_from_slice(&chunk[..read]);
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    #[test]
-    fn displays_empty_http_error_body_explicitly() {
-        assert_eq!(normalize_http_error_body_for_display(" \n\t "), "<empty>");
-    }
-
-    #[test]
-    fn rejects_missing_or_invalid_window_usage_percent() {
-        let window = |used_percent| WindowInfo {
-            used_percent,
-            limit_window_seconds: Some(300),
-            reset_after_seconds: None,
-            reset_at: None,
-        };
-
-        assert!(normalize_remaining_percentage(&window(None)).is_err());
-        assert!(normalize_remaining_percentage(&window(Some(-1))).is_err());
-        assert!(normalize_remaining_percentage(&window(Some(101))).is_err());
-        assert_eq!(
-            normalize_remaining_percentage(&window(Some(37))).unwrap(),
-            63
-        );
-    }
-
-    #[test]
-    fn compacts_and_truncates_http_error_body_for_display() {
-        let body = format!(
-            " first\n\nsecond   {} ",
-            "x".repeat(HTTP_ERROR_BODY_DISPLAY_MAX_CHARS)
-        );
-        let display = normalize_http_error_body_for_display(&body);
-
-        assert!(display.starts_with("first second "));
-        assert!(display.ends_with("...(truncated)"));
-        assert!(display.chars().count() <= HTTP_ERROR_BODY_DISPLAY_MAX_CHARS + 14);
-    }
-
-    #[test]
-    fn parses_reset_credit_details_and_next_expiry() {
-        let snapshot = parse_reset_credits_snapshot(json!({
-            "available_count": 1,
-            "credits": [
-                {
-                    "id": "credit-1",
-                    "status": "available",
-                    "type": "rate_limit_reset",
-                    "granted_at": "2099-06-19T00:00:00Z",
-                    "expires_at": "2099-06-25T08:30:00Z"
-                },
-                {
-                    "id": "credit-2",
-                    "status": "redeemed",
-                    "granted_at": 1781846400,
-                    "expires_at": 1782451200,
-                    "redeemed_at": 1781900000
-                }
-            ]
-        }));
-
-        assert_eq!(snapshot.available_count, Some(1));
-        assert_eq!(snapshot.credits.len(), 2);
-        assert_eq!(snapshot.credits[0].id.as_deref(), Some("credit-1"));
-        assert_eq!(snapshot.credits[0].status.as_deref(), Some("available"));
-        assert_eq!(snapshot.credits[0].granted_at, Some(4085510400));
-        assert_eq!(snapshot.credits[0].expires_at, Some(4086059400));
-        assert_eq!(snapshot.next_expires_at, Some(4086059400));
-    }
-
-    #[test]
-    fn derives_reset_credit_count_when_available_count_missing() {
-        let future = chrono::Utc::now().timestamp() + 3600;
-        let past = chrono::Utc::now().timestamp() - 3600;
-        let snapshot = parse_reset_credits_snapshot(json!({
-            "credits": [
-                { "id": "available", "expires_at": future },
-                { "id": "expired", "expires_at": past },
-                { "id": "used", "status": "used", "expires_at": future }
-            ]
-        }));
-
-        assert_eq!(snapshot.available_count, Some(1));
-        assert_eq!(snapshot.next_expires_at, Some(future));
-        assert_eq!(snapshot.credits[1].status.as_deref(), Some("expired"));
-    }
-
-    #[tokio::test]
-    async fn agent_identity_quota_request_uses_common_headers_and_recovers_task_once() {
-        let account = agent_identity_test_account();
-        let headers = build_codex_api_headers(&account, account.account_id.as_deref())
-            .expect("build common headers");
-        assert!(headers.get("authorization").is_none());
-        assert_eq!(headers.get("openai-beta").unwrap(), "codex-1");
-        assert_eq!(headers.get("originator").unwrap(), "Codex Desktop");
-        assert_eq!(headers.get("chatgpt-account-id").unwrap(), "team-test");
-        assert_eq!(headers.get("x-openai-fedramp").unwrap(), "true");
-
-        let listener = TcpListener::bind("127.0.0.1:0")
+async fn refresh_all_quotas_with_options(
+    skip_running_oauth_accounts: bool,
+    priority: crate::modules::codex_quota_refresh_scheduler::RefreshPriority,
+) -> Result<Vec<(String, Result<CodexQuota, String>)>, String> {
+    let disabled =
+        tokio::task::spawn_blocking(codex_account::load_quota_refresh_disabled_account_ids)
             .await
-            .expect("bind mock upstream");
-        let base_url = format!("http://{}", listener.local_addr().expect("local address"));
-        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
-        let captured = Arc::clone(&requests);
-        let server = tokio::spawn(async move {
-            let mut usage_calls = 0;
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().await.expect("accept request");
-                let request = read_test_http_request(&mut stream).await;
-                let request_line = request.lines().next().unwrap_or_default().to_string();
-                captured.lock().expect("capture request").push(request);
-                let (status, body) = if request_line.contains("/task/register") {
-                    ("200 OK", r#"{"task_id":"task-new"}"#)
-                } else if usage_calls == 0 {
-                    usage_calls += 1;
-                    (
-                        "401 Unauthorized",
-                        r#"{"error":{"code":"invalid_task_id"}}"#,
-                    )
-                } else {
-                    usage_calls += 1;
-                    ("200 OK", r#"{"ok":true}"#)
-                };
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write response");
-            }
-        });
-
-        let response = send_codex_api_request_with_agent_auth_base_url(
-            &account,
-            Method::GET,
-            &format!("{base_url}/usage"),
-            None,
-            &base_url,
-        )
-        .await
-        .expect("recover task and retry quota request");
-        assert!(response.status.is_success());
-        server.await.expect("mock server");
-
-        let requests = requests.lock().expect("captured requests");
-        assert_eq!(requests.len(), 3);
-        let usage_requests = requests
-            .iter()
-            .filter(|request| {
-                request
-                    .lines()
-                    .next()
-                    .is_some_and(|line| line.contains("/usage"))
+            .map_err(|error| error.to_string())?;
+    let runtime_snapshot = if skip_running_oauth_accounts {
+        Some(Arc::new(
+            codex_account::CodexQuotaRuntimeSnapshot::capture().await?,
+        ))
+    } else {
+        None
+    };
+    let running_oauth_account_ids = if let Some(runtime_snapshot) = runtime_snapshot.as_ref() {
+        runtime_snapshot
+            .running_oauth_account_ids()
+            .map(|account_ids| account_ids.clone())
+            .unwrap_or_else(|error| {
+                logger::log_warn(&format!(
+                    "[Codex配额] 无法确认运行中账号，自动刷新将跳过 OAuth 账号: {}",
+                    error
+                ));
+                codex_account::list_accounts()
+                    .into_iter()
+                    .filter(|account| !account.is_api_key_auth())
+                    .map(|account| account.id)
+                    .collect()
             })
-            .collect::<Vec<_>>();
-        assert_eq!(usage_requests.len(), 2);
-        assert_eq!(
-            assertion_task_id(usage_requests[0]),
-            Some("task-old".to_string())
-        );
-        assert_eq!(
-            assertion_task_id(usage_requests[1]),
-            Some("task-new".to_string())
-        );
-        assert!(usage_requests.iter().all(|request| {
-            let lower = request.to_ascii_lowercase();
-            lower.contains("openai-beta: codex-1")
-                && lower.contains("originator: codex desktop")
-                && lower.contains("chatgpt-account-id: team-test")
-                && lower.contains("x-openai-fedramp: true")
-        }));
-    }
+    } else {
+        std::collections::HashSet::new()
+    };
+    let account_ids: Vec<String> = codex_account::list_accounts()
+        .into_iter()
+        .filter(|account| supports_quota_refresh_for_priority(account, priority))
+        .filter(|account| !disabled.contains(&account.id))
+        .filter(|account| !running_oauth_account_ids.contains(&account.id))
+        .map(|account| account.id)
+        .collect();
+    refresh_quotas_for_account_ids_with_options_and_runtime_snapshot(
+        &account_ids,
+        false,
+        runtime_snapshot,
+        priority,
+    )
+    .await
 }

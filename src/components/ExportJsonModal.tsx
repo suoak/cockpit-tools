@@ -1,11 +1,15 @@
 import { Check, Copy, Download, Eye, EyeOff, FolderOpen, X } from 'lucide-react';
-import { type ReactNode, useMemo } from 'react';
+import { type ReactNode, useId, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ModalErrorMessage } from './ModalErrorMessage';
-import { useEscClose } from '../hooks/useEscClose';
+import { useEscCloseTopmost } from '../hooks/useEscClose';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+
+const MAX_PREVIEW_LENGTH = 300 * 1024;
 
 interface ExportJsonModalProps {
   isOpen: boolean;
+  active?: boolean;
   title: string;
   jsonContent: string;
   customContent?: ReactNode;
@@ -55,7 +59,7 @@ function maskJsonValues(value: unknown): unknown {
   return value;
 }
 
-export function maskJsonPreviewContent(jsonContent: string): string {
+function maskJsonPreviewContent(jsonContent: string): string {
   if (!jsonContent) return '';
   try {
     const parsed = JSON.parse(jsonContent) as unknown;
@@ -66,9 +70,47 @@ export function maskJsonPreviewContent(jsonContent: string): string {
   }
 }
 
+export function ExportJsonPreview({
+  jsonContent,
+  hidden,
+  className = 'export-json-textarea',
+}: {
+  jsonContent: string;
+  hidden: boolean;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  const previewNoteId = useId();
+  const maskedContent = useMemo(() => maskJsonPreviewContent(jsonContent), [jsonContent]);
+  const previewContent = hidden ? maskedContent : jsonContent;
+  const previewTruncated = previewContent.length > MAX_PREVIEW_LENGTH;
+  // Avoid leaving half of a surrogate pair at the end of the preview.
+  const displayedPreview = previewTruncated
+    ? previewContent.slice(0, MAX_PREVIEW_LENGTH).replace(/[\uD800-\uDBFF]$/, '')
+    : previewContent;
+
+  return (
+    <>
+      {previewTruncated && (
+        <p id={previewNoteId} className="export-json-preview-note">
+          {t('common.previewTruncated')}
+        </p>
+      )}
+      <textarea
+        className={className}
+        aria-describedby={previewTruncated ? previewNoteId : undefined}
+        readOnly
+        spellCheck={false}
+        value={displayedPreview}
+      />
+    </>
+  );
+}
+
 export function ExportJsonModal(props: ExportJsonModalProps) {
   const {
     isOpen,
+    active = true,
     title,
     jsonContent,
     customContent,
@@ -89,19 +131,20 @@ export function ExportJsonModal(props: ExportJsonModalProps) {
     onCopySavedPath,
   } = props;
   const { t } = useTranslation();
-  useEscClose(isOpen, onClose);
-
-  const maskedContent = useMemo(() => {
-    return maskJsonPreviewContent(jsonContent);
-  }, [jsonContent]);
+  const dialog = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useEscCloseTopmost(isOpen && active, onClose, dialog);
+  useModalFocusTrap(dialog, isOpen, true, active);
 
   if (!isOpen) return null;
 
   return (
     <div className="modal-overlay">
-      <div className="modal export-json-modal" onClick={(event) => event.stopPropagation()}>
+      <div className="modal export-json-modal" ref={dialog} tabIndex={-1}
+        role="dialog" aria-modal="true" aria-labelledby={titleId}
+        onClick={(event) => event.stopPropagation()}>
         <div className="modal-header">
-          <h2>{title}</h2>
+          <h2 id={titleId}>{title}</h2>
           <button className="modal-close" onClick={onClose} aria-label={t('common.close', '关闭')}>
             <X />
           </button>
@@ -133,12 +176,7 @@ export function ExportJsonModal(props: ExportJsonModalProps) {
                 </button>
               </div>
 
-              <textarea
-                className="export-json-textarea"
-                readOnly
-                spellCheck={false}
-                value={hidden ? maskedContent : jsonContent}
-              />
+              <ExportJsonPreview jsonContent={jsonContent} hidden={hidden} />
 
               {savedPath && (
                 <div className="export-json-path-box">

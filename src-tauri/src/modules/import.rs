@@ -329,20 +329,44 @@ pub async fn import_from_old_tools_logic() -> Result<Vec<models::Account>, Strin
     Ok(imported)
 }
 
-/// 从本地 Antigravity IDE 客户端导入当前账号
-#[cfg(target_os = "windows")]
-pub async fn import_from_local_logic() -> Result<models::Account, String> {
-    modules::logger::log_info("开始从 Windows Credential Manager 导入 Antigravity 账号...");
-    let system_credential = modules::antigravity_credential::read_antigravity_system_credential()?
-        .ok_or_else(|| {
-            "未找到 Antigravity 系统凭据，请确保 Antigravity IDE 客户端已登录".to_string()
-        })?;
-    import_from_refresh_token(system_credential.refresh_token, "Antigravity 系统凭据").await
+pub async fn import_from_desktop_logic() -> Result<models::Account, String> {
+    use modules::antigravity_legacy_instance::{resolve_auth_mode, AntigravityDesktopAuthMode};
+
+    let refresh_token = tokio::task::spawn_blocking(|| match resolve_auth_mode() {
+        AntigravityDesktopAuthMode::LegacyStateDb => {
+            let path = modules::antigravity_paths::legacy_state_db_path()?;
+            read_state_db_refresh_token(&path, "Antigravity")
+        }
+        AntigravityDesktopAuthMode::SystemCredential => {
+            modules::antigravity_credential::read_antigravity_desktop_credential()?
+                .map(|credential| credential.refresh_token)
+                .ok_or_else(|| "未找到登录状态，请确保 Antigravity 桌面客户端已登录".to_string())
+        }
+    })
+    .await
+    .map_err(|error| format!("读取 Antigravity 登录状态失败: {error}"))??;
+    import_from_refresh_token(refresh_token, "Antigravity 桌面客户端").await
 }
 
 /// 从本地 Antigravity IDE 客户端导入当前账号
-#[cfg(not(target_os = "windows"))]
 pub async fn import_from_local_logic() -> Result<models::Account, String> {
+    let credential = tokio::task::spawn_blocking(|| {
+        if cfg!(target_os = "windows")
+            || (cfg!(target_os = "macos")
+                && crate::commands::system::antigravity_ide_uses_shared_credentials())
+        {
+            modules::antigravity_credential::read_antigravity_system_credential()?
+                .map(Some)
+                .ok_or_else(|| "未找到系统凭据，请确保 Antigravity IDE 客户端已登录".to_string())
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|error| format!("读取 Antigravity IDE 登录状态失败: {error}"))??;
+    if let Some(credential) = credential {
+        return import_from_refresh_token(credential.refresh_token, "Antigravity IDE 系统凭据").await;
+    }
     import_from_local_state_db_logic().await
 }
 
@@ -376,7 +400,8 @@ async fn import_from_refresh_token(
         None,
         None,
     )
-    .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token);
+    .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token)
+    .with_granted_scopes(token_response.scope);
 
     // 添加或更新账号
     let account = modules::upsert_account(email.clone(), user_info.get_display_name(), token)?;
@@ -389,24 +414,32 @@ async fn import_from_refresh_token(
     Ok(account)
 }
 
-async fn import_from_local_state_db_logic() -> Result<models::Account, String> {
-    use base64::{engine::general_purpose, Engine as _};
-
+pub(super) async fn import_from_local_state_db_logic() -> Result<models::Account, String> {
     modules::logger::log_info("开始从本地 Antigravity IDE 客户端导入...");
+    let refresh_token = tokio::task::spawn_blocking(|| {
+        let path = modules::db::get_db_path()?;
+        read_state_db_refresh_token(&path, "Antigravity IDE")
+    })
+    .await
+    .map_err(|error| format!("读取 Antigravity IDE 登录状态失败: {error}"))??;
+    import_from_refresh_token(refresh_token, "Antigravity IDE state.vscdb").await
+}
 
-    // 读取 state.vscdb
-    let db_path = modules::db::get_db_path()?;
-    let conn =
-        rusqlite::Connection::open(&db_path).map_err(|e| format!("打开数据库失败: {}", e))?;
+fn read_state_db_refresh_token(path: &std::path::Path, client: &str) -> Result<String, String> {
+    use base64::{engine::general_purpose, Engine as _};
+    use rusqlite::{OpenFlags, OptionalExtension};
 
-    // 读取新版 Unified State Sync OAuth 数据
+    let conn = rusqlite::Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("打开 {client} 数据库失败: {error}"))?;
     let state_data: String = conn
         .query_row(
             "SELECT value FROM ItemTable WHERE key = ?",
             ["antigravityUnifiedStateSync.oauthToken"],
             |row| row.get(0),
         )
-        .map_err(|_| "未找到登录状态，请确保 Antigravity IDE 客户端已登录")?;
+        .optional()
+        .map_err(|error| format!("读取 {client} 登录状态失败: {error}"))?
+        .ok_or_else(|| format!("未找到登录状态，请确保 {client} 客户端已登录"))?;
 
     // Base64 解码
     let blob = general_purpose::STANDARD
@@ -421,27 +454,223 @@ async fn import_from_local_state_db_logic() -> Result<models::Account, String> {
         return Err("本地 refresh_token 为空".to_string());
     }
 
-    modules::logger::log_info(&format!(
-        "获取到本地 refresh_token (len={})",
-        refresh_token.len()
-    ));
+    Ok(refresh_token)
+}
 
-    import_from_refresh_token(refresh_token, "Antigravity state.vscdb").await
+fn nonempty_note_value(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn looks_like_google_refresh_token(value: &str) -> bool {
+    value.trim().starts_with("1//")
+}
+
+fn validate_delimited_email(email: &str) -> Result<(), String> {
+    if email.is_empty() || !email.contains('@') {
+        return Err("账号格式无效".to_string());
+    }
+    let (local, domain) = email
+        .split_once('@')
+        .ok_or_else(|| "账号格式无效".to_string())?;
+    if local.is_empty() || domain.is_empty() || !domain.contains('.') {
+        return Err("账号格式无效".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct DelimitedAccountLine {
+    email: String,
+    note_update: modules::account::AccountNoteUpdate,
+    refresh_token: Option<String>,
+}
+
+fn parse_delimited_account_line(line: &str) -> Result<DelimitedAccountLine, String> {
+    let parts: Vec<&str> = line.split("----").map(str::trim).collect();
+    if parts.len() < 3 || parts.len() > 5 {
+        return Err("待授权账号格式无效".to_string());
+    }
+    validate_delimited_email(parts[0])?;
+    let email = parts[0].to_string();
+    if parts.len() == 5 {
+        return Ok(DelimitedAccountLine {
+            email,
+            note_update: modules::account::AccountNoteUpdate {
+                note: None,
+                account_password: nonempty_note_value(parts[1]),
+                aux_email: nonempty_note_value(parts[2]),
+                two_factor_secret: nonempty_note_value(parts[3]),
+                phone_number: None,
+                mail_url: None,
+            },
+            refresh_token: nonempty_note_value(parts[4]),
+        });
+    }
+    if parts.len() == 4 && looks_like_google_refresh_token(parts[3]) {
+        return Ok(DelimitedAccountLine {
+            email,
+            note_update: modules::account::AccountNoteUpdate {
+                note: None,
+                account_password: nonempty_note_value(parts[1]),
+                two_factor_secret: nonempty_note_value(parts[2]),
+                phone_number: None,
+                mail_url: None,
+                aux_email: None,
+            },
+            refresh_token: nonempty_note_value(parts[3]),
+        });
+    }
+    Ok(DelimitedAccountLine {
+        email,
+        note_update: modules::account::AccountNoteUpdate {
+            note: None,
+            account_password: nonempty_note_value(parts[1]),
+            two_factor_secret: nonempty_note_value(parts[2]),
+            phone_number: None,
+            mail_url: parts.get(3).copied().and_then(nonempty_note_value),
+            aux_email: None,
+        },
+        refresh_token: None,
+    })
+}
+
+fn find_account_by_email(email: &str) -> Result<Option<models::Account>, String> {
+    Ok(modules::list_accounts()?
+        .into_iter()
+        .find(|account| account.email.eq_ignore_ascii_case(email)))
+}
+
+fn import_account_profile_only(
+    email: String,
+    note_update: modules::account::AccountNoteUpdate,
+) -> Result<models::Account, String> {
+    if let Some(existing) = find_account_by_email(&email)? {
+        return modules::account::update_account_note(&existing.id, note_update);
+    }
+    modules::account::create_pending_oauth_account(email, note_update)
+}
+
+async fn import_delimited_account_line(
+    parsed: DelimitedAccountLine,
+) -> Result<models::Account, String> {
+    if let Some(refresh_token) = parsed
+        .refresh_token
+        .as_deref()
+        .filter(|value| looks_like_google_refresh_token(value))
+        .map(str::to_string)
+    {
+        match modules::oauth::refresh_access_token(&refresh_token).await {
+            Ok(token_response) => {
+                let token = models::TokenData::new(
+                    token_response.access_token,
+                    token_response
+                        .refresh_token
+                        .unwrap_or_else(|| refresh_token.clone()),
+                    token_response.expires_in,
+                    Some(parsed.email.clone()),
+                    None,
+                    None,
+                )
+                .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token)
+                .with_granted_scopes(token_response.scope);
+                let account = modules::upsert_account(parsed.email.clone(), None, token)?;
+                return modules::account::update_account_note(&account.id, parsed.note_update);
+            }
+            Err(error) => {
+                modules::logger::log_error(&format!(
+                    "刷新 Token 失败 {}，改为只导入账号资料: {}",
+                    parsed.email, error
+                ));
+            }
+        }
+    }
+    import_account_profile_only(parsed.email, parsed.note_update)
 }
 
 /// 从 JSON 导入账号
 pub async fn import_from_json_logic(json_content: String) -> Result<Vec<models::Account>, String> {
     modules::logger::log_info("开始从 JSON 导入账号...");
 
+    let trimmed = json_content.trim();
+    if trimmed.contains("----") && !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        let mut imported = Vec::new();
+        for (index, line) in trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .enumerate()
+        {
+            let parsed = parse_delimited_account_line(line)
+                .map_err(|error| format!("第 {} 行{}", index + 1, error))?;
+            imported.push(import_delimited_account_line(parsed).await?);
+        }
+        modules::logger::log_info(&format!("分隔行导入完成，共导入 {} 个账号", imported.len()));
+        if !imported.is_empty() {
+            modules::websocket::broadcast_data_changed("import_from_json");
+        }
+        return Ok(imported);
+    }
+
     // 简化格式: [{"email": "xxx", "refresh_token": "..."}]
     #[derive(Debug, serde::Deserialize)]
     struct SimpleAccount {
-        email: String,
-        refresh_token: String,
+        #[serde(default)]
+        email: Option<String>,
+        #[serde(default, alias = "refreshToken")]
+        refresh_token: Option<String>,
+        #[serde(default, alias = "pendingOAuth")]
+        pending_oauth: bool,
+        #[serde(default, alias = "authorizationStatus")]
+        authorization_status: Option<String>,
         #[serde(default)]
         tags: Vec<String>,
-        #[serde(default)]
+        #[serde(
+            default,
+            alias = "account_note",
+            alias = "accountNote",
+            alias = "note",
+            alias = "remark"
+        )]
         notes: Option<String>,
+        #[serde(
+            default,
+            alias = "twoFactorSecret",
+            alias = "account_two_factor_secret",
+            alias = "accountTwoFactorSecret"
+        )]
+        two_factor_secret: Option<String>,
+        #[serde(default, alias = "accountPassword", alias = "password")]
+        account_password: Option<String>,
+        #[serde(
+            default,
+            alias = "phoneNumber",
+            alias = "account_phone_number",
+            alias = "accountPhoneNumber"
+        )]
+        phone_number: Option<String>,
+        #[serde(
+            default,
+            alias = "mailUrl",
+            alias = "mail_address",
+            alias = "mailAddress",
+            alias = "mail_query_url",
+            alias = "mailQueryUrl"
+        )]
+        mail_url: Option<String>,
+        #[serde(
+            default,
+            alias = "auxEmail",
+            alias = "backup_email",
+            alias = "backupEmail",
+            alias = "recovery_email",
+            alias = "recoveryEmail"
+        )]
+        aux_email: Option<String>,
     }
 
     // 尝试解析为简化格式数组
@@ -455,23 +684,87 @@ pub async fn import_from_json_logic(json_content: String) -> Result<Vec<models::
         let mut imported = Vec::new();
 
         for simple in accounts {
-            modules::logger::log_info(&format!("正在导入账号: {}", simple.email));
+            modules::logger::log_info(&format!(
+                "正在导入账号: {}",
+                simple.email.as_deref().unwrap_or("<auto>")
+            ));
 
+            let has_pending_authorization_status = simple
+                .authorization_status
+                .as_deref()
+                .map(str::trim)
+                .map(|value| {
+                    value.eq_ignore_ascii_case("pending")
+                        || value.eq_ignore_ascii_case("pending_oauth")
+                })
+                .unwrap_or(false);
+            if simple.pending_oauth
+                || has_pending_authorization_status
+                || simple
+                    .refresh_token
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+            {
+                let Some(email) = simple.email.clone().filter(|value| value.contains('@')) else {
+                    continue;
+                };
+                match modules::account::create_pending_oauth_account_with_tags(
+                    email,
+                    modules::account::AccountNoteUpdate {
+                        note: simple.notes,
+                        two_factor_secret: simple.two_factor_secret,
+                        account_password: simple.account_password,
+                        phone_number: simple.phone_number,
+                        mail_url: simple.mail_url,
+                        aux_email: simple.aux_email,
+                    },
+                    simple.tags,
+                ) {
+                    Ok(account) => imported.push(account),
+                    Err(error) => {
+                        modules::logger::log_error(&format!("保存待授权账号失败: {}", error))
+                    }
+                }
+                continue;
+            }
+            let refresh_token = simple.refresh_token.clone().unwrap_or_default();
             // 使用 refresh_token 获取 access_token
-            match modules::oauth::refresh_access_token(&simple.refresh_token).await {
+            match modules::oauth::refresh_access_token(&refresh_token).await {
                 Ok(token_response) => {
+                    let email = match simple
+                        .email
+                        .clone()
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        Some(email) => email,
+                        None => match modules::oauth::get_user_info(&token_response.access_token)
+                            .await
+                        {
+                            Ok(info) => info.email,
+                            Err(error) => {
+                                modules::logger::log_error(&format!(
+                                    "自动识别导入账号邮箱失败: {}",
+                                    error
+                                ));
+                                continue;
+                            }
+                        },
+                    };
                     // 构建 TokenData
                     let token = models::TokenData::new(
                         token_response.access_token,
-                        token_response.refresh_token.unwrap_or(simple.refresh_token),
+                        token_response.refresh_token.unwrap_or(refresh_token),
                         token_response.expires_in,
-                        Some(simple.email.clone()),
+                        Some(email.clone()),
                         None,
                         None,
                     )
-                    .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token);
+                    .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token)
+                    .with_granted_scopes(token_response.scope);
 
-                    match modules::upsert_account(simple.email.clone(), None, token) {
+                    match modules::upsert_account(email.clone(), None, token) {
                         Ok(mut new_account) => {
                             if !simple.tags.is_empty() {
                                 if let Ok(acc) = modules::account::update_account_tags(
@@ -481,11 +774,25 @@ pub async fn import_from_json_logic(json_content: String) -> Result<Vec<models::
                                     new_account = acc;
                                 }
                             }
-                            if let Some(notes) = simple.notes {
-                                if let Ok(acc) =
-                                    modules::account::update_account_notes(&new_account.id, notes)
-                                {
-                                    new_account = acc;
+                            let note_update = modules::account::AccountNoteUpdate {
+                                note: simple.notes,
+                                two_factor_secret: simple.two_factor_secret,
+                                account_password: simple.account_password,
+                                phone_number: simple.phone_number,
+                                mail_url: simple.mail_url,
+                                aux_email: simple.aux_email,
+                            };
+                            match modules::account::update_account_note(
+                                &new_account.id,
+                                note_update,
+                            ) {
+                                Ok(acc) => new_account = acc,
+                                Err(error) => {
+                                    modules::logger::log_error(&format!(
+                                        "保存账号备注失败 {}: {}",
+                                        new_account.email, error
+                                    ));
+                                    continue;
                                 }
                             }
                             modules::logger::log_info(&format!(
@@ -495,15 +802,16 @@ pub async fn import_from_json_logic(json_content: String) -> Result<Vec<models::
                             imported.push(new_account);
                         }
                         Err(e) => {
-                            modules::logger::log_error(&format!(
-                                "保存账号失败 {}: {}",
-                                simple.email, e
-                            ));
+                            modules::logger::log_error(&format!("保存账号失败 {}: {}", email, e));
                         }
                     }
                 }
                 Err(e) => {
-                    modules::logger::log_error(&format!("刷新 Token 失败 {}: {}", simple.email, e));
+                    modules::logger::log_error(&format!(
+                        "刷新 Token 失败 {}: {}",
+                        simple.email.as_deref().unwrap_or("<auto>"),
+                        e
+                    ));
                 }
             }
         }
@@ -533,10 +841,24 @@ pub async fn import_from_json_logic(json_content: String) -> Result<Vec<models::
                         new_account = acc;
                     }
                 }
-                if let Some(notes) = old_account.notes {
-                    if let Ok(acc) = modules::account::update_account_notes(&new_account.id, notes)
-                    {
-                        new_account = acc;
+                match modules::account::update_account_note(
+                    &new_account.id,
+                    modules::account::AccountNoteUpdate {
+                        note: old_account.notes,
+                        two_factor_secret: old_account.two_factor_secret,
+                        account_password: old_account.account_password,
+                        phone_number: old_account.phone_number,
+                        mail_url: old_account.mail_url,
+                        aux_email: old_account.aux_email,
+                    },
+                ) {
+                    Ok(acc) => new_account = acc,
+                    Err(error) => {
+                        modules::logger::log_error(&format!(
+                            "保存账号备注失败 {}: {}",
+                            new_account.email, error
+                        ));
+                        continue;
                     }
                 }
                 modules::logger::log_info(&format!("导入账号: {}", new_account.email));
@@ -662,8 +984,24 @@ pub async fn import_from_files_logic(file_paths: Vec<String>) -> Result<FileImpo
             );
         }
 
+        let Some(refresh_token) = entry.refresh_token else {
+            let email = entry.email.unwrap_or_default();
+            match modules::account::create_pending_oauth_account_with_tags(
+                email.clone(),
+                entry.note_update,
+                entry.tags,
+            ) {
+                Ok(account) => imported.push(account),
+                Err(error) => {
+                    modules::logger::log_error(&format!("保存待授权账号失败 {}: {}", email, error));
+                    failed.push(FileImportFailure { email, error });
+                }
+            }
+            continue;
+        };
+
         // 使用 refresh_token 获取 access_token
-        match modules::oauth::refresh_access_token(&entry.refresh_token).await {
+        match modules::oauth::refresh_access_token(&refresh_token).await {
             Ok(token_response) => {
                 // 尝试获取用户信息以确定 email
                 let email = if let Some(ref e) = entry.email {
@@ -683,13 +1021,14 @@ pub async fn import_from_files_logic(file_paths: Vec<String>) -> Result<FileImpo
 
                 let token = models::TokenData::new(
                     token_response.access_token,
-                    token_response.refresh_token.unwrap_or(entry.refresh_token),
+                    token_response.refresh_token.unwrap_or(refresh_token),
                     token_response.expires_in,
                     Some(email.clone()),
                     None,
                     None,
                 )
-                .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token);
+                .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token)
+                .with_granted_scopes(token_response.scope);
 
                 match modules::upsert_account(email.clone(), None, token) {
                     Ok(mut new_account) => {
@@ -700,11 +1039,16 @@ pub async fn import_from_files_logic(file_paths: Vec<String>) -> Result<FileImpo
                                 new_account = acc;
                             }
                         }
-                        if let Some(notes) = entry.notes {
-                            if let Ok(acc) =
-                                modules::account::update_account_notes(&new_account.id, notes)
-                            {
-                                new_account = acc;
+                        match modules::account::update_account_note(
+                            &new_account.id,
+                            entry.note_update,
+                        ) {
+                            Ok(acc) => new_account = acc,
+                            Err(error) => {
+                                let msg = format!("保存账号备注失败: {}", error);
+                                modules::logger::log_error(&format!("{}: {}", email, msg));
+                                failed.push(FileImportFailure { email, error: msg });
+                                continue;
                             }
                         }
                         modules::logger::log_info(&format!("导入账号成功: {}", new_account.email));
@@ -744,9 +1088,9 @@ pub async fn import_from_files_logic(file_paths: Vec<String>) -> Result<FileImpo
 
 struct ImportEntry {
     email: Option<String>,
-    refresh_token: String,
+    refresh_token: Option<String>,
     tags: Vec<String>,
-    notes: Option<String>,
+    note_update: modules::account::AccountNoteUpdate,
 }
 
 /// 从 JSON 值中提取 ImportEntry
@@ -755,6 +1099,12 @@ fn extract_import_entry(
     fallback_email: &Option<String>,
 ) -> Option<ImportEntry> {
     let obj = value.as_object()?;
+
+    let pending_oauth = obj
+        .get("pending_oauth")
+        .or_else(|| obj.get("pendingOAuth"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
 
     // 提取 refresh_token：顶层 或 token.refresh_token
     let refresh_token = obj
@@ -766,7 +1116,12 @@ fn extract_import_entry(
                 .and_then(|v| v.as_str())
         })
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty());
+    let refresh_token = if pending_oauth {
+        None
+    } else {
+        Some(refresh_token?)
+    };
 
     // 提取 email：顶层
     let email = obj
@@ -787,17 +1142,55 @@ fn extract_import_entry(
         })
         .unwrap_or_default();
 
-    let notes = obj
-        .get("notes")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let read_string = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| obj.get(*key).and_then(|value| value.as_str()))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let notes = read_string(&["notes", "note", "account_note", "accountNote", "remark"]);
+    let two_factor_secret = read_string(&[
+        "two_factor_secret",
+        "twoFactorSecret",
+        "account_two_factor_secret",
+        "accountTwoFactorSecret",
+    ]);
+    let account_password = read_string(&["account_password", "accountPassword", "password"]);
+    let phone_number = read_string(&[
+        "phone_number",
+        "phoneNumber",
+        "account_phone_number",
+        "accountPhoneNumber",
+    ]);
+    let mail_url = read_string(&[
+        "mail_url",
+        "mailUrl",
+        "mail_address",
+        "mailAddress",
+        "mail_query_url",
+        "mailQueryUrl",
+    ]);
+    let aux_email = read_string(&[
+        "aux_email",
+        "auxEmail",
+        "backup_email",
+        "backupEmail",
+        "recovery_email",
+        "recoveryEmail",
+    ]);
 
     Some(ImportEntry {
         email,
         refresh_token,
         tags,
-        notes,
+        note_update: modules::account::AccountNoteUpdate {
+            note: notes,
+            two_factor_secret,
+            account_password,
+            phone_number,
+            mail_url,
+            aux_email,
+        },
     })
 }
 
@@ -847,7 +1240,8 @@ pub async fn import_from_extension_credentials(
                     item.project_id.clone(),
                     None,
                 )
-                .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token);
+                .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token)
+                .with_granted_scopes(token_response.scope);
 
                 match modules::add_account(
                     user_info.email.clone(),
@@ -888,7 +1282,7 @@ pub async fn import_from_extension_credentials(
         );
         match modules::fetch_quota_with_fresh_token(&mut account, true).await {
             Ok(quota) => {
-                if let Err(e) = modules::update_account_quota(&account_id, quota) {
+                if let Err(e) = modules::update_account_quota(&account, quota) {
                     modules::logger::log_warn(&format!(
                         "导入后刷新订阅失败 {}: {}",
                         account.email, e
@@ -906,4 +1300,54 @@ pub async fn import_from_extension_credentials(
     }
 
     Ok(imported_count)
+}
+
+pub(crate) fn serialize_accounts_for_export(
+    accounts: Vec<models::Account>,
+) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct SimpleAccount {
+        email: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        refresh_token: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pending_oauth: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        two_factor_secret: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_password: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phone_number: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mail_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aux_email: Option<String>,
+    }
+
+    let simplified: Vec<SimpleAccount> = accounts
+        .into_iter()
+        .map(|account| SimpleAccount {
+            email: account.email,
+            refresh_token: (!account.pending_oauth
+                && !account.token.refresh_token.trim().is_empty())
+            .then_some(account.token.refresh_token),
+            pending_oauth: account.pending_oauth,
+            tags: account.tags,
+            notes: account.notes,
+            two_factor_secret: account.two_factor_secret,
+            account_password: account.account_password,
+            phone_number: account.phone_number,
+            mail_url: account.mail_url,
+            aux_email: account.aux_email,
+        })
+        .collect();
+
+    let json =
+        serde_json::to_string_pretty(&simplified).map_err(|e| format!("序列化失败: {}", e))?;
+
+    Ok(json)
 }

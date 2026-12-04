@@ -159,7 +159,10 @@ pub async fn inject_zed_account(app: AppHandle, account_id: String) -> Result<St
     ));
 
     let account = zed_account::inject_account(&account_id)?;
-    let restart_result = zed_instance::restart_default_session();
+    zed_account::touch_last_used(&account_id)?;
+    let restart_result = crate::modules::platform_account_proxy::launch(
+        "zed", Some(&account_id), zed_instance::restart_default_session,
+    ).await;
     let _ = crate::modules::tray::update_tray_menu(&app);
 
     match restart_result {
@@ -173,12 +176,12 @@ pub async fn inject_zed_account(app: AppHandle, account_id: String) -> Result<St
             Ok(format!("切换完成: {}", account.github_login))
         }
         Err(err) => {
-            if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 Zed 失败") {
+            if err.starts_with("APP_PATH_NOT_FOUND:") {
                 let _ = app.emit(
                     "app:path_missing",
                     serde_json::json!({
                         "app": "zed",
-                        "retry": { "kind": "switchAccount", "accountId": account_id }
+                        "retry": { "kind": "launchOnly" }
                     }),
                 );
                 logger::log_warn(&format!(
@@ -201,7 +204,7 @@ pub async fn zed_logout_current_account(app: AppHandle) -> Result<String, String
     match restart_result {
         Ok(_) => Ok("已退出当前 Zed 账号".to_string()),
         Err(err) => {
-            if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 Zed 失败") {
+            if err.starts_with("APP_PATH_NOT_FOUND:") {
                 let _ = app.emit(
                     "app:path_missing",
                     serde_json::json!({
@@ -222,8 +225,9 @@ pub fn zed_get_runtime_status() -> Result<ZedRuntimeStatus, String> {
 }
 
 #[tauri::command]
-pub fn zed_start_default_session() -> Result<ZedRuntimeStatus, String> {
-    zed_instance::start_default_session()
+pub async fn zed_start_default_session() -> Result<ZedRuntimeStatus, String> {
+    let account = zed_account::resolve_current_account_id();
+    crate::modules::platform_account_proxy::launch("zed", account.as_deref(), zed_instance::start_default_session).await
 }
 
 #[tauri::command]
@@ -232,8 +236,9 @@ pub fn zed_stop_default_session() -> Result<ZedRuntimeStatus, String> {
 }
 
 #[tauri::command]
-pub fn zed_restart_default_session() -> Result<ZedRuntimeStatus, String> {
-    zed_instance::restart_default_session()
+pub async fn zed_restart_default_session() -> Result<ZedRuntimeStatus, String> {
+    let account = zed_account::resolve_current_account_id();
+    crate::modules::platform_account_proxy::launch("zed", account.as_deref(), zed_instance::restart_default_session).await
 }
 
 #[tauri::command]

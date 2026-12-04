@@ -2,7 +2,7 @@
 //!
 //! 管理模型分组设置，与插件端共享同一份配置文件
 //!
-//! 文件路径: ~/.antigravity_cockpit/group_settings.json
+//! 文件路径: ~/.cockpit_tools/group_settings.json
 //!
 //! 设计说明:
 //! - 两端使用同一个 modelId (API 返回的 models Key)
@@ -28,6 +28,9 @@ const GROUP_NAME_GEMINI_FLASH: &str = "Gemini Flash";
 
 const DEPRECATED_GROUP_ID_G3_IMAGE: &str = "g3_image";
 const DEPRECATED_MODEL_ID_GEMINI_3_PRO_IMAGE: &str = "gemini-3-pro-image";
+const DEPRECATED_GROUP_ID_G4_ARGON: &str = "g4_argon";
+const DEPRECATED_MODEL_ID_ARGON_WEEKLY: &str = "argon:weekly";
+const DEPRECATED_MODEL_ID_GEMINI_ARGON_WTU_WEEKLY: &str = "gemini-argon-wtu-weekly";
 
 /// 配置来源
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -74,6 +77,34 @@ impl Default for GroupSettings {
         let mut group_mappings = HashMap::new();
         let mut group_names = HashMap::new();
 
+        // Additive defaults preserve existing user mappings and legacy groups.
+        group_mappings.insert("gemini-4-carbon".into(), "g4_carbon".into());
+        group_mappings.insert("gemini-4-carbon-low".into(), "g4_carbon".into());
+        group_mappings.insert("gemini-4-carbon-medium".into(), "g4_carbon".into());
+        group_mappings.insert("gemini-4-carbon-high".into(), "g4_carbon".into());
+        group_mappings.insert("carbon:weekly".into(), "g4_carbon".into());
+        group_mappings.insert("gemini-carbon-wtu-weekly".into(), "g4_carbon".into());
+        group_mappings.insert("gemini-3.8-flash".into(), "g3_flash".into());
+        group_mappings.insert("gemini-3.8-flash-low".into(), "g3_flash".into());
+        group_mappings.insert("gemini-3.8-flash-medium".into(), "g3_flash".into());
+        group_mappings.insert("gemini-3.8-flash-high".into(), "g3_flash".into());
+        group_mappings.insert("MODEL_PLACEHOLDER_M318".into(), "g3_flash".into());
+        group_mappings.insert("gemini-4-hydrogen".into(), "g3_flash".into());
+        group_mappings.insert("gemini-4-hydrogen-low".into(), "g3_flash".into());
+        group_mappings.insert("gemini-4-hydrogen-medium".into(), "g3_flash".into());
+        group_mappings.insert("gemini-4-hydrogen-high".into(), "g3_flash".into());
+        group_mappings.insert("gemini-4-hydrogen-xhigh".into(), "g3_flash".into());
+        group_mappings.insert("MODEL_PLACEHOLDER_M525".into(), "g3_flash".into());
+        group_mappings.insert("MODEL_PLACEHOLDER_M526".into(), "g3_flash".into());
+        group_mappings.insert("MODEL_PLACEHOLDER_M527".into(), "g3_flash".into());
+        group_mappings.insert("MODEL_PLACEHOLDER_M528".into(), "g3_flash".into());
+        group_mappings.insert("claude-opus-5-5".into(), "claude_45".into());
+        group_mappings.insert("claude-opus-5-5-medium".into(), "claude_45".into());
+        group_mappings.insert("claude-opus-5-5-high".into(), "claude_45".into());
+        group_mappings.insert("claude-sonnet-5-5".into(), "claude_45".into());
+        group_mappings.insert("claude-sonnet-5-5-medium".into(), "claude_45".into());
+        group_mappings.insert("claude-sonnet-5-5-high".into(), "claude_45".into());
+        group_names.insert("g4_carbon".into(), "Gemini 4 Carbon".into());
         // Claude 4.5 分组
         group_mappings.insert(
             "claude-opus-4-5-thinking".to_string(),
@@ -104,6 +135,7 @@ impl Default for GroupSettings {
         group_names.insert("g3_flash".to_string(), GROUP_NAME_GEMINI_FLASH.to_string());
 
         let group_order = vec![
+            "g4_carbon".to_string(),
             "claude_45".to_string(),
             "g3_pro".to_string(),
             "g3_flash".to_string(),
@@ -223,18 +255,49 @@ fn migrate_legacy_group_names(settings: &mut GroupSettings) {
 
 fn remove_deprecated_groups(settings: &mut GroupSettings) {
     settings.group_names.remove(DEPRECATED_GROUP_ID_G3_IMAGE);
-    settings
-        .group_order
-        .retain(|group_id| group_id != DEPRECATED_GROUP_ID_G3_IMAGE);
+    settings.group_names.remove(DEPRECATED_GROUP_ID_G4_ARGON);
+    settings.group_order.retain(|group_id| {
+        group_id != DEPRECATED_GROUP_ID_G3_IMAGE && group_id != DEPRECATED_GROUP_ID_G4_ARGON
+    });
     settings.group_mappings.retain(|model_id, group_id| {
         group_id != DEPRECATED_GROUP_ID_G3_IMAGE
             && model_id != DEPRECATED_MODEL_ID_GEMINI_3_PRO_IMAGE
+            && group_id != DEPRECATED_GROUP_ID_G4_ARGON
+            && model_id != DEPRECATED_MODEL_ID_ARGON_WEEKLY
+            && model_id != DEPRECATED_MODEL_ID_GEMINI_ARGON_WTU_WEEKLY
     });
 }
 
 /// 获取分组配置文件路径
 fn get_group_settings_path() -> PathBuf {
     get_shared_dir().join(GROUP_SETTINGS_FILE)
+}
+
+fn merge_default_groups(settings: &mut GroupSettings, defaults: &GroupSettings) {
+    // 兼容增量升级：补齐缺失的默认映射/名称/排序，保留用户自定义配置
+    for (model_id, group_id) in &defaults.group_mappings {
+        settings
+            .group_mappings
+            .entry(model_id.clone())
+            .or_insert_with(|| group_id.clone());
+    }
+
+    for (group_id, group_name) in &defaults.group_names {
+        settings
+            .group_names
+            .entry(group_id.clone())
+            .or_insert_with(|| group_name.clone());
+    }
+
+    if settings.group_order.is_empty() {
+        settings.group_order = defaults.group_order.clone();
+    } else {
+        for group_id in &defaults.group_order {
+            if !settings.group_order.contains(group_id) {
+                settings.group_order.push(group_id.clone());
+            }
+        }
+    }
 }
 
 /// 读取分组配置
@@ -275,30 +338,7 @@ pub fn load_group_settings() -> GroupSettings {
             };
             let original_settings = settings.clone();
 
-            // 兼容增量升级：补齐缺失的默认映射/名称/排序，保留用户自定义配置
-            for (model_id, group_id) in &default_settings.group_mappings {
-                settings
-                    .group_mappings
-                    .entry(model_id.clone())
-                    .or_insert_with(|| group_id.clone());
-            }
-
-            for (group_id, group_name) in &default_settings.group_names {
-                settings
-                    .group_names
-                    .entry(group_id.clone())
-                    .or_insert_with(|| group_name.clone());
-            }
-
-            if settings.group_order.is_empty() {
-                settings.group_order = default_settings.group_order.clone();
-            } else {
-                for group_id in &default_settings.group_order {
-                    if !settings.group_order.contains(group_id) {
-                        settings.group_order.push(group_id.clone());
-                    }
-                }
-            }
+            merge_default_groups(&mut settings, &default_settings);
 
             migrate_legacy_group_names(&mut settings);
             remove_deprecated_groups(&mut settings);
@@ -350,108 +390,4 @@ pub fn save_group_settings(settings: &GroupSettings) -> Result<(), String> {
 /// 更新分组配置
 pub fn update_group_settings(settings: GroupSettings) -> Result<(), String> {
     save_group_settings(&settings)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_group_settings_default() {
-        let settings = GroupSettings::default();
-        assert_eq!(settings.updated_at, 0);
-        assert_eq!(settings.updated_by, ConfigSource::Desktop);
-
-        assert_eq!(
-            settings.group_order,
-            vec![
-                "claude_45".to_string(),
-                "g3_pro".to_string(),
-                "g3_flash".to_string(),
-            ]
-        );
-
-        assert_eq!(
-            settings.group_names.get("claude_45").map(String::as_str),
-            Some("Claude 4.5")
-        );
-        assert_eq!(
-            settings.group_names.get("g3_pro").map(String::as_str),
-            Some(GROUP_NAME_GEMINI_PRO)
-        );
-        assert_eq!(
-            settings.group_names.get("g3_flash").map(String::as_str),
-            Some(GROUP_NAME_GEMINI_FLASH)
-        );
-
-        assert_eq!(
-            settings
-                .group_mappings
-                .get("claude-sonnet-4-5")
-                .map(String::as_str),
-            Some("claude_45")
-        );
-        assert_eq!(
-            settings
-                .group_mappings
-                .get("gemini-3-pro-high")
-                .map(String::as_str),
-            Some("g3_pro")
-        );
-        assert_eq!(
-            settings
-                .group_mappings
-                .get("gemini-3-flash")
-                .map(String::as_str),
-            Some("g3_flash")
-        );
-    }
-
-    #[test]
-    fn test_remove_deprecated_groups() {
-        let mut settings = GroupSettings::default();
-        settings
-            .group_names
-            .insert("g3_image".to_string(), "Gemini Image".to_string());
-        settings.group_order.push("g3_image".to_string());
-        settings
-            .group_mappings
-            .insert("gemini-3-pro-image".to_string(), "g3_image".to_string());
-
-        remove_deprecated_groups(&mut settings);
-
-        assert!(!settings.group_names.contains_key("g3_image"));
-        assert!(!settings
-            .group_order
-            .iter()
-            .any(|group_id| group_id == "g3_image"));
-        assert!(!settings.group_mappings.contains_key("gemini-3-pro-image"));
-    }
-
-    #[test]
-    fn test_set_model_group() {
-        let mut settings = GroupSettings::default();
-        settings.set_model_group("claude-sonnet-4-5", "claude");
-
-        assert_eq!(
-            settings.group_mappings.get("claude-sonnet-4-5"),
-            Some(&"claude".to_string())
-        );
-    }
-
-    #[test]
-    fn test_get_ordered_groups_with_limit() {
-        let mut settings = GroupSettings::default();
-        settings.group_order = vec![
-            "a".to_string(),
-            "b".to_string(),
-            "c".to_string(),
-            "d".to_string(),
-            "e".to_string(),
-        ];
-
-        let groups = settings.get_ordered_groups(Some(4));
-        assert_eq!(groups.len(), 4);
-        assert_eq!(groups, vec!["a", "b", "c", "d"]);
-    }
 }

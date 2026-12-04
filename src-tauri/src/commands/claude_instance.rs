@@ -66,6 +66,7 @@ struct ClaudeCliLaunchContext {
     working_dir: Option<String>,
     extra_args: String,
     use_config_env: bool,
+    bind_account_id: Option<String>,
 }
 
 fn is_profile_initialized(user_data_dir: &str) -> bool {
@@ -135,10 +136,14 @@ fn inject_bound_account_for_cli_instance_start(
         );
     }
 
-    if let Some(config_dir) = config_dir {
-        let _ =
-            modules::claude_account::sync_cli_account_from_config_dir_if_same(bind_id, config_dir)?;
-    }
+    let effective_config_dir = match config_dir {
+        Some(path) => path.to_path_buf(),
+        None => modules::claude_account::get_default_claude_code_config_dir()?,
+    };
+    let _ = modules::claude_account::sync_cli_account_from_config_dir_if_same(
+        bind_id,
+        &effective_config_dir,
+    )?;
     modules::claude_account::inject_to_claude_config(bind_id, config_dir)?;
     crate::modules::provider_current_state::set_current_account_id(
         "claude_code_account",
@@ -149,6 +154,27 @@ fn inject_bound_account_for_cli_instance_start(
 
 fn is_cli_launch_mode(mode: &InstanceLaunchMode) -> bool {
     matches!(mode, InstanceLaunchMode::Cli)
+}
+
+#[tauri::command]
+pub async fn claude_apply_cli_account_to_user_config(
+    app: tauri::AppHandle,
+    account_id: String,
+) -> Result<(), String> {
+    if account_id.trim().is_empty() {
+        return Err(modules::i18n::translate(
+            &modules::config::get_user_config().language,
+            "instances.quota.accountMissing",
+            &[],
+        ));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        inject_bound_account_for_cli_instance_start(None, Some(&account_id))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let _ = modules::tray::update_tray_menu(&app);
+    Ok(())
 }
 
 fn default_user_data_dir_for_launch_mode(
@@ -201,6 +227,7 @@ fn resolve_cli_launch_context(instance_id: &str) -> Result<ClaudeCliLaunchContex
             working_dir: default_settings.working_dir,
             extra_args: default_settings.extra_args,
             use_config_env: false,
+            bind_account_id: default_settings.bind_account_id,
         });
     }
 
@@ -218,19 +245,26 @@ fn resolve_cli_launch_context(instance_id: &str) -> Result<ClaudeCliLaunchContex
         working_dir: instance.working_dir,
         extra_args: instance.extra_args,
         use_config_env: true,
+        bind_account_id: instance.bind_account_id,
     })
 }
 
-fn build_cli_launch_command(context: &ClaudeCliLaunchContext) -> String {
-    let env = std::collections::BTreeMap::new();
-    crate::commands::claude::build_claude_cli_command_for_context(
+async fn build_cli_launch_command(context: &ClaudeCliLaunchContext) -> Result<String, String> {
+    let env = modules::platform_account_proxy::launch(
+        "claude", context.bind_account_id.as_deref(), || Ok(
+            modules::platform_account_proxy::launch_environment().into_iter()
+                .map(|(key, value)| (key.to_owned(), value)).collect(),
+        ),
+    ).await?;
+    Ok(crate::commands::claude::build_claude_cli_command_for_context(
         context.working_dir.as_deref(),
         context
             .use_config_env
             .then_some(context.user_data_dir.as_str()),
         &context.extra_args,
         &env,
-    )
+        &super::cli_launch_path::resolve_claude_cli()?,
+    ))
 }
 
 fn prepare_cli_instance_config(
@@ -410,10 +444,27 @@ pub async fn claude_delete_instance(instance_id: String) -> Result<(), String> {
 pub async fn claude_start_instance(
     instance_id: String,
 ) -> Result<ClaudeInstanceProfileView, String> {
+    let lookup_id = instance_id.clone();
+    let account = tauri::async_runtime::spawn_blocking(move || {
+        if lookup_id == DEFAULT_INSTANCE_ID {
+            return modules::claude_instance::load_default_settings().map(|settings| settings.bind_account_id);
+        }
+        modules::claude_instance::load_instance_store()?.instances.into_iter()
+            .find(|item| item.id == lookup_id).map(|item| item.bind_account_id)
+            .ok_or_else(|| "实例不存在".to_owned())
+    }).await.map_err(|error| error.to_string())??;
+    let proxy = modules::platform_account_proxy::launch_url("claude", account.as_deref()).await?;
+    tauri::async_runtime::spawn_blocking(move || start_claude_instance_impl(instance_id, account, proxy))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn start_claude_instance_impl(instance_id: String, account: Option<String>, proxy: Option<String>) -> Result<ClaudeInstanceProfileView, String> {
     modules::logger::log_info(&format!("开始启动 Claude 实例: {}", instance_id));
 
     if instance_id == DEFAULT_INSTANCE_ID {
         let default_settings = modules::claude_instance::load_default_settings()?;
+        if default_settings.bind_account_id != account { return Err("PROXY_BINDING_CHANGED".into()); }
         let default_dir = default_user_data_dir_for_launch_mode(&default_settings.launch_mode)?;
         let default_dir_str = default_dir.to_string_lossy().to_string();
 
@@ -443,9 +494,12 @@ pub async fn claude_start_instance(
         )?;
 
         let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
-        let pid = modules::claude_instance::start_claude_default_with_args_with_new_window(
+        let pid = modules::platform_account_proxy::with_launch_proxy(
+            proxy,
+            || modules::claude_instance::start_claude_default_with_args_with_new_window(
             &extra_args,
             false,
+        ),
         )?;
         let _ = modules::claude_instance::update_default_pid(Some(pid))?;
         let running = modules::claude_instance::resolve_claude_pid(Some(pid), None).is_some();
@@ -478,6 +532,7 @@ pub async fn claude_start_instance(
         ));
     }
 
+    if instance.bind_account_id != account { return Err("PROXY_BINDING_CHANGED".into()); }
     modules::claude_instance::ensure_claude_multi_instance_launch_path_configured()?;
 
     if let Some(pid) = modules::claude_instance::resolve_claude_pid(
@@ -496,10 +551,13 @@ pub async fn claude_start_instance(
     )?;
 
     let extra_args = modules::process::parse_extra_args(&instance.extra_args);
-    let pid = modules::claude_instance::start_claude_with_args_with_new_window(
+    let pid = modules::platform_account_proxy::with_launch_proxy(
+        proxy,
+        || modules::claude_instance::start_claude_with_args_with_new_window(
         &instance.user_data_dir,
         &extra_args,
         true,
+    ),
     )?;
     let updated = modules::claude_instance::update_instance_after_start(&instance.id, pid)?;
     let running =
@@ -651,10 +709,11 @@ pub async fn claude_get_instance_launch_command(
     instance_id: String,
 ) -> Result<ClaudeInstanceLaunchInfo, String> {
     let context = resolve_cli_launch_context(&instance_id)?;
+    let launch_command = build_cli_launch_command(&context).await?;
     prepare_cli_instance_config(&instance_id, &context)?;
     Ok(ClaudeInstanceLaunchInfo {
         instance_id,
-        launch_command: build_cli_launch_command(&context),
+        launch_command,
         user_data_dir: context.user_data_dir,
     })
 }
@@ -665,7 +724,7 @@ pub async fn claude_execute_instance_launch_command(
     terminal: Option<String>,
 ) -> Result<String, String> {
     let context = resolve_cli_launch_context(&instance_id)?;
+    let command = build_cli_launch_command(&context).await?;
     prepare_cli_instance_config(&instance_id, &context)?;
-    let command = build_cli_launch_command(&context);
     crate::commands::claude::execute_claude_cli_command(&command, terminal)
 }

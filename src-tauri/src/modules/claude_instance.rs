@@ -146,27 +146,7 @@ pub fn get_default_claude_cli_config_dir() -> Result<PathBuf, String> {
 }
 
 pub fn get_default_instances_root_dir() -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/claude"));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let appdata =
-            std::env::var("APPDATA").map_err(|_| "无法获取 APPDATA 环境变量".to_string())?;
-        return Ok(PathBuf::from(appdata).join(".antigravity_cockpit\\instances\\claude"));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/claude"));
-    }
-
-    #[allow(unreachable_code)]
-    Err("Claude 应用多开仅支持 macOS、Windows 和 Linux".to_string())
+    crate::modules::data_paths::managed_instances_root_dir("claude")
 }
 
 pub fn get_instance_defaults() -> Result<InstanceDefaults, String> {
@@ -222,6 +202,9 @@ fn resolve_copy_source_config_dir(
 }
 
 pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, String> {
+    let directory_preexisted = std::path::Path::new(params.user_data_dir.trim()).exists();
+    let creation_mode = params.init_mode.clone().unwrap_or_else(|| "copy".to_string());
+    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let _lock = CLAUDE_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
@@ -281,11 +264,8 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         user_data_dir,
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
-        bind_account_id: if create_empty {
-            None
-        } else {
-            params.bind_account_id
-        },
+        bind_account_id: params.bind_account_id,
+        model_routing: None,
         launch_mode,
         app_speed: crate::models::codex::CodexAppSpeed::Standard,
         created_at: Utc::now().timestamp_millis(),
@@ -293,6 +273,9 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         last_pid: None,
     };
 
+    crate::modules::instance_directory_ownership::record_creation(
+        std::path::Path::new(&instance.user_data_dir), &instance.id, &creation_mode, directory_preexisted,
+    )?;
     store.instances.push(instance.clone());
     save_instance_store(&store)?;
     Ok(instance)
@@ -347,6 +330,7 @@ pub fn update_instance(params: UpdateInstanceParams) -> Result<InstanceProfile, 
 }
 
 pub fn delete_instance(instance_id: &str) -> Result<(), String> {
+    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let _lock = CLAUDE_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
@@ -674,7 +658,7 @@ fn format_command_preview(command: &Command) -> String {
     modules::process::summarize_text_for_process_log(&preview, 600)
 }
 
-fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<u32> {
     let preview = format_command_preview(cmd);
     if command_trace_enabled() {
         modules::logger::log_info(&format!("[CmdTrace][Claude] EXEC {}", preview));
@@ -697,7 +681,7 @@ fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<std::process::
             )),
         }
     }
-    result
+    result.map(modules::process::background_child_pid)
 }
 
 fn normalize_custom_path(value: &str) -> Option<String> {
@@ -1080,9 +1064,10 @@ fn scan_claude_exe_under_root(
 }
 
 #[cfg(target_os = "windows")]
-fn scan_windows_start_apps_for_claude(
+pub(super) fn scan_windows_start_apps_for_claude(
     candidates: &mut Vec<ClaudeDesktopLaunchCandidate>,
     seen: &mut HashSet<String>,
+    timeout: std::time::Duration,
 ) {
     use std::os::windows::process::CommandExt;
 
@@ -1098,8 +1083,7 @@ fn scan_windows_start_apps_for_claude(
         ])
         .creation_flags(0x08000000)
         .stdin(Stdio::null());
-    let output =
-        modules::process_timeout::output_with_timeout(&mut command, WINDOWS_CLAUDE_PROBE_TIMEOUT);
+    let output = modules::process_timeout::output_with_timeout(&mut command, timeout);
     let Ok(output) = output else {
         return;
     };
@@ -1225,7 +1209,7 @@ pub fn scan_claude_desktop_launch_targets(
         }
     }
 
-    scan_windows_start_apps_for_claude(&mut candidates, &mut seen);
+    scan_windows_start_apps_for_claude(&mut candidates, &mut seen, WINDOWS_CLAUDE_PROBE_TIMEOUT);
 
     candidates
 }
@@ -1471,6 +1455,54 @@ fn resolve_expected_claude_launch_path_for_match() -> Option<String> {
             None
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn windows_store_desktop_profile_dir() -> Option<PathBuf> {
+    let root = dirs::data_local_dir()?.join("Claude-Data");
+    if !root.is_dir() {
+        return None;
+    }
+    let profile_name = match resolve_claude_windows_launch_target() {
+        Ok(ClaudeWindowsLaunchTarget::ShellApp(target)) => {
+            let family = target.rsplit('\\').next()?.split_once('!')?.0;
+            Some(family.to_ascii_lowercase())
+        }
+        Ok(ClaudeWindowsLaunchTarget::Executable(path)) => path.ancestors().find_map(|ancestor| {
+            let name = ancestor.file_name()?.to_str()?.to_ascii_lowercase();
+            let (product, publisher) = name.rsplit_once("__")?;
+            product.starts_with("claude_").then(|| format!("claude_{publisher}"))
+        }),
+        Err(_) => Some("claude_pzs8sxrjxfjjc".to_string()),
+    };
+    if let Some(profile_name) = profile_name {
+        let publisher = profile_name.strip_prefix("claude_")?;
+        if publisher.is_empty() || !publisher.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            return None;
+        }
+        // The Store family identifies the same profile before and after
+        // shutdown. Do not choose another publisher's profile by timestamps.
+        let profile = root.join(profile_name);
+        return profile.is_dir().then_some(profile);
+    }
+    // A configured executable can also be the running Store program itself.
+    // Accept only the actual command line for the matched desktop process.
+    let root = PathBuf::from(normalize_path_for_compare(root.to_str()?));
+    let mut profiles = collect_claude_process_entries()
+        .into_iter()
+        .filter_map(|(_, dir)| dir.map(PathBuf::from))
+        .filter(|dir| {
+            dir.parent() == Some(root.as_path())
+                && dir.file_name().and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("claude_"))
+        })
+        .collect::<Vec<_>>();
+    profiles.sort_unstable();
+    profiles.dedup();
+    if profiles.len() == 1 {
+        return profiles.pop();
+    }
+    None
 }
 
 pub fn collect_claude_process_entries() -> Vec<(u32, Option<String>)> {
@@ -1748,24 +1780,30 @@ fn spawn_claude_windows(
             command
         }
     };
-    crate::modules::process::apply_managed_proxy_env_to_command(&mut cmd);
+    crate::modules::process::apply_platform_proxy_env_to_command(&mut cmd, "claude");
     cmd.creation_flags(0x08000000);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(target) = target {
         cmd.env(CLAUDE_USER_DATA_DIR_ENV, target);
-        cmd.arg("--user-data-dir").arg(target);
+        cmd.arg(format!("--user-data-dir={}", target));
     }
     if use_new_window {
         cmd.arg("--new-window");
     }
-    for arg in extra_args {
+    let proxy_args = match launch_target {
+        ClaudeWindowsLaunchTarget::Executable(_) => {
+            crate::modules::process::platform_electron_launch_args(extra_args, "claude")
+        }
+        ClaudeWindowsLaunchTarget::ShellApp(_) => Vec::new(),
+    };
+    for arg in &proxy_args {
         if !arg.trim().is_empty() {
             cmd.arg(arg.trim());
         }
     }
-    let child =
+    let pid =
         spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Claude 失败: {}", e))?;
     if matches!(launch_target, ClaudeWindowsLaunchTarget::ShellApp(_)) {
         let probe_started = std::time::Instant::now();
@@ -1778,11 +1816,11 @@ fn spawn_claude_windows(
         }
         modules::logger::log_warn(&format!(
             "[Claude Start] Windows shell app target launched but no Claude.exe PID matched in 6s; explorer pid={}",
-            child.id()
+            pid
         ));
         return Err("Claude Desktop 已发起启动，但 6 秒内未匹配到真实 Claude.exe 进程".to_string());
     }
-    Ok(child.id())
+    Ok(pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -1799,7 +1837,7 @@ fn spawn_claude_macos_open(
 
     let mut cmd = Command::new("open");
     sanitize_macos_gui_launch_env(&mut cmd);
-    crate::modules::process::append_managed_proxy_env_to_open_args(&mut cmd);
+    crate::modules::process::append_platform_proxy_env_to_open_args(&mut cmd, "claude");
     if let Some(target) = target {
         cmd.arg("--env")
             .arg(format!("{}={}", CLAUDE_USER_DATA_DIR_ENV, target));
@@ -1807,18 +1845,18 @@ fn spawn_claude_macos_open(
     cmd.arg("-n").arg("-a").arg(&app_root);
     cmd.arg("--args");
     if let Some(target) = target {
-        cmd.arg("--user-data-dir").arg(target);
+        cmd.arg(format!("--user-data-dir={}", target));
     }
     if use_new_window {
         cmd.arg("--new-window");
     }
-    for arg in extra_args {
+    for arg in crate::modules::process::platform_electron_launch_args(extra_args, "claude") {
         if !arg.trim().is_empty() {
             cmd.arg(arg.trim());
         }
     }
 
-    let child =
+    let pid =
         spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Claude 失败: {}", e))?;
     modules::logger::log_info("Claude 启动命令已发送（open -n -a）");
     let probe_started = std::time::Instant::now();
@@ -1831,9 +1869,9 @@ fn spawn_claude_macos_open(
     }
     modules::logger::log_warn(&format!(
         "[Claude Start] 启动后 6s 内未匹配到实例 PID，回退 open pid={}",
-        child.id()
+        pid
     ));
-    Ok(child.id())
+    Ok(pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -1844,7 +1882,7 @@ fn spawn_claude_unix(
     use_new_window: bool,
 ) -> Result<u32, String> {
     let mut cmd = Command::new(launch_path);
-    crate::modules::process::apply_managed_proxy_env_to_command(&mut cmd);
+    crate::modules::process::apply_platform_proxy_env_to_command(&mut cmd, "claude");
     sanitize_macos_gui_launch_env(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1854,19 +1892,17 @@ fn spawn_claude_unix(
         .filter(|value| !value.is_empty())
     {
         cmd.env(CLAUDE_USER_DATA_DIR_ENV, target);
-        cmd.arg("--user-data-dir").arg(target);
+        cmd.arg(format!("--user-data-dir={}", target));
     }
     if use_new_window {
         cmd.arg("--new-window");
     }
-    for arg in extra_args {
+    for arg in crate::modules::process::platform_electron_launch_args(extra_args, "claude") {
         if !arg.trim().is_empty() {
             cmd.arg(arg.trim());
         }
     }
-    let child =
-        spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Claude 失败: {}", e))?;
-    Ok(child.id())
+    spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Claude 失败: {}", e))
 }
 
 pub fn start_claude_with_args_with_new_window(
@@ -1979,20 +2015,89 @@ pub fn close_claude(user_data_dirs: &[String], timeout_secs: u64) -> Result<(), 
     Ok(())
 }
 
-#[cfg(all(test, target_os = "windows"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_claude_code_cli_paths_are_not_desktop_paths() {
-        assert!(is_windows_claude_code_cli_path(Path::new(
-            r"C:\Users\me\.local\bin\claude.exe"
-        )));
-        assert!(is_windows_claude_code_cli_path(Path::new(
-            r"C:\Users\me\AppData\Roaming\Claude\claude-code\2.1.177\claude.exe"
-        )));
-        assert!(!is_windows_claude_code_cli_path(Path::new(
-            r"C:\Program Files\WindowsApps\Claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe"
-        )));
+/// 结束仍占用 Claude profile 的 Store / MSIX 版 Claude Desktop 进程（含 Electron 子进程）。
+///
+/// `collect_claude_process_entries` 只按用户配置的启动路径匹配、并过滤命令行含 `--type=`
+/// 的子进程，而真正持有 `Network\Cookies` 独占锁的正是 network utility 子进程；MSIX 安装还会
+/// 把 user-data 虚拟化到 `Packages\Claude_*\LocalCache`，路径匹配更容易漏。这里只按包路径兜底，
+/// 并显式排除 Claude Code CLI，既不动用户配置的执行路径，也不会误伤用户自建的 Claude 实例。
+///
+/// 进程判定拆成 `is_store_claude_desktop_process`，便于在非 Windows 平台做静态覆盖。
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+fn is_store_claude_desktop_process(name: &str, exe_path: &str, args_line: &str) -> bool {
+    if name != "claude.exe" {
+        return false;
     }
+    #[cfg(target_os = "windows")]
+    {
+        if is_windows_claude_code_cli_process(exe_path, args_line) {
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = args_line;
+    }
+    exe_path.contains("\\windowsapps\\claude") || exe_path.contains("/windowsapps/claude")
+}
+
+#[cfg(target_os = "windows")]
+pub fn force_close_windows_claude_desktop_processes(timeout_secs: u64) -> Result<usize, String> {
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet),
+    );
+
+    let current_pid = std::process::id();
+    let mut pids: Vec<u32> = Vec::new();
+    for (pid, process) in system.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == current_pid {
+            continue;
+        }
+        let name = process.name().to_string_lossy().to_ascii_lowercase();
+        let exe_path = process
+            .exe()
+            .and_then(|path| path.to_str())
+            .map(normalize_path_for_compare)
+            .unwrap_or_default();
+        let args_line = process
+            .cmd()
+            .iter()
+            .map(|arg| arg.to_string_lossy().to_lowercase())
+            .collect::<Vec<String>>()
+            .join(" ");
+        if !is_store_claude_desktop_process(&name, &exe_path, &args_line) {
+            continue;
+        }
+        pids.push(pid_u32);
+    }
+
+    pids.sort();
+    pids.dedup();
+    if pids.is_empty() {
+        return Ok(0);
+    }
+
+    for pid in &pids {
+        let _ = modules::process::close_pid(*pid, timeout_secs);
+    }
+
+    let still_running: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| modules::process::is_pid_running(*pid))
+        .collect();
+    if !still_running.is_empty() {
+        return Err(format!(
+            "无法结束仍占用 Claude 登录态的 Store 版进程: {}",
+            modules::process::summarize_pid_list_for_log(&still_running)
+        ));
+    }
+
+    Ok(pids.len())
 }

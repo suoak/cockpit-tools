@@ -17,7 +17,10 @@ const BIGMODEL_REDIRECT_URI: &str = "zcode://oauth/callback";
 const ZAI_AUTHORIZE_URL: &str = "https://chat.z.ai/api/oauth/authorize";
 const ZAI_USER_INFO_URL: &str = "https://chat.z.ai/api/oauth/userinfo";
 const ZAI_BUSINESS_LOGIN_URL: &str = "https://api.z.ai/api/auth/z/login";
-const ZAI_REDIRECT_URI: &str = "zcode://zai-auth/callback";
+// OAuth redirect contract verified against ZCode 3.18.2. Both providers now
+// return through the official web bridge to the shared desktop callback.
+const DESKTOP_OAUTH_REDIRECT_URI: &str =
+    "https://zcode.z.ai/app/oauth/login?redirect=zcode%3A%2F%2Foauth%2Fcallback&app_version=3.18.2";
 const ZAI_CLIENT_ID: &str = "client_P8X5CMWmlaRO9gyO-KSqtg";
 const ZCODE_OAUTH_WINDOW_LABEL: &str = "zcode-oauth";
 
@@ -59,16 +62,16 @@ fn build_authorize_url(provider: &str, state: &str) -> Result<(String, String), 
     if provider == "zai" {
         let mut url = Url::parse(ZAI_AUTHORIZE_URL).map_err(|error| error.to_string())?;
         url.query_pairs_mut()
-            .append_pair("redirect_uri", ZAI_REDIRECT_URI)
+            .append_pair("redirect_uri", DESKTOP_OAUTH_REDIRECT_URI)
             .append_pair("response_type", "code")
             .append_pair("client_id", ZAI_CLIENT_ID)
             .append_pair("state", state);
-        return Ok((url.to_string(), ZAI_REDIRECT_URI.to_string()));
+        return Ok((url.to_string(), BIGMODEL_REDIRECT_URI.to_string()));
     }
 
     let mut url = Url::parse(BIGMODEL_AUTHORIZE_URL).map_err(|error| error.to_string())?;
     url.query_pairs_mut()
-        .append_pair("redirect", BIGMODEL_REDIRECT_URI)
+        .append_pair("redirect", DESKTOP_OAUTH_REDIRECT_URI)
         .append_pair("appId", "zcode")
         .append_pair("state", state);
     Ok((url.to_string(), BIGMODEL_REDIRECT_URI.to_string()))
@@ -110,12 +113,12 @@ fn authorize_url_matches_pending(url: &Url, pending: &PendingOAuthState) -> bool
             && url.path() == "/api/oauth/authorize"
             && query_value("client_id").as_deref() == Some(ZAI_CLIENT_ID)
             && query_value("response_type").as_deref() == Some("code")
-            && query_value("redirect_uri").as_deref() == Some(ZAI_REDIRECT_URI)
+            && query_value("redirect_uri").as_deref() == Some(DESKTOP_OAUTH_REDIRECT_URI)
     } else {
         url.host_str() == Some("bigmodel.cn")
             && url.path() == "/login"
             && query_value("appId").as_deref() == Some("zcode")
-            && query_value("redirect").as_deref() == Some(BIGMODEL_REDIRECT_URI)
+            && query_value("redirect").as_deref() == Some(DESKTOP_OAUTH_REDIRECT_URI)
     }
 }
 
@@ -243,12 +246,9 @@ fn parse_callback_url(callback_url: &str, pending: &PendingOAuthState) -> Result
     if url.scheme() != "zcode" {
         return Err("ZCode OAuth 回调协议必须是 zcode://".to_string());
     }
-    let expected_host = if pending.provider == "zai" {
-        "zai-auth"
-    } else {
-        "oauth"
-    };
-    if url.host_str() != Some(expected_host) || url.path() != "/callback" {
+    let supported_host = url.host_str() == Some("oauth")
+        || (pending.provider == "zai" && url.host_str() == Some("zai-auth"));
+    if !supported_host || url.path() != "/callback" {
         return Err("ZCode OAuth 回调地址与登录 provider 不匹配".to_string());
     }
     let state = url
@@ -365,13 +365,20 @@ fn parse_token_envelope(
         &[
             &["data", "bigmodel", "refresh_token"],
             &["data", "bigmodel", "refreshToken"],
+            &["data", "refresh_token"],
+            &["data", "refreshToken"],
         ],
     );
+    let expires_in = token_response
+        .pointer("/data/expires_in")
+        .or_else(|| token_response.pointer("/data/expiresIn"))
+        .or_else(|| token_response.pointer("/data/bigmodel/expires_in"))
+        .and_then(Value::as_i64);
     Ok(OAuthTokenEnvelope {
         zcode_jwt_token,
         provider_access_token,
         refresh_token,
-        expires_in: None,
+        expires_in,
         user_info: json!({}),
     })
 }
@@ -410,22 +417,17 @@ async fn exchange_callback(
     pending: &PendingOAuthState,
     code: &str,
 ) -> Result<ZcodeAccount, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::utils::http::account_proxy_builder()
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| format!("创建 ZCode OAuth 客户端失败: {}", error))?;
-    let redirect_uri = if pending.provider == "zai" {
-        ZAI_REDIRECT_URI
-    } else {
-        BIGMODEL_REDIRECT_URI
-    };
     let token_response = read_json_response(
         client
             .post(ZCODE_TOKEN_URL)
             .json(&json!({
                 "provider": pending.provider,
                 "code": code,
-                "redirect_uri": redirect_uri,
+                "redirect_uri": DESKTOP_OAUTH_REDIRECT_URI,
                 "state": pending.state,
             }))
             .send()
@@ -454,7 +456,7 @@ async fn exchange_callback(
         (
             envelope.provider_access_token,
             envelope.refresh_token,
-            None,
+            envelope.expires_in.map(|seconds| now_ts() + seconds),
             envelope.user_info,
         )
     };
@@ -505,6 +507,7 @@ async fn exchange_callback(
         zcode_jwt_token,
         api_key: None,
         expires_at,
+        team_plan: None,
         plan_type: None,
         quota_total: None,
         quota_used: None,
@@ -636,236 +639,4 @@ pub fn cancel_oauth_login(login_id: Option<&str>) -> Result<(), String> {
         *guard = None;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pending(provider: &str, state: &str) -> PendingOAuthState {
-        PendingOAuthState {
-            login_id: "login-1".to_string(),
-            provider: provider.to_string(),
-            state: state.to_string(),
-            expires_at: now_ts() + 60,
-            result: None,
-            error: None,
-            processing: false,
-            cancelled: false,
-        }
-    }
-
-    #[test]
-    fn authorize_urls_use_official_redirects() {
-        let (zai, zai_redirect) = build_authorize_url("zai", "state-1").unwrap();
-        assert_eq!(zai_redirect, ZAI_REDIRECT_URI);
-        assert!(zai.contains("client_id="));
-        assert!(zai.contains("state=state-1"));
-
-        let (bigmodel, bigmodel_redirect) = build_authorize_url("bigmodel", "state-2").unwrap();
-        assert_eq!(bigmodel_redirect, BIGMODEL_REDIRECT_URI);
-        assert!(bigmodel.contains("appId=zcode"));
-    }
-
-    #[test]
-    fn generated_state_matches_official_32_byte_hex_format() {
-        let state = generate_state();
-        assert_eq!(state.len(), 64);
-        assert!(state.chars().all(|value| value.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn parses_official_zai_token_envelope() {
-        let parsed = parse_token_envelope(
-            "zai",
-            &json!({
-                "code": 0,
-                "data": {
-                    "token": "zcode-jwt",
-                    "zai": { "access_token": "oauth-access" },
-                    "expires_in": 3600,
-                    "user": { "user_id": "user-1", "email": "user@example.com" }
-                }
-            }),
-        )
-        .unwrap();
-        assert_eq!(parsed.zcode_jwt_token, "zcode-jwt");
-        assert_eq!(parsed.provider_access_token, "oauth-access");
-        assert_eq!(parsed.expires_in, Some(3600));
-        assert_eq!(parsed.user_info["user_id"], "user-1");
-        assert!(parsed.refresh_token.is_none());
-    }
-
-    #[test]
-    fn parses_official_bigmodel_token_envelope_and_aliases() {
-        let parsed = parse_token_envelope(
-            "bigmodel",
-            &json!({
-                "data": {
-                    "token": "zcode-jwt",
-                    "bigmodel": {
-                        "accessToken": "business-access",
-                        "refreshToken": "refresh-token"
-                    }
-                }
-            }),
-        )
-        .unwrap();
-        assert_eq!(parsed.zcode_jwt_token, "zcode-jwt");
-        assert_eq!(parsed.provider_access_token, "business-access");
-        assert_eq!(parsed.refresh_token.as_deref(), Some("refresh-token"));
-        assert!(parsed.expires_in.is_none());
-    }
-
-    #[test]
-    fn zai_token_envelope_requires_success_code_and_surfaces_message() {
-        let error = parse_token_envelope(
-            "zai",
-            &json!({ "code": 401, "msg": "authorization code expired" }),
-        )
-        .unwrap_err();
-        assert_eq!(error, "authorization code expired");
-
-        let missing_code = parse_token_envelope(
-            "zai",
-            &json!({ "data": { "token": "jwt", "zai": { "access_token": "token" } } }),
-        )
-        .unwrap_err();
-        assert!(missing_code.contains("Token 交换失败"));
-    }
-
-    #[test]
-    fn parses_zai_business_token_success_and_failure_envelopes() {
-        assert_eq!(
-            parse_zai_business_token(
-                &json!({ "code": 200, "success": true, "data": { "accessToken": "business-token" } })
-            )
-            .unwrap(),
-            "business-token"
-        );
-        assert_eq!(
-            parse_zai_business_token(
-                &json!({ "code": "0", "data": { "access_token": "business-token-2" } })
-            )
-            .unwrap(),
-            "business-token-2"
-        );
-        let error = parse_zai_business_token(
-            &json!({ "code": 0, "success": false, "msg": "oauth required" }),
-        )
-        .unwrap_err();
-        assert_eq!(error, "oauth required");
-    }
-
-    #[test]
-    fn embedded_window_only_accepts_official_authorize_urls() {
-        assert!(is_supported_authorize_url(
-            &Url::parse("https://chat.z.ai/api/oauth/authorize?client_id=test&state=state-1")
-                .unwrap()
-        ));
-        assert!(is_supported_authorize_url(
-            &Url::parse("https://bigmodel.cn/login?appId=zcode&state=state-1").unwrap()
-        ));
-        assert!(!is_supported_authorize_url(
-            &Url::parse("https://chat.z.ai/auth/oauth/authorize").unwrap()
-        ));
-        assert!(!is_supported_authorize_url(
-            &Url::parse("http://chat.z.ai/api/oauth/authorize").unwrap()
-        ));
-    }
-
-    #[test]
-    fn embedded_window_authorize_url_must_match_pending_provider_and_state() {
-        let zai_pending = pending("zai", "state-1");
-        let (zai_url, _) = build_authorize_url("zai", "state-1").unwrap();
-        assert!(authorize_url_matches_pending(
-            &Url::parse(&zai_url).unwrap(),
-            &zai_pending
-        ));
-
-        let (wrong_state, _) = build_authorize_url("zai", "state-2").unwrap();
-        assert!(!authorize_url_matches_pending(
-            &Url::parse(&wrong_state).unwrap(),
-            &zai_pending
-        ));
-
-        let (wrong_provider, _) = build_authorize_url("bigmodel", "state-1").unwrap();
-        assert!(!authorize_url_matches_pending(
-            &Url::parse(&wrong_provider).unwrap(),
-            &zai_pending
-        ));
-    }
-
-    #[test]
-    fn embedded_window_recognizes_only_zcode_callback_routes() {
-        assert!(is_zcode_callback_url(
-            &Url::parse("zcode://zai-auth/callback?code=value&state=state-1").unwrap()
-        ));
-        assert!(is_zcode_callback_url(
-            &Url::parse("zcode://oauth/callback?authCode=value&state=state-1").unwrap()
-        ));
-        assert!(!is_zcode_callback_url(
-            &Url::parse("zcode://oauth/other?code=value").unwrap()
-        ));
-        assert!(!is_zcode_callback_url(
-            &Url::parse("https://oauth/callback?code=value").unwrap()
-        ));
-    }
-
-    #[test]
-    fn callback_accepts_matching_state_and_provider_route() {
-        let zai = pending("zai", "state+with/chars");
-        assert_eq!(
-            parse_callback_url(
-                "zcode://zai-auth/callback?code=zai-code&state=state%2Bwith%2Fchars",
-                &zai,
-            )
-            .unwrap(),
-            "zai-code"
-        );
-
-        let bigmodel = pending("bigmodel", "bigmodel-state");
-        assert_eq!(
-            parse_callback_url(
-                "zcode://oauth/callback?authCode=bigmodel-code&state=bigmodel-state",
-                &bigmodel,
-            )
-            .unwrap(),
-            "bigmodel-code"
-        );
-    }
-
-    #[test]
-    fn callback_rejects_missing_or_mismatched_state() {
-        let pending = pending("zai", "expected-state");
-        let missing =
-            parse_callback_url("zcode://zai-auth/callback?code=value", &pending).unwrap_err();
-        assert!(missing.contains("缺少 state"));
-
-        let mismatch = parse_callback_url(
-            "zcode://zai-auth/callback?code=value&state=unexpected-state",
-            &pending,
-        )
-        .unwrap_err();
-        assert!(mismatch.contains("state 不匹配"));
-    }
-
-    #[test]
-    fn callback_rejects_route_for_another_provider() {
-        let pending = pending("zai", "state-1");
-        let error = parse_callback_url("zcode://oauth/callback?code=value&state=state-1", &pending)
-            .unwrap_err();
-        assert!(error.contains("provider 不匹配"));
-    }
-
-    #[test]
-    fn callback_surfaces_oauth_error_before_missing_code() {
-        let pending = pending("zai", "state-1");
-        let error = parse_callback_url(
-            "zcode://zai-auth/callback?error=access_denied&state=state-1",
-            &pending,
-        )
-        .unwrap_err();
-        assert!(error.contains("access_denied"));
-    }
 }

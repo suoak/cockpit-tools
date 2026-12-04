@@ -16,11 +16,46 @@ interface ModelIdentity {
 interface CanonicalModel {
   id: string;
   displayName: string;
-  modelConstant: string;
+  modelConstant: string | null;
   aliases: string[];
 }
 
 const CANONICAL_MODELS: CanonicalModel[] = [
+  { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', modelConstant: null, aliases: [] },
+  { id: 'gemini-4-carbon-medium', displayName: 'Gemini 4 Carbon (Medium)', modelConstant: null, aliases: [] },
+  { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', modelConstant: null, aliases: [] },
+  { id: 'gemini-4-carbon-low', displayName: 'Gemini 4 Carbon (Low)', modelConstant: null, aliases: [] },
+  { id: 'gemini-4-argon', displayName: 'Gemini 4 Argon', modelConstant: null, aliases: [] },
+  { id: 'gemini-4-argon-medium', displayName: 'Gemini 4 Argon (Medium)', modelConstant: 'MODEL_PLACEHOLDER_M418', aliases: [] },
+  { id: 'gemini-4-argon-high', displayName: 'Gemini 4 Argon (High)', modelConstant: 'MODEL_PLACEHOLDER_M417', aliases: [] },
+  { id: 'gemini-4-argon-low', displayName: 'Gemini 4 Argon (Low)', modelConstant: 'MODEL_PLACEHOLDER_M419', aliases: [] },
+  { id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', modelConstant: null, aliases: [] },
+  { id: 'gemini-4-hydrogen-low', displayName: 'Gemini 4 Hydrogen (Low)', modelConstant: 'MODEL_PLACEHOLDER_M527', aliases: [] },
+  { id: 'gemini-4-hydrogen-medium', displayName: 'Gemini 4 Hydrogen (Medium)', modelConstant: 'MODEL_PLACEHOLDER_M526', aliases: [] },
+  { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', modelConstant: 'MODEL_PLACEHOLDER_M525', aliases: [] },
+  {
+    id: 'gemini-4-hydrogen-xhigh',
+    displayName: 'Gemini 4 Hydrogen (XHigh)',
+    modelConstant: 'MODEL_PLACEHOLDER_M528',
+    aliases: [
+      'gemini-4-hydrogen-extra-high',
+      'Gemini 4 Hydrogen (Extra High)',
+      'Gemini 4 Hydrogen Extra High',
+      'MODEL_PLACEHOLDER_M531',
+    ],
+  },
+  { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', modelConstant: null, aliases: [] },
+  { id: 'gemini-3.8-flash-low', displayName: 'Gemini 3.8 Flash (Low)', modelConstant: 'MODEL_PLACEHOLDER_M320', aliases: [] },
+  { id: 'gemini-3.8-flash-medium', displayName: 'Gemini 3.8 Flash (Medium)', modelConstant: 'MODEL_PLACEHOLDER_M319', aliases: [] },
+  { id: 'gemini-3.8-flash-high', displayName: 'Gemini 3.8 Flash (High)', modelConstant: 'MODEL_PLACEHOLDER_M318', aliases: [] },
+  { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', modelConstant: null, aliases: [] },
+  { id: 'claude-opus-5-5-low', displayName: 'Claude Opus 5.5 (Low)', modelConstant: 'MODEL_PLACEHOLDER_M400', aliases: [] },
+  { id: 'claude-opus-5-5-medium', displayName: 'Claude Opus 5.5 (Medium)', modelConstant: 'MODEL_PLACEHOLDER_M401', aliases: [] },
+  { id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', modelConstant: 'MODEL_PLACEHOLDER_M402', aliases: [] },
+  { id: 'claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5', modelConstant: null, aliases: [] },
+  { id: 'claude-sonnet-5-5-low', displayName: 'Claude Sonnet 5.5 (Low)', modelConstant: 'MODEL_PLACEHOLDER_M403', aliases: [] },
+  { id: 'claude-sonnet-5-5-medium', displayName: 'Claude Sonnet 5.5 (Medium)', modelConstant: 'MODEL_PLACEHOLDER_M404', aliases: [] },
+  { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', modelConstant: 'MODEL_PLACEHOLDER_M405', aliases: [] },
   {
     id: 'gemini-3.1-pro-high',
     displayName: 'Gemini 3.1 Pro (High)',
@@ -71,7 +106,7 @@ const normalize = (value?: string | null) =>
 const buildAliasMap = () => {
   const map = new Map<string, CanonicalModel>();
   CANONICAL_MODELS.forEach((item) => {
-    [item.id, item.modelConstant, item.displayName, ...item.aliases].forEach((value) => {
+    [item.id, item.modelConstant, item.modelConstant?.replace(/^MODEL_/, ''), item.displayName, ...item.aliases].forEach((value) => {
       const key = normalize(value);
       if (!key || map.has(key)) return;
       map.set(key, item);
@@ -103,7 +138,7 @@ export const getAntigravityModelDisplayName = (value: string): string => {
 
 export const filterAntigravityModelOptions = (
   models: AntigravityModelOption[],
-  _options?: {
+  options?: {
     allowedModelKeys?: Iterable<string>;
     includeNonRecommended?: boolean;
   },
@@ -116,24 +151,34 @@ export const filterAntigravityModelOptions = (
   const seen = new Set<string>();
 
   models.forEach((model) => {
+    if (options?.includeNonRecommended === false && model.recommended === false) return;
     const canonical = resolveCanonicalModel({
       id: model.id,
       modelConstant: model.modelConstant,
       displayName: model.displayName,
     });
-    if (!canonical) return;
-    if (seen.has(canonical.id)) return;
-    seen.add(canonical.id);
+    if (!canonical && !(model.recommended === true && model.modelConstant)) return;
+    const id = model.id.trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
     result.push({
-      id: canonical.id,
-      displayName: (model.displayName || '').trim() || canonical.displayName,
-      modelConstant: model.modelConstant || canonical.modelConstant,
+      id,
+      displayName: (model.displayName || '').trim() || canonical?.displayName || id,
+      modelConstant: model.modelConstant || canonical?.modelConstant,
       recommended: true,
     });
   });
 
   return result;
 };
+
+export const DEFAULT_ANTIGRAVITY_WAKEUP_MODEL_ID = 'gemini-3.8-flash-high';
+
+export const getPreferredAntigravityWakeupModelId = (models: AntigravityModelOption[]): string =>
+  models.find((model) => model.id === DEFAULT_ANTIGRAVITY_WAKEUP_MODEL_ID)?.id
+  || models.find((model) => /flash/i.test(model.displayName || model.id))?.id
+  || models[0]?.id
+  || '';
 
 export const collectAntigravityQuotaModelKeys = (accounts: Account[]): string[] => {
   const keys: string[] = [];
@@ -185,4 +230,42 @@ export const getAntigravityDisplayModelsFromQuota = (quota?: QuotaData): ModelQu
     return [];
   }
   return sortAntigravityQuotaModels(quota.models);
+};
+
+export const isRetiredArgonSummaryGroup = (groupId: string): boolean => {
+  const normalized = groupId.trim().toLowerCase();
+  return normalized === 'argon' || normalized === 'gemini-argon' || normalized === 'gemini-argon-wtu';
+};
+
+export const isRetiredArgonSummaryWindow = (windowId: string): boolean => {
+  const normalized = windowId.trim().toLowerCase();
+  return (
+    normalized === 'argon:weekly'
+    || normalized === 'argon:5h'
+    || normalized === 'gemini-argon-5h'
+    || /^gemini-argon-.*-(weekly|5h)$/.test(normalized)
+  );
+};
+
+export const resolveSummaryWindowPeriod = (rawId: string, period?: string | null): string => {
+  const explicit = (period || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  const lower = rawId.trim().toLowerCase();
+  if (lower.endsWith('weekly')) return 'weekly';
+  if (lower.endsWith('5h')) return '5h';
+  return '';
+};
+
+export const canonicalSummaryWindowKey = (rawId: string, period: string): string => {
+  const stripped = period && rawId.toLowerCase().endsWith(period)
+    ? rawId.slice(0, rawId.length - period.length).replace(/[:-]+$/, '')
+    : '';
+  const base = stripped || rawId;
+  const mapped =
+    base === '3p'
+      ? 'claude'
+      : base === 'gemini-carbon-wtu' || base === 'gemini-carbon'
+        ? 'carbon'
+        : base;
+  return period ? `${mapped}:${period}` : rawId;
 };

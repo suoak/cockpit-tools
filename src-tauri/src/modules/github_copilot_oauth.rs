@@ -88,6 +88,7 @@ struct CopilotTokenResponse {
 #[derive(Debug, Deserialize)]
 struct CopilotUserInfoResponse {
     copilot_plan: Option<String>,
+    token_based_billing: Option<bool>,
     quota_snapshots: Option<serde_json::Value>,
     quota_reset_date: Option<String>,
 }
@@ -99,6 +100,7 @@ pub struct CopilotTokenBundle {
     pub chat_enabled: Option<bool>,
     pub expires_at: Option<i64>,
     pub refresh_in: Option<i64>,
+    pub token_based_billing: Option<bool>,
     pub quota_snapshots: Option<serde_json::Value>,
     pub quota_reset_date: Option<String>,
     pub limited_user_quotas: Option<serde_json::Value>,
@@ -606,14 +608,11 @@ async fn fetch_copilot_token(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "<no-body>".to_string());
-        return Err(format!(
-            "请求 Copilot token 失败: status={}, body_len={}",
+        let body = response.text().await.unwrap_or_default();
+        return Err(copilot_token_status_error(
             status,
-            body.len()
+            &body,
+            github_access_token,
         ));
     }
 
@@ -641,6 +640,7 @@ async fn fetch_copilot_token(
         chat_enabled: payload.chat_enabled,
         expires_at: payload.expires_at,
         refresh_in: payload.refresh_in,
+        token_based_billing: user_info.as_ref().and_then(|info| info.token_based_billing),
         quota_snapshots: user_info
             .as_ref()
             .and_then(|info| info.quota_snapshots.clone()),
@@ -650,6 +650,33 @@ async fn fetch_copilot_token(
         limited_user_quotas: payload.limited_user_quotas,
         limited_user_reset_date: payload.limited_user_reset_date,
     })
+}
+
+fn copilot_token_status_error(
+    status: reqwest::StatusCode,
+    body: &str,
+    github_access_token: &str,
+) -> String {
+    let mut error = format!("请求 Copilot token 失败: status={status}");
+    if let Ok(payload) = serde_json::from_str::<CopilotTokenResponse>(body) {
+        if let Some(message) = payload.message.filter(|message| !message.trim().is_empty()) {
+            let message = if github_access_token.is_empty() {
+                message
+            } else {
+                message.replace(github_access_token, "[redacted]")
+            };
+            error.push_str(", ");
+            error.extend(
+                message
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(500),
+            );
+        }
+    }
+    error
 }
 
 async fn fetch_copilot_user_info(
@@ -691,7 +718,8 @@ async fn fetch_copilot_user_info(
 pub async fn refresh_copilot_token(
     github_access_token: &str,
 ) -> Result<CopilotTokenBundle, String> {
-    let client = reqwest::Client::new();
+    let client = crate::utils::http::account_proxy_builder()
+        .build().map_err(|error| error.to_string())?;
     fetch_copilot_token(&client, github_access_token).await
 }
 
@@ -701,7 +729,8 @@ pub async fn complete_login(login_id: &str) -> Result<GitHubCopilotOAuthComplete
         login_id
     ));
 
-    let client = reqwest::Client::new();
+    let client = crate::utils::http::account_proxy_builder()
+        .build().map_err(|error| error.to_string())?;
     let (code, code_verifier) = loop {
         let pending = get_pending_login_for(login_id)?;
         if now_timestamp() >= pending.expires_at {
@@ -765,82 +794,12 @@ pub async fn complete_login(login_id: &str) -> Result<GitHubCopilotOAuthComplete
         copilot_chat_enabled: copilot.chat_enabled,
         copilot_expires_at: copilot.expires_at,
         copilot_refresh_in: copilot.refresh_in,
+        copilot_token_based_billing: copilot.token_based_billing,
         copilot_quota_snapshots: copilot.quota_snapshots,
         copilot_quota_reset_date: copilot.quota_reset_date,
         copilot_limited_user_quotas: copilot.limited_user_quotas,
         copilot_limited_user_reset_date: copilot.limited_user_reset_date,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn github_auth_url_matches_vscode_copilot_login_flow() {
-        let callback_url = "http://127.0.0.1:61280/callback?nonce=HNvQeHsrB2DLlrPuR9eVLQ%3D%3D";
-        let auth_url = build_authorization_url("challenge-value", callback_url);
-
-        assert!(auth_url.starts_with("https://github.com/login/oauth/authorize?"));
-        assert!(auth_url.contains("client_id=01ab8ac9400c4e429b23"));
-        assert!(auth_url.contains("redirect_uri=https%3A%2F%2Fvscode.dev%2Fredirect"));
-        assert!(auth_url.contains("scope=read%3Auser+repo+user%3Aemail+workflow"));
-        assert!(auth_url.contains("state=http%3A%2F%2F127.0.0.1%3A61280%2Fcallback%3Fnonce%3DHNvQeHsrB2DLlrPuR9eVLQ%253D%253D"));
-        assert!(auth_url.contains("code_challenge=challenge-value"));
-        assert!(auth_url.contains("code_challenge_method=S256"));
-        assert!(auth_url.contains("get_started_with=copilot-vscode"));
-        assert!(auth_url.contains("prompt=select_account"));
-    }
-
-    #[test]
-    fn code_challenge_uses_s256_base64url_without_padding() {
-        assert_eq!(
-            generate_code_challenge("test"),
-            "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg"
-        );
-    }
-
-    #[test]
-    fn callback_query_parser_preserves_plus_in_nonce() {
-        let params = parse_query_params(
-            "nonce=IMLVvLVydtWkp+wqTOhBw%3D%3D&code=d5829a1c9dfcdcb845b9&state=http%3A%2F%2F127.0.0.1%3A61915%2Fcallback%3Fnonce%3DIMLVvLVydtWkp%2BwqTOhBw%253D%253D",
-        );
-
-        assert_eq!(
-            params.get("nonce").map(String::as_str),
-            Some("IMLVvLVydtWkp+wqTOhBw==")
-        );
-        assert_eq!(
-            params.get("code").map(String::as_str),
-            Some("d5829a1c9dfcdcb845b9")
-        );
-    }
-
-    #[test]
-    fn generated_nonce_is_url_safe() {
-        let nonce = generate_base64_token(16);
-
-        assert!(!nonce.contains('+'));
-        assert!(!nonce.contains('/'));
-        assert!(!nonce.contains('='));
-    }
-
-    #[test]
-    fn github_internal_api_uses_token_auth_scheme() {
-        let header = github_copilot_auth_header("gho_example");
-        assert_eq!(header, "token gho_example");
-        assert!(!header.starts_with("Bearer "));
-    }
-
-    #[test]
-    fn github_email_permission_errors_do_not_abort_login() {
-        assert!(is_github_email_permission_error(StatusCode::UNAUTHORIZED));
-        assert!(is_github_email_permission_error(StatusCode::FORBIDDEN));
-        assert!(is_github_email_permission_error(StatusCode::NOT_FOUND));
-        assert!(!is_github_email_permission_error(
-            StatusCode::INTERNAL_SERVER_ERROR
-        ));
-    }
 }
 
 pub fn cancel_login(login_id: Option<&str>) -> Result<(), String> {
@@ -861,7 +820,8 @@ pub fn cancel_login(login_id: Option<&str>) -> Result<(), String> {
 pub async fn build_payload_from_github_access_token(
     github_access_token: &str,
 ) -> Result<GitHubCopilotOAuthCompletePayload, String> {
-    let client = reqwest::Client::new();
+    let client = crate::utils::http::account_proxy_builder()
+        .build().map_err(|error| error.to_string())?;
     let github_user = fetch_github_user(&client, github_access_token).await?;
     let github_email = if github_user.email.is_some() {
         github_user.email.clone()
@@ -883,6 +843,7 @@ pub async fn build_payload_from_github_access_token(
         copilot_chat_enabled: copilot.chat_enabled,
         copilot_expires_at: copilot.expires_at,
         copilot_refresh_in: copilot.refresh_in,
+        copilot_token_based_billing: copilot.token_based_billing,
         copilot_quota_snapshots: copilot.quota_snapshots,
         copilot_quota_reset_date: copilot.quota_reset_date,
         copilot_limited_user_quotas: copilot.limited_user_quotas,

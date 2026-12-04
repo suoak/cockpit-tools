@@ -4,6 +4,9 @@ use tauri::{AppHandle, Emitter};
 use crate::models::kiro::{KiroAccount, KiroOAuthLoginStartOptions, KiroOAuthStartResponse};
 use crate::modules::{kiro_account, kiro_oauth, logger};
 
+#[path = "kiro_import_refresh.rs"]
+mod import_refresh;
+
 async fn refresh_kiro_account_after_login(account: KiroAccount) -> KiroAccount {
     let account_id = account.id.clone();
     match kiro_account::refresh_account_token(&account_id).await {
@@ -19,8 +22,10 @@ async fn refresh_kiro_account_after_login(account: KiroAccount) -> KiroAccount {
 }
 
 #[tauri::command]
-pub fn list_kiro_accounts() -> Result<Vec<KiroAccount>, String> {
-    kiro_account::list_accounts_checked()
+pub async fn list_kiro_accounts() -> Result<Vec<KiroAccount>, String> {
+    tauri::async_runtime::spawn_blocking(kiro_account::list_accounts_checked)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -34,17 +39,72 @@ pub fn delete_kiro_accounts(account_ids: Vec<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn import_kiro_from_json(json_content: String) -> Result<Vec<KiroAccount>, String> {
-    kiro_account::import_from_json(&json_content)
+pub async fn import_kiro_from_json(
+    app: AppHandle,
+    json_content: String,
+) -> Result<Vec<KiroAccount>, String> {
+    let accounts =
+        tauri::async_runtime::spawn_blocking(move || kiro_account::import_from_json(&json_content))
+            .await
+            .map_err(|error| error.to_string())??;
+    import_refresh::schedule(
+        app,
+        accounts.iter().map(|account| account.id.clone()).collect(),
+    );
+    Ok(accounts)
 }
 
 #[tauri::command]
-pub async fn import_kiro_from_local(app: AppHandle) -> Result<Vec<KiroAccount>, String> {
-    let payload = kiro_oauth::build_payload_from_local_files()?;
+pub async fn import_kiro_from_local(
+    app: AppHandle,
+    external_idp_only: Option<bool>,
+) -> Result<Vec<KiroAccount>, String> {
+    let payload = tauri::async_runtime::spawn_blocking(kiro_oauth::build_payload_from_local_files)
+        .await
+        .map_err(|error| error.to_string())??;
+    if external_idp_only == Some(true) && !is_external_idp_login(
+        payload.login_provider.as_deref(),
+        payload.kiro_auth_token_raw.as_ref(),
+    ) {
+        return Err("KIRO_EXTERNAL_IDP_LOGIN_NOT_FOUND".into());
+    }
     let payload = kiro_oauth::enrich_payload_with_runtime_usage(payload).await;
     let account = kiro_account::upsert_account(payload)?;
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(vec![account])
+}
+
+fn is_external_idp_login(provider: Option<&str>, auth: Option<&serde_json::Value>) -> bool {
+    let fields = [
+        provider,
+        auth.and_then(|value| value.get("authMethod")).and_then(serde_json::Value::as_str),
+        auth.and_then(|value| value.get("auth_method")).and_then(serde_json::Value::as_str),
+    ];
+    fields.into_iter().flatten().any(|method| {
+        method.eq_ignore_ascii_case("external_idp") || method.eq_ignore_ascii_case("externalidp")
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn platform_authorization_tests_kiro_distinguishes_external_identity() {
+    assert!(is_external_idp_login(Some("EXTERNAL_IDP"), None));
+    assert!(is_external_idp_login(
+        None, Some(&serde_json::json!({"authMethod": "external_idp"})),
+    ));
+    assert!(!is_external_idp_login(
+        Some("Enterprise"), Some(&serde_json::json!({"authMethod": "IdC"})),
+    ));
+}
+
+#[tauri::command]
+pub async fn kiro_open_official_login() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::modules::kiro_instance::start_kiro_default_with_args_with_new_window(&[], false)
+            .map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -183,6 +243,10 @@ pub fn get_kiro_accounts_index_path() -> Result<String, String> {
 
 #[tauri::command]
 pub async fn inject_kiro_to_vscode(app: AppHandle, account_id: String) -> Result<String, String> {
+    switch_kiro(app, account_id, false).await
+}
+
+pub(crate) async fn switch_kiro(app: AppHandle, account_id: String, require_binding: bool) -> Result<String, String> {
     let started_at = Instant::now();
     logger::log_info(&format!(
         "[Kiro Switch] 开始切换账号: account_id={}",
@@ -192,11 +256,15 @@ pub async fn inject_kiro_to_vscode(app: AppHandle, account_id: String) -> Result
     let account = kiro_account::load_account(&account_id)
         .ok_or_else(|| format!("Kiro account not found: {}", account_id))?;
 
+
     if let Err(err) = crate::modules::kiro_instance::update_default_settings(
         Some(Some(account_id.clone())),
         None,
         Some(false),
     ) {
+        if require_binding {
+            return Err(err);
+        }
         logger::log_warn(&format!("更新 Kiro 默认实例绑定账号失败: {}", err));
     }
     crate::modules::provider_current_state::set_current_account_id(
@@ -225,6 +293,7 @@ pub async fn inject_kiro_to_vscode(app: AppHandle, account_id: String) -> Result
             }
         }
     };
+
 
     let _ = crate::modules::tray::update_tray_menu(&app);
 

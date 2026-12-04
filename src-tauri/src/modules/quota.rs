@@ -1,11 +1,10 @@
 use crate::models::{CreditInfo, QuotaData, TokenData};
 use crate::modules;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::fs;
-use std::path::PathBuf;
+
+#[path = "antigravity_legacy_quota.rs"]
+pub(super) mod legacy;
 
 const CLOUD_CODE_DAILY_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
 const CLOUD_CODE_PROD_BASE_URL: &str = "https://cloudcode-pa.googleapis.com";
@@ -13,21 +12,19 @@ const CLOUD_CODE_AUTOPUSH_SANDBOX_BASE_URL: &str =
     "https://autopush-cloudcode-pa.sandbox.googleapis.com";
 const LOAD_CODE_ASSIST_PATH: &str = "v1internal:loadCodeAssist";
 const ONBOARD_USER_PATH: &str = "v1internal:onboardUser";
-const FETCH_AVAILABLE_MODELS_PATH: &str = "v1internal:fetchAvailableModels";
 const DEFAULT_ATTEMPTS: usize = 1;
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 4000;
 const ONBOARD_POLL_DELAY_MS: u64 = 500;
-const API_CACHE_DIR: &str = "cache/quota_api_v1_desktop";
-const API_CACHE_VERSION: u8 = 1;
-const API_CACHE_TTL_MS: i64 = 60_000;
-const DEFAULT_CLOUD_CODE_IDE_VERSION: &str = "1.20.5";
+const DEFAULT_CLOUD_CODE_IDE_VERSION: &str = "2.25.0";
+const DEFAULT_CLOUD_CODE_CL: &str = "1003475615";
 const DEFAULT_LOAD_CODE_ASSIST_UA_OS: &str = "windows";
 const DEFAULT_LOAD_CODE_ASSIST_UA_ARCH: &str = "amd64";
 const DEFAULT_GOOGLE_API_NODEJS_CLIENT_VERSION: &str = "10.3.0";
-const DEFAULT_CLOUD_CODE_USER_AGENT: &str = "antigravity/1.20.5 windows/amd64";
+const DEFAULT_CLOUD_CODE_USER_AGENT: &str =
+    "antigravity/2.25.0 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)";
 const DEFAULT_LOAD_CODE_ASSIST_USER_AGENT: &str =
-    "antigravity/1.20.5 windows/amd64 google-api-nodejs-client/10.3.0";
+    "antigravity/2.25.0 windows/amd64 google-api-nodejs-client/10.3.0";
 const DEFAULT_X_GOOG_API_CLIENT_NODE_VERSION: &str = "22.21.1";
 
 #[derive(Debug, Clone, Default)]
@@ -39,10 +36,17 @@ pub struct QuotaCloudCodeContext {
 impl QuotaCloudCodeContext {
     pub fn from_token(token: &TokenData) -> Self {
         Self {
-            preferred_project_id: token.project_id.clone(),
+            preferred_project_id: valid_cloud_code_project_id(token.project_id.as_deref())
+                .map(str::to_string),
             is_gcp_tos: token.is_gcp_tos.unwrap_or(false),
         }
     }
+}
+
+fn valid_cloud_code_project_id(project_id: Option<&str>) -> Option<&str> {
+    project_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "aicode-consumers")
 }
 
 fn env_var_trimmed(name: &str) -> Option<String> {
@@ -73,13 +77,83 @@ fn env_quality_is_insider_or_dev() -> bool {
     )
 }
 
-fn official_antigravity_version_for_cloud_code() -> String {
-    let version = crate::modules::wakeup_gateway::official_antigravity_app_version();
-    let trimmed = version.trim();
-    if trimmed.is_empty() {
-        return DEFAULT_CLOUD_CODE_IDE_VERSION.to_string();
+fn parse_semver_tuple(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version
+        .trim()
+        .trim_start_matches('v')
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn resolve_cloud_code_version(
+    official_version: &str,
+    cached_installed_version: impl FnOnce() -> Option<String>,
+) -> String {
+    let installed;
+    let version = if official_version.trim().is_empty() {
+        installed = cached_installed_version().unwrap_or_default();
+        installed.trim()
+    } else {
+        official_version.trim()
+    };
+    match (
+        parse_semver_tuple(version),
+        parse_semver_tuple(DEFAULT_CLOUD_CODE_IDE_VERSION),
+    ) {
+        (Some(detected), Some(minimum)) if detected >= minimum => version.to_string(),
+        _ => DEFAULT_CLOUD_CODE_IDE_VERSION.to_string(),
     }
-    trimmed.to_string()
+}
+
+// Quota reads use cached metadata immediately; native process/file probes run off-thread.
+static VERSION_PROBE: std::sync::Mutex<(bool, Option<std::time::Instant>)> =
+    std::sync::Mutex::new((false, None));
+
+fn schedule_installed_version_probe() {
+    let Ok(mut state) = VERSION_PROBE.try_lock() else {
+        return;
+    };
+    if state.0
+        || state
+            .1
+            .is_some_and(|started| started.elapsed() < std::time::Duration::from_secs(60))
+    {
+        return;
+    }
+    *state = (true, Some(std::time::Instant::now()));
+    drop(state);
+    tauri::async_runtime::spawn(async {
+        let result = tauri::async_runtime::spawn_blocking(|| {
+            crate::commands::system::resolve_antigravity_installed_version_info_for_target(None)
+        })
+        .await;
+        if let Err(error) = result {
+            modules::logger::log_warn(&format!("[Quota] Installed version probe failed: {error}"));
+        }
+        if let Ok(mut state) = VERSION_PROBE.lock() {
+            state.0 = false;
+        }
+    });
+}
+
+fn official_antigravity_version_for_cloud_code() -> String {
+    resolve_cloud_code_version(
+        &crate::modules::wakeup_gateway::official_antigravity_app_version(),
+        || {
+            let cached =
+                crate::commands::system::get_cached_antigravity_installed_version_info_for_target(
+                    None,
+                );
+            if cached.is_none() {
+                schedule_installed_version_probe();
+            }
+            cached.map(|info| info.version)
+        },
+    )
 }
 
 fn load_code_assist_user_agent_os() -> &'static str {
@@ -158,14 +232,17 @@ fn build_load_code_assist_user_agent() -> String {
     )
 }
 
-fn build_cloud_code_user_agent() -> String {
+pub(crate) fn build_cloud_code_user_agent() -> String {
     let ide_version = official_antigravity_version_for_cloud_code();
     let os = load_code_assist_user_agent_os();
     let arch = load_code_assist_user_agent_arch();
     if ide_version.trim().is_empty() || os.trim().is_empty() || arch.trim().is_empty() {
         return DEFAULT_CLOUD_CODE_USER_AGENT.to_string();
     }
-    format!("antigravity/{} {}/{}", ide_version, os, arch)
+    format!(
+        "antigravity/{} (aidev_client; os_type={}; arch={}; cl={})",
+        ide_version, os, arch, DEFAULT_CLOUD_CODE_CL
+    )
 }
 
 fn load_code_assist_user_agent() -> String {
@@ -250,30 +327,39 @@ fn build_cloud_code_metadata(duet_project: Option<&str>) -> Value {
     Value::Object(metadata)
 }
 
-fn resolve_cloud_code_base_url(ctx: &QuotaCloudCodeContext) -> String {
-    // 与 Antigravity IDE.app 的 IYs(...) 选择顺序保持一致：override > gcpTos > internal(insider/dev) > daily
-    if let Some(override_url) = env_var_trimmed("ANTIGRAVITY_CLOUD_CODE_URL_OVERRIDE") {
-        return override_url;
+pub(crate) fn resolve_cloud_code_base_url(ctx: &QuotaCloudCodeContext) -> String {
+    select_cloud_code_base_url(
+        ctx,
+        env_var_trimmed("ANTIGRAVITY_CLOUD_CODE_URL_OVERRIDE").as_deref(),
+        env_bool("ANTIGRAVITY_IS_GOOGLE_INTERNAL"),
+        env_quality_is_insider_or_dev(),
+    )
+}
+
+fn select_cloud_code_base_url(
+    ctx: &QuotaCloudCodeContext,
+    override_url: Option<&str>,
+    is_google_internal: bool,
+    is_insider_or_dev: bool,
+) -> String {
+    // Preserve the host routing order: override > GCP ToS with project > internal > daily.
+    if let Some(override_url) = override_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return override_url.to_string();
     }
 
-    if ctx.is_gcp_tos {
+    if ctx.is_gcp_tos && valid_cloud_code_project_id(ctx.preferred_project_id.as_deref()).is_some()
+    {
         return CLOUD_CODE_PROD_BASE_URL.to_string();
     }
 
-    if env_bool("ANTIGRAVITY_IS_GOOGLE_INTERNAL") && env_quality_is_insider_or_dev() {
+    if is_google_internal && is_insider_or_dev {
         return CLOUD_CODE_AUTOPUSH_SANDBOX_BASE_URL.to_string();
     }
 
     CLOUD_CODE_DAILY_BASE_URL.to_string()
-}
-
-fn truncate_log_text(text: &str, max_len: usize) -> String {
-    if text.chars().count() <= max_len {
-        return text.to_string();
-    }
-    let mut preview = text.chars().take(max_len).collect::<String>();
-    preview.push_str("...");
-    preview
 }
 
 fn header_value(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> String {
@@ -292,81 +378,6 @@ fn log_subscription_tier_result(email: &str, subscription_tier: Option<&String>,
             "⚠️ [{}] 订阅识别失败: UNKNOWN ({})",
             email, reason
         ));
-    }
-}
-
-fn hash_email(email: &str) -> String {
-    let normalized = email.trim().to_lowercase();
-    let mut hasher = Sha256::new();
-    hasher.update(normalized.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
-fn api_cache_path(source: &str, email: &str) -> Result<PathBuf, String> {
-    let data_dir = modules::account::get_data_dir()?;
-    let dir = data_dir.join(API_CACHE_DIR).join(source);
-    if !dir.exists() {
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("Failed to create quota api cache dir: {}", e))?;
-    }
-    Ok(dir.join(format!("{}.json", hash_email(email))))
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct QuotaApiCacheRecord {
-    version: u8,
-    source: String,
-    custom_source: String,
-    email: String,
-    project_id: Option<String>,
-    updated_at: i64,
-    payload: serde_json::Value,
-}
-
-fn read_api_cache(source: &str, email: &str) -> Option<QuotaApiCacheRecord> {
-    let path = api_cache_path(source, email).ok()?;
-    let content = fs::read_to_string(path).ok()?;
-    let record = serde_json::from_str::<QuotaApiCacheRecord>(&content).ok()?;
-    if record.version != API_CACHE_VERSION {
-        return None;
-    }
-    if record.source != source {
-        return None;
-    }
-    Some(record)
-}
-
-fn is_api_cache_valid(record: &QuotaApiCacheRecord) -> bool {
-    let now_ms = Utc::now().timestamp_millis();
-    now_ms - record.updated_at < API_CACHE_TTL_MS
-}
-
-fn api_cache_age_secs(record: &QuotaApiCacheRecord) -> i64 {
-    let now_ms = Utc::now().timestamp_millis();
-    std::cmp::max(0, (now_ms - record.updated_at) / 1000)
-}
-
-fn write_api_cache(
-    source: &str,
-    custom_source: &str,
-    email: &str,
-    project_id: Option<String>,
-    payload: serde_json::Value,
-) {
-    if let Ok(path) = api_cache_path(source, email) {
-        let record = QuotaApiCacheRecord {
-            version: API_CACHE_VERSION,
-            source: source.to_string(),
-            custom_source: custom_source.to_string(),
-            email: email.to_string(),
-            project_id,
-            updated_at: Utc::now().timestamp_millis(),
-            payload,
-        };
-        if let Ok(content) = serde_json::to_string_pretty(&record) {
-            let _ = fs::write(path, content);
-        }
     }
 }
 
@@ -391,16 +402,61 @@ struct QuotaInfo {
     reset_time: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct QuotaFetchError {
-    pub code: Option<u16>,
-    pub message: String,
+pub(crate) fn is_explicit_quota_denial(reason: Option<&str>, validation_url: Option<&str>) -> bool {
+    matches!(reason, Some("VALIDATION_REQUIRED" | "SUBSCRIPTION_REQUIRED"))
+        || validation_url.is_some_and(|url| !url.trim().is_empty())
 }
 
-#[derive(Debug, Clone)]
-pub struct QuotaFetchResult {
-    pub quota: QuotaData,
-    pub error: Option<QuotaFetchError>,
+pub fn format_google_validation_url(raw_url: &str, email: &str) -> String {
+    let email = email.trim();
+    if raw_url.trim().is_empty() || email.is_empty() {
+        return raw_url.to_string();
+    }
+
+    match url::Url::parse(raw_url) {
+        Ok(mut parsed) => {
+            let host = match parsed.host_str() {
+                Some(h) => h.to_ascii_lowercase(),
+                None => return raw_url.to_string(),
+            };
+            let is_google_host = host == "accounts.google.com"
+                || host == "google.com"
+                || host.ends_with(".google.com");
+            if !is_google_host {
+                return raw_url.to_string();
+            }
+
+            let mut pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+            let has_valid_authuser = pairs.iter().any(|(k, v)| {
+                k == "authuser"
+                    && !v.trim().is_empty()
+                    && !v.trim().chars().all(|c| c.is_ascii_digit())
+            });
+            let has_login_hint = pairs
+                .iter()
+                .any(|(k, v)| k == "login_hint" && !v.trim().is_empty());
+            let has_email = pairs
+                .iter()
+                .any(|(k, v)| k == "Email" && !v.trim().is_empty());
+
+            if !has_valid_authuser {
+                pairs.retain(|(k, _)| k != "authuser");
+                pairs.push(("authuser".to_string(), email.to_string()));
+            }
+            if !has_login_hint {
+                pairs.retain(|(k, _)| k != "login_hint");
+                pairs.push(("login_hint".to_string(), email.to_string()));
+            }
+            if !has_email {
+                pairs.retain(|(k, _)| k != "Email");
+                pairs.push(("Email".to_string(), email.to_string()));
+            }
+
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+            parsed.to_string()
+        }
+        Err(_) => raw_url.to_string(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -415,18 +471,56 @@ struct LoadProjectResponse {
     allowed_tiers: Option<Vec<AllowedTier>>,
 }
 
+impl LoadProjectResponse {
+    fn current_gcp_tos(&self) -> Option<bool> {
+        let current = self.current_tier.as_ref()?;
+        current.uses_gcp_tos.or_else(|| {
+            let id = current.id.as_deref()?;
+            self.allowed_tiers.as_ref()?.iter().find_map(|tier| {
+                (tier.id.as_deref() == Some(id)).then_some(tier.uses_gcp_tos).flatten()
+            })
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct AllowedTier {
     id: Option<String>,
     #[serde(rename = "isDefault")]
     is_default: Option<bool>,
+    #[serde(rename = "usesGcpTos")]
+    uses_gcp_tos: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Tier {
     id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(rename = "clientExperienceTag", default)]
+    client_experience_tag: Option<String>,
+    #[serde(rename = "usesGcpTos")]
+    uses_gcp_tos: Option<bool>,
     #[serde(rename = "availableCredits", default)]
     available_credits: Option<Vec<AvailableCreditRaw>>,
+}
+
+impl Tier {
+    fn resolved_identifier(&self) -> Option<String> {
+        [
+            self.id.as_deref(),
+            self.client_experience_tag.as_deref(),
+            self.name.as_deref(),
+            self.description.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -452,9 +546,6 @@ struct OnboardResponse {
     project: Option<serde_json::Value>,
 }
 
-fn create_client() -> reqwest::Client {
-    crate::utils::http::create_client(15)
-}
 
 fn build_load_code_assist_payload(project_id: Option<&str>) -> serde_json::Value {
     let mut payload = json!({
@@ -623,13 +714,53 @@ fn extract_credits_from_tier(tier: &Tier) -> Vec<CreditInfo> {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone)]
+pub struct ProjectMetadataResult {
+    pub project_id: Option<String>,
+    pub subscription_tier: Option<String>,
+    pub credits: Vec<CreditInfo>,
+    pub is_gcp_tos: Option<bool>,
+}
+
 /// 获取项目 ID、订阅类型和积分信息（优先使用 token 中的 project_id / is_gcp_tos 上下文）
 pub async fn fetch_project_id_for_token(
     token: &TokenData,
     email: &str,
 ) -> (Option<String>, Option<String>, Vec<CreditInfo>) {
+    let meta = fetch_project_metadata_for_token(token, email).await;
+    (meta.project_id, meta.subscription_tier, meta.credits)
+}
+
+/// 获取项目 ID、订阅类型和积分信息，并在配置账号独立代理时通过该代理请求。
+pub async fn fetch_project_id_for_token_with_proxy(
+    token: &TokenData,
+    email: &str,
+    egress_proxy_url: Option<&str>,
+) -> Result<(Option<String>, Option<String>, Vec<CreditInfo>), String> {
+    let client = crate::utils::http::create_platform_client_with_proxy("antigravity", 15, egress_proxy_url)?;
     let ctx = QuotaCloudCodeContext::from_token(token);
-    fetch_project_id_with_context(&token.access_token, email, &ctx).await
+    let meta =
+        fetch_project_metadata_with_context_and_client(&client, &token.access_token, email, &ctx)
+            .await;
+    Ok((meta.project_id, meta.subscription_tier, meta.credits))
+}
+
+pub async fn fetch_project_metadata_for_token(
+    token: &TokenData,
+    email: &str,
+) -> ProjectMetadataResult {
+    let ctx = QuotaCloudCodeContext::from_token(token);
+    fetch_project_metadata_with_context(&token.access_token, email, &ctx).await
+}
+
+/// Same as [`fetch_project_metadata_for_token`], routed through an account-level client.
+pub async fn fetch_project_metadata_for_token_with_client(
+    token: &TokenData,
+    email: &str,
+    client: &reqwest::Client,
+) -> ProjectMetadataResult {
+    let ctx = QuotaCloudCodeContext::from_token(token);
+    fetch_project_metadata_with_context_and_client(client, &token.access_token, email, &ctx).await
 }
 
 pub async fn fetch_project_id_with_context(
@@ -637,11 +768,41 @@ pub async fn fetch_project_id_with_context(
     email: &str,
     ctx: &QuotaCloudCodeContext,
 ) -> (Option<String>, Option<String>, Vec<CreditInfo>) {
-    let client = create_client();
+    let meta = fetch_project_metadata_with_context(access_token, email, ctx).await;
+    (meta.project_id, meta.subscription_tier, meta.credits)
+}
+
+pub async fn fetch_project_metadata_with_context(
+    access_token: &str,
+    email: &str,
+    ctx: &QuotaCloudCodeContext,
+) -> ProjectMetadataResult {
+    let client = match crate::utils::http::create_platform_client_with_proxy("antigravity", 15, None) {
+        Ok(client) => client,
+        Err(error) => {
+            crate::modules::logger::log_warn(&format!("Antigravity project lookup could not prepare a client: {error}"));
+            return ProjectMetadataResult {
+                project_id: None,
+                subscription_tier: None,
+                credits: Vec::new(),
+                is_gcp_tos: None,
+            };
+        }
+    };
+    fetch_project_metadata_with_context_and_client(&client, access_token, email, ctx).await
+}
+
+async fn fetch_project_metadata_with_context_and_client(
+    client: &reqwest::Client,
+    access_token: &str,
+    email: &str,
+    ctx: &QuotaCloudCodeContext,
+) -> ProjectMetadataResult {
     let mut subscription_tier: Option<String> = None;
     let mut allowed_tiers: Vec<AllowedTier> = Vec::new();
     let mut last_error: Option<String> = None;
     let mut credits: Vec<CreditInfo> = Vec::new();
+    let mut resolved_is_gcp_tos: Option<bool> = None;
     let base_url = resolve_cloud_code_base_url(ctx);
     let ua = load_code_assist_user_agent();
     let x_goog_api_client = load_code_assist_x_goog_api_client();
@@ -689,11 +850,17 @@ pub async fn fetch_project_id_with_context(
                             match serde_json::from_str::<LoadProjectResponse>(&text) {
                                 Ok(data) => {
                                     let paid_tier_id =
-                                        data.paid_tier.as_ref().and_then(|tier| tier.id.clone());
+                                        data.paid_tier.as_ref().and_then(Tier::resolved_identifier);
                                     let current_tier_id =
-                                        data.current_tier.as_ref().and_then(|tier| tier.id.clone());
+                                        data.current_tier.as_ref().and_then(Tier::resolved_identifier);
                                     subscription_tier =
                                         paid_tier_id.clone().or(current_tier_id.clone());
+
+                                    // The default allowed tier is an onboarding option, not the active tier.
+                                    let detected_gcp_tos = data.current_gcp_tos();
+                                    if detected_gcp_tos.is_some() {
+                                        resolved_is_gcp_tos = detected_gcp_tos;
+                                    }
 
                                     // 提取积分数据
                                     if let Some(ref paid_tier) = data.paid_tier {
@@ -715,7 +882,6 @@ pub async fn fetch_project_id_with_context(
                                             ));
                                         }
                                     }
-
                                     if subscription_tier.is_some() {
                                         log_subscription_tier_result(
                                             email,
@@ -735,12 +901,12 @@ pub async fn fetch_project_id_with_context(
                                             })
                                             .unwrap_or_else(|| "-".to_string());
                                         let reason = format!(
-                                        "loadCodeAssist 成功但无 tier: paidTier={:?}, currentTier={:?}, allowedTiers=[{}], hasProject={}",
-                                        paid_tier_id,
-                                        current_tier_id,
-                                        allowed_tier_preview,
-                                        data.project.is_some()
-                                    );
+                                            "loadCodeAssist 成功但无 tier: paidTier={:?}, currentTier={:?}, allowedTiers=[{}], hasProject={}",
+                                            paid_tier_id,
+                                            current_tier_id,
+                                            allowed_tier_preview,
+                                            data.project.is_some()
+                                        );
                                         log_subscription_tier_result(
                                             email,
                                             subscription_tier.as_ref(),
@@ -748,10 +914,20 @@ pub async fn fetch_project_id_with_context(
                                         );
                                     }
 
-                                    let response_project_id =
-                                        data.project.as_ref().and_then(extract_project_id);
+                                    let response_project_id = data
+                                        .project
+                                        .as_ref()
+                                        .and_then(extract_project_id)
+                                        .filter(|id| {
+                                            !id.trim().is_empty() && id.trim() != "aicode-consumers"
+                                        });
                                     if let Some(project_id) = response_project_id.clone() {
-                                        return (Some(project_id), subscription_tier, credits);
+                                        return ProjectMetadataResult {
+                                            project_id: Some(project_id),
+                                            subscription_tier,
+                                            credits,
+                                            is_gcp_tos: resolved_is_gcp_tos,
+                                        };
                                     }
 
                                     if let Some(tiers) = data.allowed_tiers {
@@ -774,12 +950,17 @@ pub async fn fetch_project_id_with_context(
                                         .await
                                         {
                                             Ok(project_id) => {
-                                                if let Some(project_id) = project_id {
-                                                    return (
-                                                        Some(project_id),
+                                                let clean_project_id = project_id.filter(|id| {
+                                                    !id.trim().is_empty()
+                                                        && id.trim() != "aicode-consumers"
+                                                });
+                                                if let Some(project_id) = clean_project_id {
+                                                    return ProjectMetadataResult {
+                                                        project_id: Some(project_id),
                                                         subscription_tier,
                                                         credits,
-                                                    );
+                                                        is_gcp_tos: resolved_is_gcp_tos,
+                                                    };
                                                 }
                                             }
                                             Err(err) => {
@@ -791,7 +972,12 @@ pub async fn fetch_project_id_with_context(
                                         }
                                     }
 
-                                    return (None, subscription_tier, credits);
+                                    return ProjectMetadataResult {
+                                        project_id: None,
+                                        subscription_tier,
+                                        credits,
+                                        is_gcp_tos: resolved_is_gcp_tos,
+                                    };
                                 }
                                 Err(err) => {
                                     last_error = Some(format!("loadCodeAssist 解析失败: {}", err));
@@ -824,7 +1010,7 @@ pub async fn fetch_project_id_with_context(
                                 header_value(&headers, reqwest::header::CONTENT_LENGTH)
                             );
                             crate::modules::logger::log_error(&format!(
-                                "❌ [{}] loadCodeAssist 响应读取失败: {}, {}",
+                                "❌ [{}] loadCodeAssist 请求失败: {}, {}",
                                 email, err, header_info
                             ));
                         }
@@ -839,7 +1025,12 @@ pub async fn fetch_project_id_with_context(
                         text.len()
                     );
                     log_subscription_tier_result(email, subscription_tier.as_ref(), &reason);
-                    return (None, subscription_tier, credits);
+                    return ProjectMetadataResult {
+                        project_id: None,
+                        subscription_tier,
+                        credits,
+                        is_gcp_tos: resolved_is_gcp_tos,
+                    };
                 } else if status == reqwest::StatusCode::FORBIDDEN {
                     let text = res.text().await.unwrap_or_default();
                     let reason = format!(
@@ -850,7 +1041,12 @@ pub async fn fetch_project_id_with_context(
                         text.len()
                     );
                     log_subscription_tier_result(email, subscription_tier.as_ref(), &reason);
-                    return (None, subscription_tier, credits);
+                    return ProjectMetadataResult {
+                        project_id: None,
+                        subscription_tier,
+                        credits,
+                        is_gcp_tos: resolved_is_gcp_tos,
+                    };
                 } else {
                     let text = res.text().await.unwrap_or_default();
                     let retryable =
@@ -895,7 +1091,12 @@ pub async fn fetch_project_id_with_context(
         log_subscription_tier_result(email, subscription_tier.as_ref(), "未知错误");
     }
 
-    (None, subscription_tier, credits)
+    ProjectMetadataResult {
+        project_id: None,
+        subscription_tier,
+        credits,
+        is_gcp_tos: resolved_is_gcp_tos,
+    }
 }
 
 fn build_quota_data_from_response(
@@ -903,8 +1104,17 @@ fn build_quota_data_from_response(
     subscription_tier: Option<String>,
     credits: Vec<CreditInfo>,
     quota_summary: Option<serde_json::Value>,
+    is_gcp_tos: Option<bool>,
+    project_id: Option<String>,
 ) -> QuotaData {
     let mut quota_data = QuotaData::new();
+    quota_data.quota_summary_groups = quota_summary
+        .as_ref()
+        .and_then(crate::models::quota::QuotaSummaryGroup::parse);
+    quota_data.quota_summary_stale = quota_data.quota_summary_groups.is_none();
+    if !quota_data.quota_summary_stale {
+        quota_data.quota_summary_updated_at = Some(quota_data.last_updated);
+    }
 
     for (name, info) in quota_response.models {
         let display_name = info
@@ -946,9 +1156,13 @@ fn build_quota_data_from_response(
                             .map(|s| s.to_string());
 
                         if let (Some(id), Some(fraction)) = (bucket_id, remaining_fraction) {
-                            let percentage = (fraction * 100.0) as i32;
-                            let reset_str = reset_time.unwrap_or_default();
-                            quota_data.add_model(id, display_name, percentage, reset_str);
+                            quota_data.models.push(crate::models::quota::ModelQuota {
+                                name: id,
+                                display_name,
+                                percentage: (fraction * 100.0) as i32,
+                                reset_time: reset_time.unwrap_or_default(),
+                                summary_exhausted: Some(fraction == 0.0),
+                            });
                         }
                     }
                 }
@@ -958,225 +1172,436 @@ fn build_quota_data_from_response(
 
     quota_data.subscription_tier = subscription_tier;
     quota_data.credits = credits;
+    quota_data.is_gcp_tos = is_gcp_tos;
+    quota_data.project_id = project_id;
     quota_data
 }
 
-pub async fn fetch_quota_for_token(
-    token: &TokenData,
-    email: &str,
-    skip_cache: bool,
-) -> crate::error::AppResult<QuotaFetchResult> {
-    let ctx = QuotaCloudCodeContext::from_token(token);
-    fetch_quota_with_context(&token.access_token, email, skip_cache, &ctx).await
+pub(crate) struct ComposerQuotaSnapshot {
+    pub complete: bool,
+    pub email: Option<String>,
+    pub quota: QuotaData,
 }
 
-pub async fn fetch_quota_with_context(
-    access_token: &str,
-    email: &str,
-    skip_cache: bool,
-    ctx: &QuotaCloudCodeContext,
-) -> crate::error::AppResult<QuotaFetchResult> {
-    use crate::error::AppError;
+pub(crate) fn quota_data_from_composer_snapshot(
+    summary: Option<&serde_json::Value>,
+    status: Option<&serde_json::Value>,
+) -> Option<ComposerQuotaSnapshot> {
+    let summary_body = summary
+        .and_then(|value| value.get("response").or(Some(value)))
+        .filter(|value| !value.is_null())
+        .cloned();
+    let status_root = status
+        .and_then(|value| value.get("userStatus").or(Some(value)))
+        .filter(|value| !value.is_null());
 
-    let base_url = resolve_cloud_code_base_url(ctx);
-    let (resolved_project_id, subscription_tier, credits) =
-        fetch_project_id_with_context(access_token, email, ctx).await;
-    let effective_project_id = resolved_project_id
-        .clone()
-        .or_else(|| ctx.preferred_project_id.clone());
+    let email = status_root
+        .and_then(|root| {
+            root.get("email").and_then(Value::as_str).or_else(|| {
+                root.get("userInfo")
+                    .and_then(|info| info.get("email"))
+                    .and_then(Value::as_str)
+            })
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
 
-    // 保留缓存，但缓存命中前仍先执行与 Antigravity IDE.app 对齐的项目识别流程。
-    if !skip_cache {
-        if let Some(record) = read_api_cache("authorized", email) {
-            if is_api_cache_valid(&record) {
-                crate::modules::logger::log_info(&format!(
-                    "[QuotaApiCache] Using api cache for {} (age: {}s)",
-                    email,
-                    api_cache_age_secs(&record),
-                ));
-                if let Ok(quota_response) =
-                    serde_json::from_value::<QuotaResponse>(record.payload.clone())
-                {
-                    let quota_summary = record.payload.get("quota_summary").cloned();
-                    let quota_data = build_quota_data_from_response(
-                        quota_response,
-                        subscription_tier.clone(),
-                        credits.clone(),
-                        quota_summary,
-                    );
-                    return Ok(QuotaFetchResult {
-                        quota: quota_data,
-                        error: None,
-                    });
-                }
-            } else {
-                crate::modules::logger::log_info(&format!(
-                    "[QuotaApiCache] Cache expired for {} (age: {}s), fetching from network",
-                    email,
-                    api_cache_age_secs(&record),
-                ));
+    let subscription_tier = status_root
+        .and_then(|root| {
+            root.get("userTier")
+                .and_then(|tier| tier.get("id").or_else(|| tier.get("name")))
+                .or_else(|| {
+                    root.get("planStatus")
+                        .and_then(|plan| plan.get("planInfo"))
+                        .and_then(|info| info.get("planName"))
+                })
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
+        .map(str::to_string);
+
+    let mut models = std::collections::HashMap::new();
+    let mut model_quotas_valid = true;
+    if let Some(configs) = status_root
+        .and_then(|root| root.get("cascadeModelConfigData"))
+        .and_then(|data| data.get("clientModelConfigs"))
+        .and_then(Value::as_array)
+    {
+        for config in configs {
+            let Some(quota_info) = config.get("quotaInfo") else {
+                continue;
+            };
+            let reset_time = quota_info
+                .get("resetTime")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let display_name = config
+                .get("label")
+                .or_else(|| config.get("modelDisplayName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let Some(raw_id) = config
+                .get("modelOrAlias")
+                .and_then(|model| model.get("model").or_else(|| model.get("alias")))
+                .or_else(|| config.get("modelId"))
+                .or_else(|| config.get("model"))
+                .or_else(|| config.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let lower_id = raw_id.to_ascii_lowercase();
+            let lower_label = display_name.as_deref().unwrap_or("").to_ascii_lowercase();
+            let is_relevant = lower_id.contains("gemini")
+                || lower_id.contains("claude")
+                || lower_label.contains("gemini")
+                || lower_label.contains("claude")
+                || lower_label.contains("gpt");
+            if !is_relevant {
+                continue;
             }
+            let Some(remaining_fraction) =
+                quota_info.get("remainingFraction").and_then(Value::as_f64)
+            else {
+                model_quotas_valid = false;
+                continue;
+            };
+            model_quotas_valid &= (0.0..=1.0).contains(&remaining_fraction);
+            let key = if lower_id.contains("gemini") || lower_id.contains("claude") {
+                lower_id
+            } else if let Some(label) = display_name.as_deref() {
+                label.to_ascii_lowercase().replace(' ', "-")
+            } else {
+                lower_id
+            };
+            models.insert(
+                key,
+                ModelInfo {
+                    display_name,
+                    quota_info: Some(QuotaInfo {
+                        remaining_fraction: Some(remaining_fraction),
+                        reset_time,
+                    }),
+                },
+            );
         }
     }
 
-    let client = create_client();
-    let payload = effective_project_id
+    let model_quotas_complete = model_quotas_valid && !models.is_empty();
+    let summary_buckets_valid = summary_body
         .as_ref()
-        .map(|id| json!({ "project": id }))
-        .unwrap_or_else(|| json!({}));
-    let cloud_code_user_agent = build_cloud_code_user_agent();
+        .and_then(|summary| summary.get("groups"))
+        .and_then(Value::as_array)
+        .is_some_and(|groups| {
+            groups.iter().all(|group| {
+                group
+                    .get("buckets")
+                    .and_then(Value::as_array)
+                    .is_some_and(|buckets| {
+                        !buckets.is_empty()
+                            && buckets.iter().all(|bucket| {
+                                bucket
+                                    .get("remainingFraction")
+                                    .and_then(Value::as_f64)
+                                    .is_some_and(|fraction| (0.0..=1.0).contains(&fraction))
+                            })
+                    })
+            })
+        });
+    let quota = build_quota_data_from_response(
+        QuotaResponse { models },
+        subscription_tier,
+        Vec::new(),
+        summary_body,
+        None,
+        None,
+    );
+    if quota.models.is_empty() && quota.quota_summary_groups.is_none() {
+        return None;
+    }
+    let complete = model_quotas_complete
+        && summary_buckets_valid
+        && quota
+            .quota_summary_groups
+            .as_ref()
+            .is_some_and(|groups| !groups.is_empty());
+    Some(ComposerQuotaSnapshot {
+        complete,
+        email,
+        quota,
+    })
+}
 
-    let max_retries = 3;
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct AntigravityQuotaWindowSpec {
+    pub id: String,
+    pub model: String,
+    pub weekly: bool,
+    pub aliases: Vec<String>,
+}
 
-    for attempt in 1..=max_retries {
-        match client
-            .post(format!("{}/{}", base_url, FETCH_AVAILABLE_MODELS_PATH))
-            .bearer_auth(access_token)
-            .header(reqwest::header::USER_AGENT, &cloud_code_user_agent)
-            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-            .json(&payload)
-            .send()
-            .await
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedAntigravityWindow {
+    pub canonical_id: String,
+    pub raw_id: String,
+    pub label: String,
+    pub percentage: i32,
+    pub reset_time: String,
+    pub sort_rank: usize,
+    pub aliases: Vec<String>,
+}
+
+pub(crate) fn antigravity_quota_windows() -> &'static [AntigravityQuotaWindowSpec] {
+    static WINDOWS: std::sync::OnceLock<Vec<AntigravityQuotaWindowSpec>> =
+        std::sync::OnceLock::new();
+    WINDOWS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../src/utils/antigravityQuotaWindows.json"))
+            .expect("valid Antigravity quota windows")
+    })
+}
+
+pub(crate) fn translate_quota_label_or(lang: &str, key: &str, fallback: &str) -> String {
+    let translated = crate::modules::i18n::translate(lang, key, &[]);
+    if translated != key {
+        translated
+    } else {
+        fallback.to_string()
+    }
+}
+
+pub(crate) fn format_antigravity_window_label(lang: &str, title: &str, period: &str) -> String {
+    let period = period.trim();
+    if period.is_empty() {
+        return title.to_string();
+    }
+    let localized = if period.eq_ignore_ascii_case("weekly") {
+        translate_quota_label_or(lang, "common.quota.weeklyWindow", "Weekly")
+    } else {
+        period.to_string()
+    };
+    format!("{title} ({localized})")
+}
+
+impl AntigravityQuotaWindowSpec {
+    pub(crate) fn find<'a>(&self, quota: &'a QuotaData) -> Option<&'a crate::models::quota::ModelQuota> {
+        self.aliases.iter().find_map(|alias| {
+            quota
+                .models
+                .iter()
+                .find(|model| model.name.eq_ignore_ascii_case(alias))
+        })
+    }
+
+    pub(crate) fn matches_metric(&self, metric: &str) -> bool {
+        self.id.eq_ignore_ascii_case(metric)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(metric))
+    }
+
+    pub(crate) fn label(&self, lang: &str) -> String {
+        format_antigravity_window_label(lang, &self.model, if self.weekly { "weekly" } else { "5h" })
+    }
+}
+
+fn find_known_antigravity_window(
+    canonical_id: &str,
+    raw_id: &str,
+) -> Option<(usize, &'static AntigravityQuotaWindowSpec)> {
+    antigravity_quota_windows()
+        .iter()
+        .enumerate()
+        .find(|(_, window)| {
+            window.id.eq_ignore_ascii_case(canonical_id)
+                || window
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(raw_id))
+        })
+}
+
+pub(crate) fn resolve_antigravity_summary_windows(
+    lang: &str,
+    quota: &QuotaData,
+) -> Vec<ResolvedAntigravityWindow> {
+    let effective = quota.effective_now();
+    let windows = antigravity_quota_windows();
+    if let Some(groups) = effective.quota_summary_groups.as_ref() {
+        let mut resolved = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        for group in crate::models::quota::QuotaSummaryGroup::without_retired_argon(groups.clone())
         {
-            Ok(response) => {
-                if response.error_for_status_ref().is_err() {
-                    let status = response.status();
-
-                    if status == reqwest::StatusCode::FORBIDDEN {
-                        crate::modules::logger::log_warn(&format!(
-                            "账号无权限 (403 Forbidden), 标记为 forbidden 状态: {}",
-                            email
-                        ));
-                        let text = response.text().await.unwrap_or_default();
-                        let mut q = QuotaData::new();
-                        q.is_forbidden = true;
-                        q.subscription_tier = subscription_tier.clone();
-                        let message = if text.trim().is_empty() {
-                            "API returned 403 Forbidden".to_string()
-                        } else {
-                            text
-                        };
-                        return Ok(QuotaFetchResult {
-                            quota: q,
-                            error: Some(QuotaFetchError {
-                                code: Some(status.as_u16()),
-                                message,
-                            }),
-                        });
-                    }
-
-                    if attempt < max_retries {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        continue;
-                    }
-
-                    let text = response.text().await.unwrap_or_default();
-                    return Err(AppError::Unknown(format!(
-                        "API 错误: {} - {}",
-                        status, text
-                    )));
+            for window in group.windows {
+                let canonical = window.canonical_id();
+                let known = find_known_antigravity_window(&canonical, &window.id);
+                let dedup_id = known
+                    .map(|(_, entry)| entry.id.clone())
+                    .unwrap_or_else(|| canonical.clone());
+                if !seen_ids.insert(dedup_id.to_ascii_lowercase()) {
+                    continue;
                 }
-
-                let body = response.text().await.map_err(AppError::Network)?;
-                let mut payload_value: serde_json::Value = serde_json::from_str(&body)
-                    .map_err(|e| AppError::Unknown(format!("API 响应解析失败: {}", e)))?;
-
-                // Fetch retrieveUserQuotaSummary to get weekly and 5h buckets
-                let summary_url = format!("{}/v1internal:retrieveUserQuotaSummary", base_url);
-                let mut quota_summary_val: Option<serde_json::Value> = None;
-                crate::modules::logger::log_info(&format!(
-                    "[Quota] 发送 retrieveUserQuotaSummary, url: {}",
-                    summary_url
-                ));
-                match client
-                    .post(&summary_url)
-                    .bearer_auth(access_token)
-                    .header(reqwest::header::USER_AGENT, &cloud_code_user_agent)
-                    .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-                    .json(&payload)
-                    .send()
-                    .await
-                {
-                    Ok(res) => {
-                        let status = res.status();
-                        crate::modules::logger::log_info(&format!(
-                            "[Quota] retrieveUserQuotaSummary 返回状态码: {}",
-                            status
-                        ));
-                        if status.is_success() {
-                            if let Ok(summary_body) = res.text().await {
-                                crate::modules::logger::log_info(&format!(
-                                    "[Quota] retrieveUserQuotaSummary 响应长度: {}",
-                                    summary_body.len()
-                                ));
-                                if let Ok(val) =
-                                    serde_json::from_str::<serde_json::Value>(&summary_body)
-                                {
-                                    quota_summary_val = Some(val.clone());
-                                    // Merge into payload_value for caching
-                                    if let Some(obj) = payload_value.as_object_mut() {
-                                        obj.insert("quota_summary".to_string(), val);
-                                        crate::modules::logger::log_info(
-                                            "[Quota] 成功将 quota_summary 合并到 payload_value",
-                                        );
-                                    }
-                                } else {
-                                    crate::modules::logger::log_error(
-                                        "[Quota] retrieveUserQuotaSummary JSON 解析失败",
-                                    );
-                                }
-                            } else {
-                                crate::modules::logger::log_error(
-                                    "[Quota] retrieveUserQuotaSummary 读取 body 失败",
-                                );
-                            }
-                        } else {
-                            let err_text = res.text().await.unwrap_or_default();
-                            crate::modules::logger::log_error(&format!(
-                                "[Quota] retrieveUserQuotaSummary 请求未成功: {}, body: {}",
-                                status, err_text
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        crate::modules::logger::log_error(&format!(
-                            "[Quota] retrieveUserQuotaSummary 发送失败: {}",
-                            e
-                        ));
-                    }
-                }
-
-                write_api_cache(
-                    "authorized",
-                    "desktop",
-                    email,
-                    effective_project_id.clone(),
-                    payload_value.clone(),
-                );
-
-                let quota_response: QuotaResponse = serde_json::from_value(payload_value)
-                    .map_err(|e| AppError::Unknown(format!("API 响应解析失败: {}", e)))?;
-                let quota_data = build_quota_data_from_response(
-                    quota_response,
-                    subscription_tier.clone(),
-                    credits.clone(),
-                    quota_summary_val,
-                );
-
-                return Ok(QuotaFetchResult {
-                    quota: quota_data,
-                    error: None,
+                let (label, sort_rank, aliases) = if let Some((rank, entry)) = known {
+                    (entry.label(lang), rank, entry.aliases.clone())
+                } else {
+                    (
+                        format_antigravity_window_label(lang, &group.name, &window.period),
+                        usize::MAX,
+                        vec![window.id.clone()],
+                    )
+                };
+                let reset_time = if !window.reset_time.is_empty() {
+                    window.reset_time
+                } else {
+                    effective
+                        .models
+                        .iter()
+                        .find(|model| model.name.eq_ignore_ascii_case(&window.id))
+                        .map(|model| model.reset_time.clone())
+                        .unwrap_or_default()
+                };
+                resolved.push(ResolvedAntigravityWindow {
+                    canonical_id: dedup_id,
+                    raw_id: window.id,
+                    label,
+                    percentage: window.percentage.clamp(0, 100),
+                    reset_time,
+                    sort_rank,
+                    aliases,
                 });
             }
-            Err(e) => {
-                if attempt < max_retries {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                } else {
-                    return Err(AppError::Network(e));
-                }
-            }
         }
+        resolved.sort_by_key(|item| item.sort_rank);
+        return resolved;
     }
 
-    Err(AppError::Unknown("配额查询失败".to_string()))
+    windows
+        .iter()
+        .enumerate()
+        .filter_map(|(rank, window)| {
+            let model = window.find(&effective)?;
+            Some(ResolvedAntigravityWindow {
+                canonical_id: window.id.clone(),
+                raw_id: model.name.clone(),
+                label: window.label(lang),
+                percentage: model.percentage.clamp(0, 100),
+                reset_time: model.reset_time.clone(),
+                sort_rank: rank,
+                aliases: window.aliases.clone(),
+            })
+        })
+        .collect()
+}
+
+impl ResolvedAntigravityWindow {
+    pub(crate) fn matches_metric(&self, metric: &str) -> bool {
+        self.canonical_id.eq_ignore_ascii_case(metric)
+            || self.raw_id.eq_ignore_ascii_case(metric)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(metric))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SummaryBucketFamily {
+    Claude,
+    Gemini,
+    Carbon,
+}
+
+pub(super) fn summary_bucket_family(name: &str) -> Option<SummaryBucketFamily> {
+    use SummaryBucketFamily::*;
+    match name {
+        "3p-5h" | "claude:5h" | "3p-weekly" | "claude:weekly" => Some(Claude),
+        "gemini-5h" | "gemini:5h" | "gemini-weekly" | "gemini:weekly" => Some(Gemini),
+        "carbon:weekly" | "gemini-carbon-wtu-weekly" => Some(Carbon),
+        _ => None,
+    }
+}
+
+/// Retain unconfirmed metadata and stale summary windows from the last compatible quota.
+/// Fresh model-level data remains fresh.
+pub(crate) fn preserve_failed_quota_summary(quota: &mut QuotaData, previous: Option<&QuotaData>) {
+    if quota.is_forbidden {
+        return;
+    }
+    let Some(previous) = previous else {
+        return;
+    };
+    if previous.is_forbidden
+        || (quota.project_id.is_some() && previous.project_id != quota.project_id)
+        || (quota.subscription_tier.is_some()
+            && previous.subscription_tier != quota.subscription_tier)
+        || (quota.is_gcp_tos.is_some()
+            && previous.is_gcp_tos.is_some()
+            && previous.is_gcp_tos != quota.is_gcp_tos)
+    {
+        return;
+    }
+    if quota.project_id.is_none() {
+        quota.project_id.clone_from(&previous.project_id);
+    }
+    if quota.subscription_tier.is_none() {
+        quota
+            .subscription_tier
+            .clone_from(&previous.subscription_tier);
+    }
+    if quota.is_gcp_tos.is_none() {
+        quota.is_gcp_tos = previous.is_gcp_tos;
+    }
+    if !quota.quota_summary_stale {
+        return;
+    }
+    let previous_groups = previous
+        .quota_summary_groups
+        .clone()
+        .map(crate::models::quota::QuotaSummaryGroup::without_retired_argon)
+        .filter(|groups| !groups.is_empty());
+    let summary_window_ids: std::collections::HashSet<String> = previous_groups
+        .iter()
+        .flatten()
+        .flat_map(|group| group.windows.iter().map(|window| window.id.clone()))
+        .collect();
+    let is_summary_window = |name: &str| {
+        !crate::models::quota::QuotaSummaryWindow::is_retired_argon(name)
+            && (summary_bucket_family(name).is_some() || summary_window_ids.contains(name))
+    };
+
+    for model in previous
+        .models
+        .iter()
+        .filter(|model| is_summary_window(&model.name))
+    {
+        if !quota
+            .models
+            .iter()
+            .any(|current| current.name == model.name)
+        {
+            quota.models.push(model.clone());
+        }
+    }
+    if quota.quota_summary_groups.is_none() {
+        quota.quota_summary_groups = previous_groups;
+    }
+    if quota
+        .quota_summary_groups
+        .as_ref()
+        .is_some_and(|groups| !groups.is_empty())
+        || quota
+            .models
+            .iter()
+            .any(|model| is_summary_window(&model.name))
+    {
+        quota.quota_summary_updated_at = previous
+            .quota_summary_updated_at
+            .or_else(|| (!previous.quota_summary_stale).then_some(previous.last_updated));
+    }
 }

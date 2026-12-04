@@ -1,3 +1,10 @@
+import { AccountOverviewToolbar } from './AccountOverviewToolbar';
+import { ResponsiveDisclosure } from './ResponsiveDisclosure';
+import { isLaunchPathApp, readInvalidWorkbuddyPath, readMissingLaunchPathApp } from '../utils/appLaunchPath';
+import { useDurableUiSetting } from '../hooks/useDurableUiSetting';
+import { previewDurableUiSetting } from '../utils/durableUiSettings';
+import { isCodexLaunchCancelled } from '../utils/codexLaunchCancellation';
+import { formatAntigravitySwitchError } from '../utils/antigravitySwitchError';
 import {
   useCallback,
   useEffect,
@@ -8,10 +15,13 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { preflightCodexProxyInstance } from "../services/codexProxyEngineService";
+import { proxyEnginePrerequisiteKey } from "../utils/codexProxyEnginePrerequisite";
 import {
   Plus,
   Play,
   Pencil,
+  Copy,
   Trash2,
   Terminal,
   FolderOpen,
@@ -23,8 +33,11 @@ import {
   ArrowDownWideNarrow,
   RefreshCw,
   ExternalLink,
+  Link2,
   Eye,
   EyeOff,
+  ArrowDown,
+  ArrowUp,
 } from "lucide-react";
 import { confirm as confirmDialog, open } from "@tauri-apps/plugin-dialog";
 import md5 from "blueimp-md5";
@@ -32,12 +45,22 @@ import {
   CODEX_API_SERVICE_BIND_ID,
   CODEX_PROVIDER_GATEWAY_BIND_PREFIX,
   buildCodexProviderGatewayBindId,
+  CodexInstanceApiRoute,
+  CodexInstanceModelRouting,
   InstanceInitMode,
   InstanceLaunchMode,
   InstanceProfile,
 } from "../types/instance";
 import type { PlatformId } from "../types/platform";
-import type { CodexQuickConfig } from "../types/codex";
+import {
+  areCodexModelRoutingsEqual,
+  buildCodexModelRoutingValue,
+  resolveRoutingCatalog,
+} from "../utils/codexModelRoutingValue";
+import type {
+  CodexExperimentalModelDefinition,
+  CodexQuickConfig,
+} from "../types/codex";
 import {
   FileCorruptedModal,
   parseFileCorruptedError,
@@ -47,6 +70,18 @@ import { ModalErrorMessage, useModalErrorState } from "./ModalErrorMessage";
 import { scrollElementIntoView } from "../utils/reducedMotion";
 import { useEscClose } from "../hooks/useEscClose";
 import { useEnterConfirm } from "../hooks/useEnterConfirm";
+import { CodexExperimentalModelEditor } from "./codex/CodexExperimentalModelEditor";
+import {
+  CodexModelRoutingFields,
+  CODEX_MODEL_ROUTE_NAMESPACE_PATTERN,
+  CODEX_RESERVED_MODEL_ROUTE_NAMESPACES,
+  collectRouteUpstreamModels,
+  eligibleCodexModelRoutingAccounts,
+  createCodexModelSourceResolver,
+  shortCodexRouteAccountLabel,
+  syncExperimentalModelsWithRouting,
+  toggleRouteModelInRoutes,
+} from "./codex/CodexModelRoutingFields";
 import type { InstanceStoreState } from "../stores/createInstanceStore";
 import { showInstanceFloatingCardWindow } from "../services/floatingCardService";
 import {
@@ -57,11 +92,16 @@ import {
 import {
   getCodexInstanceQuickConfig,
   openCodexInstanceConfigToml,
-  saveCodexInstanceQuickConfig,
+  saveCodexInstanceConfiguration,
+  saveCodexInstanceModelCatalog,
 } from "../services/codexInstanceService";
 import { CodexSpeedSelect } from "./codex/CodexSpeedSelect";
 import { SingleSelectDropdown } from "./SingleSelectDropdown";
+import { SingleSelectFilterDropdown } from "./SingleSelectFilterDropdown";
 import type { CodexAppSpeed } from "../types/codex";
+import { getCodexExperimentalModelErrorMessage } from "../utils/codexExperimentalModel";
+import { isCodexInstanceAccountConflict } from "../utils/codexInstanceLaunchConflict";
+import { presentWindowsOperationError } from "../utils/windowsOperationDialog";
 
 type MessageState = { text: string; tone?: "error" };
 type AccountLike = {
@@ -69,13 +109,18 @@ type AccountLike = {
   email: string;
   tags?: string[] | null;
   auth_mode?: string;
+  openai_api_key?: string | null;
   api_wire_api?: string | null;
   api_base_url?: string | null;
+  api_provider_mode?: string | null;
+  api_provider_id?: string | null;
+  api_provider_name?: string | null;
+  api_model_catalog?: string[] | null;
 };
 type InstanceSortField = "createdAt" | "lastLaunchedAt";
 type SortDirection = "asc" | "desc";
 type StartInstanceOutcome =
-  "started" | "already-running" | "missing-path" | "failed";
+  "started" | "already-running" | "missing-path" | "failed" | "cancelled";
 type AccountSelectPortalPosition = {
   top: number;
   left: number;
@@ -161,7 +206,6 @@ interface InstancesManagerProps<TAccount extends AccountLike> {
     | "windsurf"
     | "kiro"
     | "cursor"
-    | "gemini"
     | "grok"
     | "codebuddy"
     | "codebuddy_cn"
@@ -171,8 +215,12 @@ interface InstancesManagerProps<TAccount extends AccountLike> {
     | "trae_cn"
     | "trae_solo_cn"
     | "workbuddy"
-    | "zcode";
+    | "minimax_code"
+    | "zcode"
+    | "t3code";
+  onLaunchRequest?: (instance: InstanceProfile) => void;
   onInstanceStarted?: (instance: InstanceProfile) => void | Promise<void>;
+  onBeforeStart?: (instance: InstanceProfile) => boolean | Promise<boolean>;
   onInstanceStartError?: (
     error: unknown,
     instance: InstanceProfile,
@@ -183,6 +231,7 @@ interface InstancesManagerProps<TAccount extends AccountLike> {
     launchMode: InstanceLaunchMode,
   ) => boolean;
   toolbarExtraActions?: ReactNode;
+  onManageInstanceProviders?: (instance: InstanceProfile) => void;
 }
 
 const INSTANCE_AUTO_REFRESH_INTERVAL_MS = 10_000;
@@ -191,69 +240,6 @@ const ACCOUNT_SELECT_PORTAL_SAFE_MARGIN = 12;
 const ACCOUNT_SELECT_PORTAL_MAX_HEIGHT = 320;
 const ACCOUNT_SELECT_PORTAL_MIN_HEIGHT = 140;
 const ACCOUNT_SELECT_PORTAL_Z_INDEX = 10020;
-const DEFAULT_AUTO_COMPACT_TOKEN_LIMIT = 900000;
-const CONTEXT_WINDOW_516K = 516000;
-const AUTO_COMPACT_TOKEN_LIMIT_516K = 460000;
-const CONTEXT_WINDOW_1M = 1000000;
-const AUTO_COMPACT_TOKEN_LIMIT_1M = 900000;
-
-type CodexQuickConfigBuiltInPresetId = "default" | "preset_516k" | "preset_1m";
-type CodexQuickConfigPresetId = CodexQuickConfigBuiltInPresetId | "custom";
-
-interface CodexQuickConfigTarget {
-  modelContextWindow: number | null;
-  autoCompactTokenLimit: number | null;
-}
-
-const CODEX_QUICK_CONFIG_PRESETS: Record<
-  CodexQuickConfigBuiltInPresetId,
-  CodexQuickConfigTarget
-> = {
-  default: {
-    modelContextWindow: null,
-    autoCompactTokenLimit: null,
-  },
-  preset_516k: {
-    modelContextWindow: CONTEXT_WINDOW_516K,
-    autoCompactTokenLimit: AUTO_COMPACT_TOKEN_LIMIT_516K,
-  },
-  preset_1m: {
-    modelContextWindow: CONTEXT_WINDOW_1M,
-    autoCompactTokenLimit: AUTO_COMPACT_TOKEN_LIMIT_1M,
-  },
-};
-
-const parsePositiveInteger = (value: string): number | null => {
-  const parsed = Number.parseInt(value.trim(), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return parsed;
-};
-
-const resolveCodexQuickConfigPresetId = (
-  modelContextWindow: number | null,
-  autoCompactTokenLimit: number | null,
-): CodexQuickConfigPresetId => {
-  if (modelContextWindow === null && autoCompactTokenLimit === null) {
-    return "default";
-  }
-  if (
-    modelContextWindow ===
-      CODEX_QUICK_CONFIG_PRESETS.preset_516k.modelContextWindow &&
-    autoCompactTokenLimit ===
-      CODEX_QUICK_CONFIG_PRESETS.preset_516k.autoCompactTokenLimit
-  ) {
-    return "preset_516k";
-  }
-  if (
-    modelContextWindow ===
-      CODEX_QUICK_CONFIG_PRESETS.preset_1m.modelContextWindow &&
-    autoCompactTokenLimit ===
-      CODEX_QUICK_CONFIG_PRESETS.preset_1m.autoCompactTokenLimit
-  ) {
-    return "preset_1m";
-  }
-  return "custom";
-};
 
 const normalizeInstanceAccountTag = (tag: string) => tag.trim().toLowerCase();
 
@@ -609,7 +595,7 @@ const resolveInstanceSortStorageKeys = (
 ) => ({
   sortField: `agtools.${appType}.instances.sort_field`,
   sortDirection: `agtools.${appType}.instances.sort_direction`,
-});
+} as const);
 
 const hashDirName = (name: string) => {
   const trimmed = name.trim();
@@ -632,6 +618,8 @@ const resolveFloatingCardPlatformId = (
       return "github-copilot";
     case "claude":
       return "claude_manager";
+    case "minimax_code":
+      return "minimaxcode";
     default:
       return appType;
   }
@@ -646,13 +634,24 @@ export function InstancesManager<TAccount extends AccountLike>({
   getAccountDisplayText,
   getAccountSearchText,
   appType = "antigravity",
+  onLaunchRequest,
   onInstanceStarted,
+  onBeforeStart,
   onInstanceStartError,
   resolveStartSuccessMessage,
   isAccountAllowedForLaunchMode,
   toolbarExtraActions,
+  onManageInstanceProviders,
 }: InstancesManagerProps<TAccount>) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const copyTimeoutDuration = useMemo(
+    () => new Intl.NumberFormat(i18n.resolvedLanguage ?? i18n.language, {
+      style: "unit",
+      unit: "minute",
+      unitDisplay: "short",
+    }),
+    [i18n.resolvedLanguage, i18n.language],
+  );
   const {
     instances,
     defaults,
@@ -677,10 +676,9 @@ export function InstancesManager<TAccount extends AccountLike>({
   const [openInlineMenuId, setOpenInlineMenuId] = useState<string | null>(null);
   const [runningNoticeInstance, setRunningNoticeInstance] =
     useState<InstanceProfile | null>(null);
-  const [initGuideInstance, setInitGuideInstance] =
-    useState<InstanceProfile | null>(null);
   const [deleteConfirmInstance, setDeleteConfirmInstance] =
     useState<InstanceProfile | null>(null);
+  const deleteConfirmDialogRef = useRef<HTMLDivElement>(null);
   const {
     message: deleteInstanceError,
     scrollKey: deleteInstanceErrorScrollKey,
@@ -696,31 +694,42 @@ export function InstancesManager<TAccount extends AccountLike>({
   const [formPath, setFormPath] = useState("");
   const [formWorkingDir, setFormWorkingDir] = useState("");
   const [formExtraArgs, setFormExtraArgs] = useState("");
-  const [formInitMode, setFormInitMode] = useState<InstanceInitMode>("copy");
+  const [formInitMode, setFormInitMode] = useState<InstanceInitMode>("empty");
   const [formLaunchMode, setFormLaunchMode] =
     useState<InstanceLaunchMode>("app");
   const [formAppSpeed, setFormAppSpeed] = useState<CodexAppSpeed>("standard");
   const [formBindAccountId, setFormBindAccountId] = useState<string>("");
+  const [formModelRoutingEnabled, setFormModelRoutingEnabled] = useState(false);
+  const [formModelRoutes, setFormModelRoutes] = useState<
+    CodexInstanceApiRoute[]
+  >([]);
   const [formCodexQuickConfig, setFormCodexQuickConfig] =
     useState<CodexQuickConfig | null>(null);
-  const [formCodexQuickConfigPresetId, setFormCodexQuickConfigPresetId] =
-    useState<CodexQuickConfigPresetId>("default");
   const [
-    formCodexQuickContextWindowInput,
-    setFormCodexQuickContextWindowInput,
-  ] = useState(String(CONTEXT_WINDOW_1M));
-  const [formCodexQuickCompactLimitInput, setFormCodexQuickCompactLimitInput] =
-    useState(String(DEFAULT_AUTO_COMPACT_TOKEN_LIMIT));
+    formExperimentalModelCatalogEnabled,
+    setFormExperimentalModelCatalogEnabled,
+  ] = useState(false);
+  const [formExperimentalModels, setFormExperimentalModels] = useState<
+    CodexExperimentalModelDefinition[]
+  >([]);
+  const [formExperimentalDefaultModelId, setFormExperimentalDefaultModelId] =
+    useState<string | null>(null);
+  const [formExperimentalModelsError, setFormExperimentalModelsError] =
+    useState<string | null>(null);
   const [formCodexQuickConfigLoading, setFormCodexQuickConfigLoading] =
     useState(false);
   const [formCodexQuickConfigError, setFormCodexQuickConfigError] = useState<
     string | null
   >(null);
+  const formModelManagementSession = useRef(0);
   const [formCodexOpenConfigLoading, setFormCodexOpenConfigLoading] =
     useState(false);
   const [formCopySourceInstanceId, setFormCopySourceInstanceId] = useState("");
+  const [formCopyTimeoutMinutes, setFormCopyTimeoutMinutes] = useState("10");
   const [formError, setFormError] = useState<string | null>(null);
   const formErrorRef = useRef<HTMLDivElement | null>(null);
+  const copyAutoNameRef = useRef("");
+  const lastAppliedCopySourceRef = useRef("");
   const [formErrorTick, setFormErrorTick] = useState(0);
   const [pathAuto, setPathAuto] = useState(true);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
@@ -728,16 +737,10 @@ export function InstancesManager<TAccount extends AccountLike>({
   const [startingInstanceIds, setStartingInstanceIds] = useState<string[]>([]);
   const [stoppingInstanceIds, setStoppingInstanceIds] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
-  const [sortField, setSortField] = useState<InstanceSortField>(() => {
-    const keys = resolveInstanceSortStorageKeys(appType);
-    const saved = localStorage.getItem(keys.sortField);
-    return saved === "lastLaunchedAt" ? "lastLaunchedAt" : "createdAt";
-  });
-  const [sortDirection, setSortDirection] = useState<SortDirection>(() => {
-    const keys = resolveInstanceSortStorageKeys(appType);
-    const saved = localStorage.getItem(keys.sortDirection);
-    return saved === "desc" ? "desc" : "asc";
-  });
+  const sortKeys = resolveInstanceSortStorageKeys(appType);
+  const sortField: InstanceSortField = useDurableUiSetting(sortKeys.sortField) === "lastLaunchedAt"
+    ? "lastLaunchedAt" : "createdAt";
+  const sortDirection: SortDirection = useDurableUiSetting(sortKeys.sortDirection) === "desc" ? "desc" : "asc";
   const [privacyModeEnabled, setPrivacyModeEnabled] = useState<boolean>(() =>
     isPrivacyModeEnabledByDefault(),
   );
@@ -752,10 +755,49 @@ export function InstancesManager<TAccount extends AccountLike>({
   );
   const isGrokApp = appType === "grok";
   const supportsInstanceInitialization = !isGrokApp;
-  const isCliOnlyApp = isGrokApp;
   const isCodexApp = appType === "codex";
   const isClaudeApp = appType === "claude";
+  const isCliOnlyApp = isGrokApp;
   const supportsLaunchModeSelect = isCodexApp || isClaudeApp;
+  const modelRoutingProviderAccounts = useMemo(
+    () => (isCodexApp ? eligibleCodexModelRoutingAccounts(accounts) : []),
+    [accounts, isCodexApp],
+  );
+  const resolveFormModelSource = useMemo(
+    () =>
+      createCodexModelSourceResolver(
+        formModelRoutes,
+        accounts,
+        t,
+        getAccountDisplayText
+          ? (account) => getAccountDisplayText(account as TAccount)
+          : undefined,
+      ),
+    [accounts, formModelRoutes, getAccountDisplayText, t],
+  );
+  const formAvailableChannels = useMemo(() => {
+    if (!isCodexApp || !formModelRoutingEnabled) return [];
+    const providerAccounts = eligibleCodexModelRoutingAccounts(accounts);
+    return formModelRoutes
+      .filter((route) => route.enabled)
+      .map((route) => {
+        const provider = providerAccounts.find(
+          (acc) => acc.id === route.providerAccountId,
+        );
+        const upstreamModels = collectRouteUpstreamModels(route, provider);
+        const name = shortCodexRouteAccountLabel(
+          provider,
+          getAccountDisplayText?.(provider as TAccount) || provider?.email,
+        );
+        return {
+          id: route.id,
+          namespace: route.namespace,
+          providerName: name,
+          models: route.selectedModels ?? upstreamModels,
+        };
+      })
+      .filter((group) => group.models.length > 0);
+  }, [accounts, formModelRoutes, formModelRoutingEnabled, getAccountDisplayText, isCodexApp]);
   const resolveInstanceLaunchMode = (
     instance?: InstanceProfile | null,
   ): InstanceLaunchMode => {
@@ -967,16 +1009,6 @@ export function InstancesManager<TAccount extends AccountLike>({
     scrollElementIntoView(formErrorRef.current, { block: "end" });
   }, [formError, formErrorTick, showModal]);
 
-  useEffect(() => {
-    const keys = resolveInstanceSortStorageKeys(appType);
-    localStorage.setItem(keys.sortField, sortField);
-  }, [appType, sortField]);
-
-  useEffect(() => {
-    const keys = resolveInstanceSortStorageKeys(appType);
-    localStorage.setItem(keys.sortDirection, sortDirection);
-  }, [appType, sortDirection]);
-
   const sortedInstances = useMemo(
     () =>
       [...instances].sort((a, b) => {
@@ -1047,20 +1079,22 @@ export function InstancesManager<TAccount extends AccountLike>({
   }, [defaultRoot, editing, formName, pathAuto, formInitMode]);
 
   const resetForm = (showRoot = false) => {
+    formModelManagementSession.current += 1;
     setFormName("");
     setFormPath(showRoot && defaultRoot ? defaultRoot : "");
     setFormWorkingDir("");
     setFormExtraArgs("");
-    setFormInitMode(isGrokApp ? "empty" : "copy");
+    setFormInitMode("empty");
+    setFormCopyTimeoutMinutes("10");
     setFormLaunchMode(isCliOnlyApp ? "cli" : "app");
     setFormAppSpeed("standard");
     setFormBindAccountId("");
+    setFormModelRoutingEnabled(false);
+    setFormModelRoutes([]);
     setFormCodexQuickConfig(null);
-    setFormCodexQuickConfigPresetId("default");
-    setFormCodexQuickContextWindowInput(String(CONTEXT_WINDOW_1M));
-    setFormCodexQuickCompactLimitInput(
-      String(DEFAULT_AUTO_COMPACT_TOKEN_LIMIT),
-    );
+    setFormExperimentalModelCatalogEnabled(false);
+    setFormExperimentalModels([]);
+    setFormExperimentalModelsError(null);
     setFormCodexQuickConfigLoading(false);
     setFormCodexQuickConfigError(null);
     setFormCodexOpenConfigLoading(false);
@@ -1070,9 +1104,23 @@ export function InstancesManager<TAccount extends AccountLike>({
   };
 
   const openCreateModal = () => {
+    copyAutoNameRef.current = "";
+    lastAppliedCopySourceRef.current = "";
     setOpenInlineMenuId(null);
     resetForm(true);
     setEditing(null);
+    setShowModal(true);
+  };
+
+  const openDuplicateModal = (instance: InstanceProfile) => {
+    copyAutoNameRef.current = "";
+    lastAppliedCopySourceRef.current = "";
+    setOpenInlineMenuId(null);
+    resetForm(true);
+    setEditing(null);
+    setFormInitMode("copy");
+    setFormLaunchMode(resolveInstanceLaunchMode(instance));
+    setFormCopySourceInstanceId(instance.id);
     setShowModal(true);
   };
 
@@ -1085,14 +1133,10 @@ export function InstancesManager<TAccount extends AccountLike>({
 
   useEffect(() => {
     if (editing) return;
-    if (formInitMode === "empty") {
-      setFormBindAccountId("");
-      return;
-    }
     if (!formCopySourceInstanceId) {
       setFormCopySourceInstanceId(defaultInstanceId);
     }
-  }, [defaultInstanceId, editing, formCopySourceInstanceId, formInitMode]);
+  }, [defaultInstanceId, editing, formCopySourceInstanceId]);
 
   useEffect(() => {
     if (!isAccountAllowedForLaunchMode || !formBindAccountId) return;
@@ -1108,6 +1152,7 @@ export function InstancesManager<TAccount extends AccountLike>({
   ]);
 
   const openEditModal = (instance: InstanceProfile) => {
+    formModelManagementSession.current += 1;
     setOpenInlineMenuId(null);
     setEditing(instance);
     setFormName(
@@ -1122,12 +1167,14 @@ export function InstancesManager<TAccount extends AccountLike>({
     setFormLaunchMode(resolveInstanceLaunchMode(instance));
     setFormAppSpeed(instance.appSpeed ?? "standard");
     setFormBindAccountId(instance.bindAccountId || "");
-    setFormCodexQuickConfig(null);
-    setFormCodexQuickConfigPresetId("default");
-    setFormCodexQuickContextWindowInput(String(CONTEXT_WINDOW_1M));
-    setFormCodexQuickCompactLimitInput(
-      String(DEFAULT_AUTO_COMPACT_TOKEN_LIMIT),
+    setFormModelRoutingEnabled(Boolean(instance.modelRouting?.enabled));
+    setFormModelRoutes(
+      instance.modelRouting?.routes?.map((route) => ({ ...route })) ?? [],
     );
+    setFormCodexQuickConfig(null);
+    setFormExperimentalModelCatalogEnabled(false);
+    setFormExperimentalModels([]);
+    setFormExperimentalModelsError(null);
     setFormCodexQuickConfigLoading(isCodexApp);
     setFormCodexQuickConfigError(null);
     setFormCodexOpenConfigLoading(false);
@@ -1136,12 +1183,75 @@ export function InstancesManager<TAccount extends AccountLike>({
     setShowModal(true);
   };
 
+  useEffect(() => {
+    if (!isCodexApp) return;
+    const handleEditBoundAccount = (event: Event) => {
+      const instanceId = (event as CustomEvent<{ instanceId?: string }>).detail
+        ?.instanceId;
+      if (!instanceId) return;
+      const target = instances.find((instance) => instance.id === instanceId);
+      if (target) openEditModal(target);
+    };
+    window.addEventListener(
+      "codex:edit-instance-account",
+      handleEditBoundAccount as EventListener,
+    );
+    return () => {
+      window.removeEventListener(
+        "codex:edit-instance-account",
+        handleEditBoundAccount as EventListener,
+      );
+    };
+  }, [instances, isCodexApp]);
+
+  useEffect(() => {
+    if (!isCodexApp || !onInstanceStarted) return;
+    const handleTransferredLaunch = (event: Event) => {
+      const instance = (event as CustomEvent<{ instance?: InstanceProfile }>)
+        .detail?.instance;
+      if (!instance) return;
+      void Promise.resolve(onInstanceStarted(instance)).catch((error) => {
+        setMessage({ text: String(error), tone: "error" });
+      });
+    };
+    window.addEventListener(
+      "codex:instance-launch-transferred",
+      handleTransferredLaunch as EventListener,
+    );
+    return () => {
+      window.removeEventListener(
+        "codex:instance-launch-transferred",
+        handleTransferredLaunch as EventListener,
+      );
+    };
+  }, [isCodexApp, onInstanceStarted]);
+
   const closeModal = () => {
     setOpenInlineMenuId(null);
     setShowModal(false);
     resetForm();
     setEditing(null);
   };
+
+  const handleFormModelCatalogEnabledChange = useCallback(async (enabled: boolean) => {
+    if (!showModal || !editing || actionLoading === editing.id) return;
+    if (enabled) {
+      if (!formCodexQuickConfig?.experimental_model_catalog_available) return;
+      const session = formModelManagementSession.current;
+      const confirmed = await confirmDialog(
+        t("codex.modelManagement.enableConfirmDescription"),
+        {
+          title: t("codex.modelManagement.enableConfirmTitle", "开启模型管理？"),
+          okLabel: t("codex.modelManagement.enableConfirmAction", "开启并配置"),
+          cancelLabel: t("common.cancel", "取消"),
+          kind: "warning",
+        },
+      );
+      if (!confirmed || session !== formModelManagementSession.current) return;
+    }
+    setFormCodexQuickConfigError(null);
+    setFormExperimentalModelCatalogEnabled(enabled);
+  }, [actionLoading, editing, formCodexQuickConfig, showModal, t]);
 
   const clearDeleteConfirm = useCallback(() => {
     setDeleteConfirmInstance(null);
@@ -1156,7 +1266,6 @@ export function InstancesManager<TAccount extends AccountLike>({
   }, [actionLoading, clearDeleteConfirm, deleteConfirmInstance]);
 
   useEscClose(showModal, closeModal);
-  useEscClose(!!initGuideInstance, () => setInitGuideInstance(null));
   useEscClose(!!deleteConfirmInstance, dismissDeleteConfirm);
   useEscClose(!!runningNoticeInstance, () => setRunningNoticeInstance(null));
 
@@ -1255,13 +1364,139 @@ export function InstancesManager<TAccount extends AccountLike>({
     if (
       editing &&
       isCodexApp &&
-      formCodexQuickConfigDirty &&
-      formCodexQuickValidationError
+      formExperimentalModelCatalogEnabled &&
+      formExperimentalModelsError &&
+      formExperimentalModels.length > 0
     ) {
-      setFormError(formCodexQuickValidationError);
+      setFormError(formExperimentalModelsError);
       setFormErrorTick((prev) => prev + 1);
       return;
     }
+
+    let nextModelRouting: CodexInstanceModelRouting | null = null;
+    let nextExperimentalModels = formExperimentalModels;
+    let nextExperimentalModelCatalogEnabled =
+      formExperimentalModelCatalogEnabled;
+    let routingEnabledForSave = formModelRoutingEnabled;
+    if (isCodexApp && formModelRoutingEnabled) {
+      if (
+        editing &&
+        (formCodexQuickConfigLoading ||
+          !formCodexQuickConfig?.experimental_model_catalog_available)
+      ) {
+        setFormError(
+          formExperimentalModelUnavailableMessage ||
+            t("instances.form.modelRouting.catalogUnavailable"),
+        );
+        setFormErrorTick((prev) => prev + 1);
+        return;
+      }
+      if (formLaunchMode !== "app") {
+        setFormError(
+          t("instances.form.modelRouting.desktopOnly"),
+        );
+        setFormErrorTick((prev) => prev + 1);
+        return;
+      }
+      const boundAccount = resolveBoundAccount(formBindAccountId).account;
+      if (
+        !boundAccount ||
+        boundAccount.auth_mode?.trim().toLowerCase() === "apikey" ||
+        isApiServiceBindId(formBindAccountId) ||
+        Boolean(parseProviderGatewayBindAccountId(formBindAccountId))
+      ) {
+        // 绑定账号不是可直接登录的 OAuth 订阅账号：路由自动关闭（渠道配置保留），
+        // 不能用路由拦住这次保存或后续启动。
+        setMessage({
+          text: t("instances.form.modelRouting.oauthRequired"),
+        });
+        setFormModelRoutingEnabled(false);
+        routingEnabledForSave = false;
+      }
+      if (routingEnabledForSave) {
+      // 仍然启用路由时才校验路由配置；绑定账号不支持路由时只保存关闭状态。
+      if (formModelRoutes.length === 0) {
+        setFormError(
+          t("instances.form.modelRouting.routeRequired"),
+        );
+        setFormErrorTick((prev) => prev + 1);
+        return;
+      }
+
+      const namespaces = new Set<string>();
+      const normalizedRoutes: CodexInstanceApiRoute[] = [];
+      for (const route of formModelRoutes) {
+        const namespace = route.namespace.trim().toLowerCase();
+        if (
+          !CODEX_MODEL_ROUTE_NAMESPACE_PATTERN.test(namespace) ||
+          CODEX_RESERVED_MODEL_ROUTE_NAMESPACES.has(namespace)
+        ) {
+          setFormError(
+            t("instances.form.modelRouting.invalidNamespace"),
+          );
+          setFormErrorTick((prev) => prev + 1);
+          return;
+        }
+        if (namespaces.has(namespace)) {
+          setFormError(
+            t("instances.form.modelRouting.duplicateNamespace"),
+          );
+          setFormErrorTick((prev) => prev + 1);
+          return;
+        }
+        namespaces.add(namespace);
+        const provider = modelRoutingProviderAccounts.find(
+          (account) => account.id === route.providerAccountId,
+        );
+        if (!provider) {
+          setFormError(
+            t("instances.form.modelRouting.providerRequired"),
+          );
+          setFormErrorTick((prev) => prev + 1);
+          return;
+        }
+        normalizedRoutes.push({
+          ...route,
+          namespace,
+          providerAccountId: provider.id,
+        });
+      }
+      if (!normalizedRoutes.some((route) => route.enabled)) {
+        setFormError(
+          t("instances.form.modelRouting.enabledRouteRequired"),
+        );
+        setFormErrorTick((prev) => prev + 1);
+        return;
+      }
+
+      nextModelRouting = buildCodexModelRoutingValue(true, normalizedRoutes);
+      nextExperimentalModels = syncExperimentalModelsWithRouting(
+        formExperimentalModels,
+        normalizedRoutes,
+        accounts,
+        true,
+      );
+      }
+    } else if (editing && isCodexApp && editing.modelRouting?.enabled) {
+      nextModelRouting = buildCodexModelRoutingValue(false, formModelRoutes);
+      nextExperimentalModels = syncExperimentalModelsWithRouting(
+        formExperimentalModels,
+        [],
+        accounts,
+        false,
+      );
+    }
+    if (editing && isCodexApp && !routingEnabledForSave) {
+      nextModelRouting = buildCodexModelRoutingValue(false, formModelRoutes);
+    }
+    const nextCatalog = resolveRoutingCatalog(
+      nextExperimentalModels, nextExperimentalModelCatalogEnabled, formExperimentalDefaultModelId,
+    );
+    const modelRoutingChanged = Boolean(
+      editing &&
+        isCodexApp &&
+        !areCodexModelRoutingsEqual(editing.modelRouting, nextModelRouting),
+    );
 
     try {
       const nextLaunchMode = supportsLaunchModeSelect
@@ -1269,6 +1504,30 @@ export function InstancesManager<TAccount extends AccountLike>({
         : undefined;
       const nextWorkingDir = showWorkingDirField ? formWorkingDir : null;
       if (editing) {
+        let restartAfterSave = false;
+        if (isCodexApp && modelRoutingChanged && editing.running) {
+          restartAfterSave = await confirmDialog(
+            t(
+              "instances.form.modelRouting.runningSaveMessage",
+              "此 Codex 实例正在运行。立即替换本地服务会中断当前对话。\n\n选择“保存并重启 Codex”立即生效；选择“仅保存，稍后生效”不会影响当前会话。",
+            ),
+            {
+              title: t(
+                "instances.form.modelRouting.runningSaveTitle",
+                "路由配置何时生效？",
+              ),
+              okLabel: t(
+                "instances.form.modelRouting.saveAndRestart",
+                "保存并重启 Codex",
+              ),
+              cancelLabel: t(
+                "instances.form.modelRouting.saveForLater",
+                "仅保存，稍后生效",
+              ),
+              kind: "warning",
+            },
+          );
+        }
         setActionLoading(editing.id);
         const updatePayload: {
           instanceId: string;
@@ -1276,9 +1535,11 @@ export function InstancesManager<TAccount extends AccountLike>({
           workingDir?: string | null;
           extraArgs?: string;
           bindAccountId?: string | null;
+          modelRouting?: CodexInstanceModelRouting | null;
           followLocalAccount?: boolean;
           launchMode?: InstanceLaunchMode;
           appSpeed?: CodexAppSpeed;
+          deferBindAccountApplication?: boolean;
         } = {
           instanceId: editing.id,
           workingDir: nextWorkingDir,
@@ -1286,31 +1547,83 @@ export function InstancesManager<TAccount extends AccountLike>({
           launchMode: nextLaunchMode,
           appSpeed: isCodexApp ? formAppSpeed : undefined,
         };
+        if (modelRoutingChanged) {
+          updatePayload.modelRouting = nextModelRouting;
+          if (editing.running) {
+            updatePayload.deferBindAccountApplication = true;
+          }
+        }
         if (!isEditingDefault) {
           updatePayload.name = formName.trim();
         }
-        const canEditBind =
-          isGrokApp || !(editing.initialized === false && !isEditingDefault);
-        if (canEditBind) {
-          const nextBindId = resolveBindAccountValue(formBindAccountId);
+        const nextBindId = resolveBindAccountValue(formBindAccountId);
+        if (nextBindId !== (editing.bindAccountId ?? null)) {
           updatePayload.bindAccountId = nextBindId;
+          if (isCodexApp && editing.initialized === false) updatePayload.deferBindAccountApplication = true;
         }
         if (isEditingDefault) {
           updatePayload.followLocalAccount = false;
         }
 
-        await updateInstance(updatePayload);
-        if (isCodexApp && formCodexQuickConfigDirty) {
-          await saveCodexInstanceQuickConfig(
-            editing.id,
-            formCodexQuickTargetConfig.modelContextWindow ?? undefined,
-            formCodexQuickTargetConfig.autoCompactTokenLimit ?? undefined,
-          );
+        const shouldSaveQuickConfig =
+          isCodexApp && (formCodexQuickConfigDirty || modelRoutingChanged);
+        if (shouldSaveQuickConfig) {
+          await saveCodexInstanceConfiguration({
+            ...updatePayload,
+            experimentalModelCatalogEnabled:
+              nextCatalog.enabled,
+            experimentalModelCatalogModels: nextCatalog.models,
+            experimentalModelCatalogDefaultModelId:
+              nextCatalog.defaultModelId,
+          });
+          await refreshInstances();
+        } else {
+          await updateInstance(updatePayload);
+        }
+        if (restartAfterSave) {
+          // Preserve the running client when its configured proxy engine is not ready.
+          if (isCodexApp) await preflightCodexProxyInstance(editing.id);
+          try {
+            await stopInstance(editing.id);
+            await startInstance(editing.id);
+          } catch (restartError) {
+            if (!formCodexQuickConfig) throw restartError;
+            try {
+              await saveCodexInstanceConfiguration({
+                instanceId: editing.id,
+                bindAccountId: editing.bindAccountId ?? null,
+                modelRouting: editing.modelRouting ?? buildCodexModelRoutingValue(false, []),
+                deferBindAccountApplication: true,
+                experimentalModelCatalogEnabled:
+                  formCodexQuickConfig.experimental_model_catalog_enabled,
+                experimentalModelCatalogModels:
+                  formCodexQuickConfig.experimental_model_catalog_models,
+                experimentalModelCatalogDefaultModelId:
+                  formCodexQuickConfig.experimental_model_catalog_default_model_id ??
+                  null,
+              });
+              await startInstance(editing.id);
+            } catch (rollbackError) {
+              throw new Error(
+                `${String(restartError)}\n${t(
+                  "instances.form.modelRouting.restartRollbackFailed",
+                  "新路由启动失败，恢复原配置后仍无法启动：",
+                )}${String(rollbackError)}`,
+              );
+            }
+            throw new Error(
+              t("instances.form.modelRouting.restartRolledBack", {
+                defaultValue:
+                  "新路由启动失败，已恢复原配置并重新启动 Codex：{{error}}",
+                error: String(restartError).replace(/^Error:\s*/, ""),
+              }),
+            );
+          }
         }
         setMessage({ text: t("instances.messages.updated", "实例已更新") });
       } else {
         setActionLoading("create");
-        await createInstance({
+        const created = await createInstance({
           name: formName.trim(),
           userDataDir: formPath.trim(),
           workingDir: nextWorkingDir,
@@ -1318,23 +1631,33 @@ export function InstancesManager<TAccount extends AccountLike>({
           initMode: isGrokApp ? "empty" : formInitMode,
           launchMode: nextLaunchMode,
           appSpeed: isCodexApp ? formAppSpeed : undefined,
-          bindAccountId: isCreateEmpty
-            ? null
-            : resolveBindAccountValue(formBindAccountId),
+          bindAccountId: resolveBindAccountValue(formBindAccountId),
+          modelRouting: nextModelRouting,
           copySourceInstanceId: formCopySourceInstanceId || defaultInstanceId,
+          copyTimeoutSeconds:
+            isCodexApp && formInitMode === "copy"
+              ? Number(formCopyTimeoutMinutes) * 60
+              : undefined,
         });
-        setMessage({
-          text: isCreateEmpty
-            ? t(
-                "instances.messages.emptyCreated",
-                "空白实例已创建，请先启动一次后再绑定账号",
-              )
-            : t("instances.messages.created", "实例已创建"),
-        });
+        if (
+          created?.id &&
+          nextModelRouting &&
+          nextExperimentalModelCatalogEnabled
+        ) {
+          await saveCodexInstanceModelCatalog(
+            created.id,
+            true,
+            nextExperimentalModels,
+            formExperimentalDefaultModelId,
+          );
+        }
+        setMessage({ text: t("instances.messages.created", "实例已创建") });
       }
       closeModal();
     } catch (e) {
-      setFormError(String(e));
+      const prerequisite = proxyEnginePrerequisiteKey(e);
+      setFormError(prerequisite ? t(prerequisite) : getCodexExperimentalModelErrorMessage(t, e) ?? String(e));
+      setFormErrorTick((prev) => prev + 1);
     } finally {
       setActionLoading(null);
     }
@@ -1369,66 +1692,33 @@ export function InstancesManager<TAccount extends AccountLike>({
     () => {
       void handleConfirmDelete();
     },
+    { dialog: deleteConfirmDialogRef },
   );
 
   const handleMissingPathError = (error: unknown, instanceId?: string) => {
+    if (isCodexApp && isCodexLaunchCancelled(error)) return true;
     const message = String(error ?? "");
-    const missingPathPrefix = "APP_PATH_NOT_FOUND:";
-    const multiInstanceExePrefix = "CLAUDE_MULTI_INSTANCE_REQUIRES_EXE:";
-    const isMissingPath = message.startsWith(missingPathPrefix);
-    const isMultiInstanceExeRequired = message.startsWith(
-      multiInstanceExePrefix,
-    );
-    if (!isMissingPath && !isMultiInstanceExeRequired) {
-      return false;
-    }
-    const rawApp = isMultiInstanceExeRequired
-      ? message.slice(multiInstanceExePrefix.length)
-      : message.slice(missingPathPrefix.length);
-    const app =
-      rawApp === "codex" ||
-      rawApp === "claude" ||
-      rawApp === "antigravity" ||
-      rawApp === "vscode" ||
-      rawApp === "windsurf" ||
-      rawApp === "kiro" ||
-      rawApp === "cursor" ||
-      rawApp === "grok" ||
-      rawApp === "codebuddy" ||
-      rawApp === "codebuddy_cn" ||
-      rawApp === "qoder" ||
-      rawApp === "zcode"
-        ? rawApp
-        : appType;
+    const invalidWorkbuddyPath = readInvalidWorkbuddyPath(error);
+    const app = invalidWorkbuddyPath ? 'workbuddy' : message === 'APP_PATH_NOT_FOUND:antigravity_legacy'
+      ? 'antigravity'
+      : message.startsWith('CLAUDE_MULTI_INSTANCE_REQUIRES_EXE:')
+        ? 'claude'
+        : readMissingLaunchPathApp(error);
+    if (!app || !isLaunchPathApp(app)) return false;
+    const pathRuntimeTarget = message === 'APP_PATH_NOT_FOUND:antigravity_legacy'
+      ? 'antigravity' : app === 'antigravity' ? 'antigravity_ide' : undefined;
     const runtimeTarget =
       appType === "antigravity" || appType === "antigravity_ide"
         ? appType
         : undefined;
-    const retry = instanceId
+    const retry = message.startsWith('APP_PATH_MISSING_AFTER_SWITCH:')
+      ? { kind: 'launchOnly' as const, instanceId, runtimeTarget }
+      : instanceId
       ? { kind: "instance" as const, instanceId, runtimeTarget }
       : { kind: "default" as const, runtimeTarget };
     window.dispatchEvent(
-      new CustomEvent("app-path-missing", { detail: { app, retry } }),
+      new CustomEvent("app-path-missing", { detail: { app, pathRuntimeTarget, retry, invalidWorkbuddyPath } }),
     );
-    return true;
-  };
-
-  const handleCodexManagedStoreLaunchError = (error: unknown) => {
-    const message = String(error ?? "").replace(/^Error:\s*/, "");
-    const prefix = "CODEX_MANAGED_STORE_LAUNCH_UNSAFE:";
-    if (appType !== "codex" || !message.startsWith(prefix)) {
-      return false;
-    }
-
-    const detail = message.slice(prefix.length).trim();
-    setMessage({
-      text: t(
-        "instances.messages.codexManagedStoreLaunchUnsafe",
-        "Windows Store 无法可靠传递实例目录，已阻止打开默认账号。请将该实例的启动方式切换为 CLI 后重试。详情：{{detail}}",
-        { detail },
-      ),
-      tone: "error",
-    });
     return true;
   };
 
@@ -1460,6 +1750,18 @@ export function InstancesManager<TAccount extends AccountLike>({
         return "already-running";
       }
 
+      if (onBeforeStart) {
+        try {
+          const allowed = await onBeforeStart(instance);
+          if (!allowed) {
+            return "cancelled";
+          }
+        } catch (error) {
+          setMessage({ text: String(error), tone: "error" });
+          return "failed";
+        }
+      }
+
       if (!preMarkedStarting) {
         markInstanceStarting(instance.id);
       }
@@ -1489,6 +1791,10 @@ export function InstancesManager<TAccount extends AccountLike>({
         }
         return "started";
       } catch (e) {
+        if (isCodexApp && isCodexLaunchCancelled(e)) return "failed";
+        if (isCodexApp && isCodexInstanceAccountConflict(e)) {
+          return "failed";
+        }
         if (onInstanceStartError) {
           try {
             if (await onInstanceStartError(e, instance)) {
@@ -1502,10 +1808,28 @@ export function InstancesManager<TAccount extends AccountLike>({
         if (handleMissingPathError(e, instance.id)) {
           return "missing-path";
         }
-        if (handleCodexManagedStoreLaunchError(e)) {
+        const retryStart = async () => {
+          const startedInstance = await startInstance(instance.id);
+          await Promise.resolve(onInstanceStarted?.(startedInstance));
+          triggerDelayedRefreshAfterStart();
+        };
+        if (
+          presentWindowsOperationError({
+            error: e,
+            operation: "launch_app",
+            retry: retryStart,
+            manualContinue: retryStart,
+          })
+        ) {
           return "failed";
         }
-        setMessage({ text: String(e), tone: "error" });
+        if (isCodexApp) {
+          return "failed";
+        }
+        const message = appType === "antigravity" || appType === "antigravity_ide"
+          ? formatAntigravitySwitchError(t, e)
+          : String(e);
+        setMessage({ text: message, tone: "error" });
         return "failed";
       } finally {
         if (!preMarkedStarting) {
@@ -1519,9 +1843,11 @@ export function InstancesManager<TAccount extends AccountLike>({
       }
     },
     [
+      appType,
       handleMissingPathError,
-      handleCodexManagedStoreLaunchError,
+      isCodexApp,
       markInstanceStarting,
+      onBeforeStart,
       onInstanceStartError,
       onInstanceStarted,
       resolveStartSuccessMessage,
@@ -1533,9 +1859,12 @@ export function InstancesManager<TAccount extends AccountLike>({
   );
 
   const handleStart = async (instance: InstanceProfile) => {
+    if (onLaunchRequest) {
+      onLaunchRequest(instance);
+      return;
+    }
     await startStoppedInstance(instance, {
-      showRunningNotice:
-        supportsStopControl && !usesTerminalLaunch(instance),
+      showRunningNotice: supportsStopControl && !usesTerminalLaunch(instance),
       showSuccessMessage: true,
     });
   };
@@ -1562,6 +1891,20 @@ export function InstancesManager<TAccount extends AccountLike>({
       await stopInstance(instance.id);
       setMessage({ text: t("instances.messages.stopped", "实例已关闭") });
     } catch (e) {
+      const retryStop = async () => {
+        await stopInstance(instance.id);
+        await refreshInstances();
+      };
+      if (
+        presentWindowsOperationError({
+          error: e,
+          operation: "stop_process",
+          retry: retryStop,
+          manualContinue: retryStop,
+        })
+      ) {
+        return;
+      }
       setMessage({ text: String(e), tone: "error" });
     } finally {
       unmarkInstanceStopping(instance.id);
@@ -1574,6 +1917,18 @@ export function InstancesManager<TAccount extends AccountLike>({
       await openInstanceWindow(runningNoticeInstance.id);
       setRunningNoticeInstance(null);
     } catch (e) {
+      if (
+        presentWindowsOperationError({
+          error: e,
+          operation: "open_path",
+          retry: async () => {
+            await openInstanceWindow(runningNoticeInstance.id);
+            setRunningNoticeInstance(null);
+          },
+        })
+      ) {
+        return;
+      }
       setMessage({ text: String(e), tone: "error" });
     }
   };
@@ -1585,6 +1940,17 @@ export function InstancesManager<TAccount extends AccountLike>({
       await openInstanceWindow(instance.id);
     } catch (e) {
       if (handleMissingPathError(e, instance.id)) {
+        return;
+      }
+      if (
+        presentWindowsOperationError({
+          error: e,
+          operation: "open_path",
+          retry: async () => {
+            await openInstanceWindow(instance.id);
+          },
+        })
+      ) {
         return;
       }
       setMessage({ text: String(e), tone: "error" });
@@ -1618,6 +1984,7 @@ export function InstancesManager<TAccount extends AccountLike>({
     setRunningNoticeInstance(null);
     setActionLoading(target.id);
     try {
+      if (isCodexApp) await preflightCodexProxyInstance(target.id);
       await stopInstance(target.id);
       const latest = await refreshInstances();
       const refreshedTarget = latest.find((item) => item.id === target.id) || {
@@ -1631,7 +1998,8 @@ export function InstancesManager<TAccount extends AccountLike>({
       if (handleMissingPathError(e, target.id)) {
         return;
       }
-      setMessage({ text: String(e), tone: "error" });
+      const prerequisite = proxyEnginePrerequisiteKey(e);
+      setMessage({ text: prerequisite ? t(prerequisite) : String(e), tone: "error" });
     } finally {
       setRestartingAll(false);
       setActionLoading(null);
@@ -1689,7 +2057,7 @@ export function InstancesManager<TAccount extends AccountLike>({
           startedCount += 1;
           continue;
         }
-        if (outcome === "already-running") {
+        if (outcome === "already-running" || outcome === "cancelled") {
           continue;
         }
         return;
@@ -1776,200 +2144,107 @@ export function InstancesManager<TAccount extends AccountLike>({
     formInitMode,
   ]);
 
-  const formCodexQuickPresetOptions = useMemo(
-    () => [
-      {
-        id: "default" as CodexQuickConfigPresetId,
-        label: t("instances.form.codexQuickConfig.presetDefaultShort", "默认"),
-        desc: t(
-          "instances.form.codexQuickConfig.presetDefaultDesc",
-          "移除两个字段，回到官方默认",
-        ),
-      },
-      {
-        id: "preset_516k" as CodexQuickConfigPresetId,
-        label: t("instances.form.codexQuickConfig.preset516kShort", "516K"),
-        desc: t(
-          "instances.form.codexQuickConfig.preset516kDesc",
-          "context=516000 / compact=460000",
-        ),
-      },
-      {
-        id: "preset_1m" as CodexQuickConfigPresetId,
-        label: t("instances.form.codexQuickConfig.preset1mShort", "1M"),
-        desc: t(
-          "instances.form.codexQuickConfig.preset1mDesc",
-          "context=1000000 / compact=900000",
-        ),
-      },
-      {
-        id: "custom" as CodexQuickConfigPresetId,
-        label: t("instances.form.codexQuickConfig.presetCustomShort", "自定义"),
-        desc: t(
-          "instances.form.codexQuickConfig.presetCustomDesc",
-          "手动填写上下文与压缩阈值",
-        ),
-      },
-    ],
-    [t],
-  );
-
   const applyFormCodexQuickConfig = useCallback(
     (nextConfig: CodexQuickConfig) => {
-      const detectedModelContextWindow =
-        nextConfig.detected_model_context_window ?? null;
-      const detectedAutoCompactTokenLimit =
-        nextConfig.detected_auto_compact_token_limit ?? null;
-      const presetId = resolveCodexQuickConfigPresetId(
-        detectedModelContextWindow,
-        detectedAutoCompactTokenLimit,
-      );
       setFormCodexQuickConfig(nextConfig);
-      setFormCodexQuickConfigPresetId(presetId);
-      setFormCodexQuickContextWindowInput(
-        String(detectedModelContextWindow ?? CONTEXT_WINDOW_1M),
+      setFormExperimentalModelCatalogEnabled(
+        nextConfig.experimental_model_catalog_enabled,
       );
-      setFormCodexQuickCompactLimitInput(
-        String(
-          detectedAutoCompactTokenLimit ?? DEFAULT_AUTO_COMPACT_TOKEN_LIMIT,
-        ),
+      setFormExperimentalModels(nextConfig.experimental_model_catalog_models);
+      setFormExperimentalDefaultModelId(
+        nextConfig.experimental_model_catalog_default_model_id ?? null,
       );
+      setFormExperimentalModelsError(null);
     },
     [],
   );
 
-  const formCodexQuickIsCustomPreset =
-    formCodexQuickConfigPresetId === "custom";
-  const formCodexQuickDetectedModelContextWindow =
-    formCodexQuickConfig?.detected_model_context_window ?? null;
-  const formCodexQuickDetectedAutoCompactTokenLimit =
-    formCodexQuickConfig?.detected_auto_compact_token_limit ?? null;
-  const formCodexQuickParsedContextWindow = useMemo(
-    () => parsePositiveInteger(formCodexQuickContextWindowInput),
-    [formCodexQuickContextWindowInput],
+  const applyCopySourceSettings = useCallback(
+    (source: InstanceProfile) => {
+      setFormLaunchMode(resolveInstanceLaunchMode(source));
+      setFormAppSpeed(source.appSpeed ?? "standard");
+      setFormExtraArgs(source.extraArgs || "");
+      setFormWorkingDir(source.workingDir || "");
+      setFormBindAccountId(source.bindAccountId || "");
+      setFormModelRoutingEnabled(Boolean(source.modelRouting?.enabled));
+      setFormModelRoutes(
+        source.modelRouting?.routes?.map((route) => ({ ...route })) ?? [],
+      );
+      const sourceName = source.isDefault
+        ? t("instances.defaultName", "默认实例")
+        : source.name?.trim() || source.id;
+      const nextName = t("instances.form.copyName", {
+        name: sourceName,
+      });
+      setFormName((current) => {
+        if (!current.trim() || current === copyAutoNameRef.current) {
+          copyAutoNameRef.current = nextName;
+          return nextName;
+        }
+        return current;
+      });
+      if (!isCodexApp) return;
+      setFormCodexQuickConfigError(null);
+      setFormCodexQuickConfigLoading(true);
+      void getCodexInstanceQuickConfig(source.id)
+        .then((config) => {
+          applyFormCodexQuickConfig(config);
+        })
+        .catch((error) => {
+          setFormCodexQuickConfigError(
+            String(error).replace(/^Error:\s*/, ""),
+          );
+        })
+        .finally(() => {
+          setFormCodexQuickConfigLoading(false);
+        });
+    },
+    [applyFormCodexQuickConfig, isCodexApp, t],
   );
-  const formCodexQuickParsedCompactLimit = useMemo(
-    () => parsePositiveInteger(formCodexQuickCompactLimitInput),
-    [formCodexQuickCompactLimitInput],
-  );
-  const formCodexQuickContextWindowError = useMemo(() => {
-    if (!formCodexQuickIsCustomPreset) return null;
-    if (formCodexQuickParsedContextWindow !== null) return null;
-    return t(
-      "instances.form.codexQuickConfig.validation.contextWindowInvalid",
-      "上下文窗口必须是大于 0 的整数",
-    );
-  }, [formCodexQuickIsCustomPreset, formCodexQuickParsedContextWindow, t]);
-  const formCodexQuickCompactLimitError = useMemo(() => {
-    if (!formCodexQuickIsCustomPreset) return null;
-    if (formCodexQuickParsedCompactLimit !== null) return null;
-    return t(
-      "instances.form.codexQuickConfig.validation.autoCompactInvalid",
-      "自动压缩阈值必须是大于 0 的整数",
-    );
-  }, [formCodexQuickIsCustomPreset, formCodexQuickParsedCompactLimit, t]);
-  const formCodexQuickValidationError =
-    formCodexQuickContextWindowError ?? formCodexQuickCompactLimitError;
-  const formCodexQuickTargetConfig = useMemo<CodexQuickConfigTarget>(() => {
-    if (formCodexQuickConfigPresetId === "custom") {
-      return {
-        modelContextWindow: formCodexQuickParsedContextWindow,
-        autoCompactTokenLimit: formCodexQuickParsedCompactLimit,
-      };
-    }
-    return CODEX_QUICK_CONFIG_PRESETS[formCodexQuickConfigPresetId];
+
+  useEffect(() => {
+    if (editing || !showModal || formInitMode !== "copy") return;
+    const source = selectedCopySourceInstance;
+    if (!source) return;
+    if (lastAppliedCopySourceRef.current === source.id) return;
+    lastAppliedCopySourceRef.current = source.id;
+    applyCopySourceSettings(source);
   }, [
-    formCodexQuickConfigPresetId,
-    formCodexQuickParsedCompactLimit,
-    formCodexQuickParsedContextWindow,
+    applyCopySourceSettings,
+    editing,
+    formInitMode,
+    selectedCopySourceInstance,
+    showModal,
   ]);
-  const formCodexQuickDetectedPresetId = useMemo(
-    () =>
-      resolveCodexQuickConfigPresetId(
-        formCodexQuickDetectedModelContextWindow,
-        formCodexQuickDetectedAutoCompactTokenLimit,
-      ),
-    [
-      formCodexQuickDetectedAutoCompactTokenLimit,
-      formCodexQuickDetectedModelContextWindow,
-    ],
-  );
+
   const formCodexQuickConfigDirty = useMemo(() => {
     if (!formCodexQuickConfig) return false;
     return (
-      formCodexQuickDetectedModelContextWindow !==
-        formCodexQuickTargetConfig.modelContextWindow ||
-      formCodexQuickDetectedAutoCompactTokenLimit !==
-        formCodexQuickTargetConfig.autoCompactTokenLimit
+      formCodexQuickConfig.experimental_model_catalog_enabled !==
+        formExperimentalModelCatalogEnabled ||
+      JSON.stringify(formCodexQuickConfig.experimental_model_catalog_models) !==
+        JSON.stringify(formExperimentalModels) ||
+      (formCodexQuickConfig.experimental_model_catalog_default_model_id ??
+        null) !== formExperimentalDefaultModelId
     );
   }, [
     formCodexQuickConfig,
-    formCodexQuickDetectedAutoCompactTokenLimit,
-    formCodexQuickDetectedModelContextWindow,
-    formCodexQuickTargetConfig.autoCompactTokenLimit,
-    formCodexQuickTargetConfig.modelContextWindow,
+    formExperimentalModelCatalogEnabled,
+    formExperimentalDefaultModelId,
+    formExperimentalModels,
   ]);
-  const formCodexQuickConfigWarning = useMemo(() => {
-    if (!formCodexQuickConfig) return null;
-    if (
-      (formCodexQuickDetectedModelContextWindow == null) !==
-      (formCodexQuickDetectedAutoCompactTokenLimit == null)
-    ) {
-      return t("instances.form.codexQuickConfig.partialDetected", {
-        defaultValue:
-          "检测到当前两个字段并不完整：model_context_window={{context}}，model_auto_compact_token_limit={{compact}}。保存后会按当前方案改写。",
-        context:
-          formCodexQuickDetectedModelContextWindow ??
-          t("instances.form.codexQuickConfig.notSet", "未设置"),
-        compact:
-          formCodexQuickDetectedAutoCompactTokenLimit ??
-          t("instances.form.codexQuickConfig.notSet", "未设置"),
-      });
-    }
-    if (
-      formCodexQuickDetectedPresetId === "custom" &&
-      formCodexQuickConfigPresetId !== "custom"
-    ) {
-      return t("instances.form.codexQuickConfig.customDetected", {
-        defaultValue:
-          "检测到当前 config.toml 为自定义值：model_context_window={{context}}，model_auto_compact_token_limit={{compact}}。保存后会按你选择的预设改写。",
-        context:
-          formCodexQuickDetectedModelContextWindow ??
-          t("instances.form.codexQuickConfig.notSet", "未设置"),
-        compact:
-          formCodexQuickDetectedAutoCompactTokenLimit ??
-          t("instances.form.codexQuickConfig.notSet", "未设置"),
-      });
+  const formExperimentalModelUnavailableMessage = useMemo(() => {
+    const reason =
+      formCodexQuickConfig?.experimental_model_catalog_unavailable_reason;
+    if (!reason) return null;
+    if (reason === "catalog_conflict") {
+      return t(
+        "codex.experimentalModelCatalog.unavailable.catalogConflict",
+        "已有其他 model_catalog_json，禁止覆盖。",
+      );
     }
     return null;
-  }, [
-    formCodexQuickConfig,
-    formCodexQuickConfigPresetId,
-    formCodexQuickDetectedAutoCompactTokenLimit,
-    formCodexQuickDetectedModelContextWindow,
-    formCodexQuickDetectedPresetId,
-    t,
-  ]);
-
-  const handleFormCodexQuickPresetChange = useCallback(
-    (nextPreset: CodexQuickConfigPresetId) => {
-      setFormCodexQuickConfigError(null);
-      setFormCodexQuickConfigPresetId(nextPreset);
-      if (nextPreset !== "custom") {
-        const preset = CODEX_QUICK_CONFIG_PRESETS[nextPreset];
-        setFormCodexQuickContextWindowInput(
-          String(preset.modelContextWindow ?? CONTEXT_WINDOW_1M),
-        );
-        setFormCodexQuickCompactLimitInput(
-          String(
-            preset.autoCompactTokenLimit ?? DEFAULT_AUTO_COMPACT_TOKEN_LIMIT,
-          ),
-        );
-      }
-    },
-    [],
-  );
-
+  }, [formCodexQuickConfig, t]);
   const handleOpenFormCodexConfigToml = useCallback(async () => {
     if (!editing) return;
     setFormCodexQuickConfigError(null);
@@ -1997,6 +2272,16 @@ export function InstancesManager<TAccount extends AccountLike>({
       .then((quickConfig) => {
         if (!active) return;
         applyFormCodexQuickConfig(quickConfig);
+        if (editing.modelRouting?.enabled && editing.modelRouting.routes?.length) {
+          setFormExperimentalModels(
+            syncExperimentalModelsWithRouting(
+              quickConfig.experimental_model_catalog_models,
+              editing.modelRouting?.routes ?? [],
+              accounts,
+              true,
+            ),
+          );
+        }
       })
       .catch((error) => {
         if (!active) return;
@@ -2210,23 +2495,18 @@ export function InstancesManager<TAccount extends AccountLike>({
 
   const handleFormAccountChange = (nextId: string | null) => {
     setFormBindAccountId(resolveBindAccountValue(nextId) ?? "");
-  };
-
-  const handleInitGuideStart = async () => {
-    if (!initGuideInstance) return;
-    const target = initGuideInstance;
-    setActionLoading(target.id);
-    try {
-      const outcome = await startStoppedInstance(target, {
-        showSuccessMessage: true,
+    if (!isCodexApp || !formModelRoutingEnabled) return;
+    // 混合模型路由只在绑定可直接登录的 OAuth 订阅账号时生效。
+    // 换成普通账号 / API Key 账号 / API 服务时自动关闭路由（渠道配置保留），
+    // 不能因为路由拦住普通的账号切换与实例启动。
+    const nextAccount = nextId
+      ? accounts.find((item) => item.id === nextId) ?? null
+      : null;
+    if (!nextAccount || nextAccount.auth_mode === "apikey") {
+      setFormModelRoutingEnabled(false);
+      setMessage({
+        text: t("instances.form.modelRouting.oauthRequired"),
       });
-      if (outcome !== "started") {
-        return;
-      }
-      setInitGuideInstance(null);
-      setOpenInlineMenuId(target.id);
-    } finally {
-      setActionLoading(null);
     }
   };
 
@@ -2234,10 +2514,6 @@ export function InstancesManager<TAccount extends AccountLike>({
     instance: InstanceProfile,
     nextId: string | null,
   ) => {
-    if (!isGrokApp && instance.initialized === false) {
-      setInitGuideInstance(instance);
-      return;
-    }
     if (!nextId) return;
     const normalizedNextId = resolveBindAccountValue(nextId);
     const sameSelection = (instance.bindAccountId || null) === normalizedNextId;
@@ -2248,6 +2524,7 @@ export function InstancesManager<TAccount extends AccountLike>({
         instanceId: instance.id,
         bindAccountId: normalizedNextId,
         followLocalAccount: instance.isDefault ? false : undefined,
+        deferBindAccountApplication: isCodexApp,
       });
     } catch (e) {
       setMessage({ text: String(e), tone: "error" });
@@ -2284,7 +2561,7 @@ export function InstancesManager<TAccount extends AccountLike>({
         />
       )}
 
-      <div className="toolbar instances-toolbar">
+      <AccountOverviewToolbar className="instances-toolbar">
         <div className="toolbar-left">
           <div className="search-box">
             <Search size={16} className="search-icon" />
@@ -2295,53 +2572,48 @@ export function InstancesManager<TAccount extends AccountLike>({
               onChange={(event) => setSearchQuery(event.target.value)}
             />
           </div>
-          <div className="sort-select">
-            <ArrowDownWideNarrow size={14} className="sort-icon" />
-            <select
+          <ResponsiveDisclosure variant="filters" label={t('instances.sort.label', '排序')} showLabel>
+            <SingleSelectFilterDropdown
               value={sortField}
-              onChange={(event) =>
-                setSortField(event.target.value as InstanceSortField)
+              options={[
+                { value: "createdAt", label: t("instances.sort.createdAt", "按创建时间") },
+                { value: "lastLaunchedAt", label: t("instances.sort.lastLaunchedAt", "按启动时间") },
+              ]}
+              ariaLabel={t("instances.sort.label", "排序")}
+              icon={<ArrowDownWideNarrow size={14} />}
+              onChange={(value) => previewDurableUiSetting(sortKeys.sortField, value)}
+            />
+            <button
+              className="sort-direction-btn"
+              onClick={() =>
+                previewDurableUiSetting(sortKeys.sortDirection, sortDirection === "asc" ? "desc" : "asc")
               }
-              aria-label={t("instances.sort.label", "排序")}
+              title={
+                sortDirection === "asc"
+                  ? t("instances.sort.ascTooltip", "当前：正序，点击切换为倒序")
+                  : t("instances.sort.descTooltip", "当前：倒序，点击切换为正序")
+              }
+              aria-label={t("instances.sort.toggleDirection", "切换排序方向")}
             >
-              <option value="createdAt">
-                {t("instances.sort.createdAt", "按创建时间")}
-              </option>
-              <option value="lastLaunchedAt">
-                {t("instances.sort.lastLaunchedAt", "按启动时间")}
-              </option>
-            </select>
-          </div>
-          <button
-            className="sort-direction-btn"
-            onClick={() =>
-              setSortDirection((prev) => (prev === "asc" ? "desc" : "asc"))
-            }
-            title={
-              sortDirection === "asc"
-                ? t("instances.sort.ascTooltip", "当前：正序，点击切换为倒序")
-                : t("instances.sort.descTooltip", "当前：倒序，点击切换为正序")
-            }
-            aria-label={t("instances.sort.toggleDirection", "切换排序方向")}
-          >
-            {sortDirection === "asc" ? "⬆" : "⬇"}
-          </button>
-          <button
-            className="sort-direction-btn"
-            onClick={togglePrivacyMode}
-            title={
-              privacyModeEnabled
-                ? t("privacy.showSensitive", "显示邮箱")
-                : t("privacy.hideSensitive", "隐藏邮箱")
-            }
-            aria-label={
-              privacyModeEnabled
-                ? t("privacy.showSensitive", "显示邮箱")
-                : t("privacy.hideSensitive", "隐藏邮箱")
-            }
-          >
-            {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
-          </button>
+              {sortDirection === "asc" ? <ArrowUp size={15} /> : <ArrowDown size={15} />}
+            </button>
+            <button
+              className="sort-direction-btn"
+              onClick={togglePrivacyMode}
+              title={
+                privacyModeEnabled
+                  ? t("privacy.showSensitive", "显示邮箱")
+                  : t("privacy.hideSensitive", "隐藏邮箱")
+              }
+              aria-label={
+                privacyModeEnabled
+                  ? t("privacy.showSensitive", "显示邮箱")
+                  : t("privacy.hideSensitive", "隐藏邮箱")
+              }
+            >
+              {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
+            </button>
+          </ResponsiveDisclosure>
         </div>
         <div className="toolbar-right">
           <button
@@ -2352,28 +2624,6 @@ export function InstancesManager<TAccount extends AccountLike>({
           >
             <Plus size={16} />
           </button>
-          {!isGrokApp && (
-            <button
-              className="btn btn-secondary icon-only"
-              onClick={handleStartAll}
-              disabled={bulkActionLoading || restartingAll}
-              title={t("instances.actions.startAll", "全部启动")}
-              aria-label={t("instances.actions.startAll", "全部启动")}
-            >
-              <Play size={16} />
-            </button>
-          )}
-          {supportsStopControl && (
-            <button
-              className="btn btn-secondary icon-only"
-              onClick={handleCloseAll}
-              disabled={bulkActionLoading || restartingAll}
-              title={t("instances.actions.stopAll", "全部关闭")}
-              aria-label={t("instances.actions.stopAll", "全部关闭")}
-            >
-              <Square size={16} />
-            </button>
-          )}
           <button
             className="btn btn-secondary icon-only"
             onClick={handleRefresh}
@@ -2383,9 +2633,33 @@ export function InstancesManager<TAccount extends AccountLike>({
           >
             <RefreshCw size={16} className={refreshing ? "icon-spin" : ""} />
           </button>
-          {toolbarExtraActions}
+          <ResponsiveDisclosure>
+            {!isGrokApp && (
+              <button
+                className="btn btn-secondary icon-only"
+                onClick={handleStartAll}
+                disabled={bulkActionLoading || restartingAll}
+                title={t("instances.actions.startAll", "全部启动")}
+                aria-label={t("instances.actions.startAll", "全部启动")}
+              >
+                <Play size={16} />
+              </button>
+            )}
+            {supportsStopControl && (
+              <button
+                className="btn btn-secondary icon-only"
+                onClick={handleCloseAll}
+                disabled={bulkActionLoading || restartingAll}
+                title={t("instances.actions.stopAll", "全部关闭")}
+                aria-label={t("instances.actions.stopAll", "全部关闭")}
+              >
+                <Square size={16} />
+              </button>
+            )}
+            {toolbarExtraActions}
+          </ResponsiveDisclosure>
         </div>
-      </div>
+      </AccountOverviewToolbar>
 
       {message && (
         <div
@@ -2438,10 +2712,6 @@ export function InstancesManager<TAccount extends AccountLike>({
               missing: accountMissing,
               isApiService: accountIsApiService,
             } = resolveAccount(instance);
-            const accountDisabledByInit =
-              !isGrokApp &&
-              !instance.isDefault &&
-              instance.initialized === false;
             const isInstanceStarting = startingInstanceIdSet.has(instance.id);
             const isInstanceStopping = stoppingInstanceIdSet.has(instance.id);
             const isInstanceBusy =
@@ -2493,7 +2763,14 @@ export function InstancesManager<TAccount extends AccountLike>({
                 </div>
                 <div className="instance-main-info">
                   <div className="instance-title-row">
-                    <span className="instance-name">
+                    <span
+                      className="instance-name"
+                      title={
+                        instance.isDefault
+                          ? t("instances.defaultName", "默认实例")
+                          : instance.name
+                      }
+                    >
                       {instance.isDefault
                         ? t("instances.defaultName", "默认实例")
                         : instance.name}
@@ -2504,7 +2781,12 @@ export function InstancesManager<TAccount extends AccountLike>({
                       >
                         {launchMode === "cli"
                           ? t("instances.form.launchModeCli", "CLI")
-                          : t("instances.form.launchModeApp", "桌面版")}
+                        : t("instances.form.launchModeApp", "桌面版")}
+                      </span>
+                    )}
+                    {isCodexApp && instance.modelRouting?.enabled && (
+                      <span className="instance-model-routing-badge">
+                        {t("instances.form.modelRouting.statusBadge")}
                       </span>
                     )}
                   </div>
@@ -2525,18 +2807,6 @@ export function InstancesManager<TAccount extends AccountLike>({
                 </div>
 
                 <div className="instance-account">
-                  {accountDisabledByInit ? (
-                    <button
-                      type="button"
-                      className="instance-account-disabled"
-                      onClick={() => setInitGuideInstance(instance)}
-                    >
-                      {t(
-                        "instances.labels.pendingInit",
-                        "待初始化（先启动一次）",
-                      )}
-                    </button>
-                  ) : (
                     <InlineAccountSelect
                       value={instance.bindAccountId || null}
                       onChange={(nextId) =>
@@ -2576,7 +2846,6 @@ export function InstancesManager<TAccount extends AccountLike>({
                         setOpenInlineMenuId(open ? instance.id : null);
                       }}
                     />
-                  )}
                 </div>
 
                 {isCodexApp && (
@@ -2601,6 +2870,18 @@ export function InstancesManager<TAccount extends AccountLike>({
                 </div>
 
                 <div className="instance-actions">
+                  {onManageInstanceProviders && (
+                    <button
+                      className="icon-button"
+                      title={t("t3code.providerWorkspace.linkTab")}
+                      onClick={() => onManageInstanceProviders(instance)}
+                      disabled={
+                        isInstanceBusy || restartingAll || bulkActionLoading
+                      }
+                    >
+                      <Link2 size={16} />
+                    </button>
+                  )}
                   <button
                     className="icon-button"
                     title={floatingCardActionTitle}
@@ -2656,12 +2937,20 @@ export function InstancesManager<TAccount extends AccountLike>({
                   )}
                   <button
                     className="icon-button"
+                    title={t("instances.actions.duplicate")}
+                    onClick={() => openDuplicateModal(instance)}
+                    disabled={
+                      isInstanceBusy || restartingAll || bulkActionLoading
+                    }
+                  >
+                    <Copy size={16} />
+                  </button>
+                  <button
+                    className="icon-button"
                     title={t("instances.actions.edit", "编辑")}
                     onClick={() => openEditModal(instance)}
                     disabled={
-                      isInstanceBusy ||
-                      restartingAll ||
-                      bulkActionLoading
+                      isInstanceBusy || restartingAll || bulkActionLoading
                     }
                   >
                     <Pencil size={16} />
@@ -2686,79 +2975,9 @@ export function InstancesManager<TAccount extends AccountLike>({
         </div>
       )}
 
-      {initGuideInstance && (
-        <div className="modal-overlay">
-          <div
-            className="modal instance-init-guide-modal"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="modal-header">
-              <button
-                className="btn btn-secondary icon-only"
-                onClick={() => setInitGuideInstance(null)}
-                title={t("common.back", "返回")}
-                aria-label={t("common.back", "返回")}
-              >
-                <ChevronLeft size={14} />
-              </button>
-              <h2>{t("instances.initGuide.title", "实例尚未初始化")}</h2>
-              <button
-                className="modal-close"
-                onClick={() => setInitGuideInstance(null)}
-                aria-label={t("common.close", "关闭")}
-              >
-                <X />
-              </button>
-            </div>
-            <div className="modal-body">
-              <p className="form-hint">
-                {t(
-                  "instances.initGuide.desc",
-                  "该实例为“空白实例”，当前仅创建了目录，尚未生成实例数据。",
-                )}
-              </p>
-              <div className="instance-init-guide-box">
-                {t(
-                  "instances.initGuide.tip",
-                  "请先启动一次实例，初始化完成后即可绑定账号。",
-                )}
-              </div>
-              <div className="form-group">
-                <label>
-                  {t("instances.runningDialog.pathLabel", "实例目录")}
-                </label>
-                <input
-                  className="form-input"
-                  value={initGuideInstance.userDataDir}
-                  disabled
-                />
-              </div>
-            </div>
-            <div className="modal-footer">
-              <button
-                className="btn btn-secondary"
-                onClick={() => setInitGuideInstance(null)}
-              >
-                {t("common.cancel", "取消")}
-              </button>
-              <button
-                className="btn btn-primary"
-                onClick={handleInitGuideStart}
-                disabled={
-                  actionLoading === initGuideInstance.id ||
-                  startingInstanceIdSet.has(initGuideInstance.id)
-                }
-              >
-                {t("instances.initGuide.startNow", "立即启动")}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {deleteConfirmInstance && (
         <div className="modal-overlay">
-          <div className="modal" onClick={(event) => event.stopPropagation()}>
+          <div ref={deleteConfirmDialogRef} className="modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
               <h2>{t("instances.delete.title", "删除实例")}</h2>
               <button
@@ -2778,7 +2997,7 @@ export function InstancesManager<TAccount extends AccountLike>({
               <p className="form-hint">
                 {t(
                   "instances.delete.message",
-                  "确认删除实例 {{name}}？将移除配置并删除实例目录。",
+                  "确认删除实例 {{name}}？将移除实例记录，并将受管实例目录移入回收站；自定义目录和受保护目录会保留。",
                   {
                     name: deleteConfirmInstance.name,
                   },
@@ -2797,8 +3016,11 @@ export function InstancesManager<TAccount extends AccountLike>({
                 className="btn btn-danger"
                 onClick={handleConfirmDelete}
                 disabled={actionLoading === deleteConfirmInstance.id}
+                aria-busy={actionLoading === deleteConfirmInstance.id}
               >
-                {t("common.delete", "删除")}
+                {actionLoading === deleteConfirmInstance.id
+                  ? t("common.processing", "处理中...")
+                  : t("common.delete", "删除")}
               </button>
             </div>
           </div>
@@ -2950,14 +3172,6 @@ export function InstancesManager<TAccount extends AccountLike>({
                       </span>
                     </label>
                   </div>
-                  {formInitMode === "empty" && (
-                    <div className="instance-init-note">
-                      {t(
-                        "instances.form.emptyInitHint",
-                        "选择无需复制实例，只会创建空白目录。需要启动一次后，才可以进行账号绑定。",
-                      )}
-                    </div>
-                  )}
                 </div>
               )}
 
@@ -3095,10 +3309,7 @@ export function InstancesManager<TAccount extends AccountLike>({
                           : [
                               {
                                 value: "__default__",
-                                label: t(
-                                  "instances.defaultName",
-                                  "默认实例",
-                                ),
+                                label: t("instances.defaultName", "默认实例"),
                               },
                             ]
                       }
@@ -3106,18 +3317,30 @@ export function InstancesManager<TAccount extends AccountLike>({
                         "instances.form.copySourcePlaceholder",
                         "选择来源实例",
                       )}
-                      ariaLabel={t(
-                        "instances.form.copySource",
-                        "复制来源实例",
-                      )}
+                      ariaLabel={t("instances.form.copySource", "复制来源实例")}
                       className="instance-copy-source-select"
                     />
                     <p className="form-hint">
                       {t(
                         "instances.form.copySourceDesc",
-                        "从指定实例复制配置与登录信息",
+                        "会复制来源实例的目录、绑定账号、启动方式和混合路由，不必重新配一遍。",
                       )}
                     </p>
+                    {isCodexApp && (
+                      <div className="form-group">
+                        <label>{t("instances.form.copyTimeout", "Copy timeout")}</label>
+                        <SingleSelectDropdown
+                          value={formCopyTimeoutMinutes}
+                          onChange={setFormCopyTimeoutMinutes}
+                          options={[2, 10, 30, 60].map((minutes) => ({
+                            value: String(minutes),
+                            label: copyTimeoutDuration.format(minutes),
+                          }))}
+                          ariaLabel={t("instances.form.copyTimeout", "Copy timeout")}
+                          className="instance-copy-source-select"
+                        />
+                      </div>
+                    )}
                     {selectedCopySourceInstance?.running && (
                       <p className="form-hint warning">
                         {t(
@@ -3137,57 +3360,16 @@ export function InstancesManager<TAccount extends AccountLike>({
                       ? `（${t("instances.form.optional", "可选")}）`
                       : ""}
                   </label>
-                  {supportsInstanceInitialization &&
-                  formInitMode === "empty" ? (
-                    <>
-                      {renderFormAccountSelect({
-                        value: null,
-                        onChange: () => {},
-                        disabled: true,
-                        placeholder: t(
-                          "instances.form.bindAfterInit",
-                          "初始化后可绑定",
-                        ),
-                      })}
-                      <p className="form-hint">
-                        {t(
-                          "instances.form.bindDisabledHint",
-                          "空白实例需先启动一次生成实例数据后，才可绑定账号。",
-                        )}
-                      </p>
-                    </>
-                  ) : (
-                    renderFormAccountSelect({
+                  {renderFormAccountSelect({
                       value: formBindAccountId || null,
                       onChange: handleFormAccountChange,
                     })
-                  )}
+                  }
                 </div>
               ) : (
                 <div className="form-group">
                   <label>{t("instances.form.bindAccount", "绑定账号")}</label>
-                  {!isGrokApp &&
-                  editing?.initialized === false &&
-                  !editing.isDefault ? (
-                    <>
-                      {renderFormAccountSelect({
-                        value: null,
-                        onChange: () => {},
-                        disabled: true,
-                        placeholder: t(
-                          "instances.form.bindAfterInit",
-                          "初始化后可绑定",
-                        ),
-                      })}
-                      <p className="form-hint">
-                        {t(
-                          "instances.form.bindDisabledHint",
-                          "空白实例需先启动一次生成实例数据后，才可绑定账号。",
-                        )}
-                      </p>
-                    </>
-                  ) : (
-                    renderFormAccountSelect({
+                  {renderFormAccountSelect({
                       value: formBindAccountId || null,
                       onChange: handleFormAccountChange,
                       missing: Boolean(
@@ -3196,9 +3378,69 @@ export function InstancesManager<TAccount extends AccountLike>({
                         resolveBoundAccount(formBindAccountId).missing,
                       ),
                     })
-                  )}
+                  }
                 </div>
               )}
+
+              {isCodexApp &&
+                formLaunchMode === "app" &&
+                (editing || formInitMode !== "empty") && (
+                  <CodexModelRoutingFields
+                    enabled={formModelRoutingEnabled}
+                    routes={formModelRoutes}
+                    accounts={accounts}
+                    running={Boolean(editing?.running)}
+                    hint={
+                      editing
+                        ? undefined
+                        : t("instances.form.modelRouting.createHint")
+                    }
+                    onEnabledChange={(enabled) => {
+                      setFormModelRoutingEnabled(enabled);
+                      const catalog = resolveRoutingCatalog(
+                        syncExperimentalModelsWithRouting(formExperimentalModels, formModelRoutes, accounts, enabled),
+                        formExperimentalModelCatalogEnabled,
+                        formExperimentalDefaultModelId,
+                      );
+                      setFormExperimentalModelCatalogEnabled(catalog.enabled);
+                      setFormExperimentalDefaultModelId(catalog.defaultModelId);
+                      if (
+                        !editing &&
+                        enabled &&
+                        !formName.trim()
+                      ) {
+                        setFormName(
+                          t("instances.form.modelRouting.statusBadge"),
+                        );
+                      }
+                      setFormExperimentalModels((prevModels) =>
+                        syncExperimentalModelsWithRouting(
+                          prevModels,
+                          formModelRoutes,
+                          accounts,
+                          enabled,
+                        ),
+                      );
+                    }}
+                    onRoutesChange={(nextRoutes) => {
+                      setFormModelRoutes(nextRoutes);
+                      setFormExperimentalModels((prevModels) =>
+                        syncExperimentalModelsWithRouting(
+                          prevModels,
+                          nextRoutes,
+                          accounts,
+                          formModelRoutingEnabled,
+                        ),
+                      );
+                    }}
+                    onAccountsRefresh={fetchAccounts}
+                    getAccountDisplayText={
+                      getAccountDisplayText
+                        ? (account) => getAccountDisplayText(account as TAccount)
+                        : undefined
+                    }
+                  />
+                )}
 
               <div className="form-group">
                 <label>{t("instances.form.extraArgs", "自定义启动参数")}</label>
@@ -3222,12 +3464,7 @@ export function InstancesManager<TAccount extends AccountLike>({
               {isCodexApp && editing && (
                 <div className="form-group instance-codex-quick-config">
                   <div className="instance-codex-quick-header">
-                    <label>
-                      {t(
-                        "instances.form.codexQuickConfig.title",
-                        "上下文与压缩阈值",
-                      )}
-                    </label>
+                    <label>{t("codex.modelManagement.title", "模型管理")}</label>
                     <button
                       type="button"
                       className="btn btn-secondary instance-codex-quick-open-btn"
@@ -3252,120 +3489,74 @@ export function InstancesManager<TAccount extends AccountLike>({
                     </p>
                   ) : (
                     <>
-                      <div
-                        className="instance-codex-quick-presets"
-                        role="radiogroup"
-                        aria-label={t(
-                          "instances.form.codexQuickConfig.presetLabel",
-                          "配置预设",
-                        )}
-                      >
-                        {formCodexQuickPresetOptions.map((option) => (
-                          <button
-                            key={option.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={
-                              formCodexQuickConfigPresetId === option.id
-                            }
-                            className={`instance-codex-quick-preset-btn ${
-                              formCodexQuickConfigPresetId === option.id
-                                ? "active"
-                                : ""
-                            }`}
-                            onClick={() =>
-                              handleFormCodexQuickPresetChange(option.id)
-                            }
-                          >
-                            <span className="instance-codex-quick-preset-btn__label">
-                              {option.label}
-                            </span>
-                            <span className="instance-codex-quick-preset-btn__desc">
-                              {option.desc}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                      <p className="form-hint">
-                        {t(
-                          "instances.form.codexQuickConfig.presetHint",
-                          "可直接选择预设（默认 / 516K / 1M），或切到自定义手动填写两个字段。",
-                        )}
-                      </p>
-                      <div className="instance-codex-quick-fields">
-                        <div className="instance-codex-quick-field">
-                          <label>
-                            {t(
-                              "instances.form.codexQuickConfig.contextWindow",
-                              "上下文窗口",
-                            )}
+                      <div className="instance-codex-experimental-model">
+                        <div className="instance-codex-experimental-model__copy">
+                          <label htmlFor="instance-codex-experimental-model-catalog">
+                            {t("codex.modelManagement.title", "模型管理")}
                           </label>
-                          <input
-                            className="form-input"
-                            type="text"
-                            inputMode="numeric"
-                            value={formCodexQuickContextWindowInput}
-                            onChange={(event) => {
-                              setFormCodexQuickConfigError(null);
-                              setFormCodexQuickContextWindowInput(
-                                event.target.value,
-                              );
-                            }}
-                            disabled={!formCodexQuickIsCustomPreset}
-                            placeholder={String(CONTEXT_WINDOW_1M)}
-                          />
                           <p className="form-hint">
-                            {t(
-                              "instances.form.codexQuickConfig.contextWindowHint",
-                              "写入 model_context_window。仅在“自定义”模式可编辑。",
-                            )}
+                            {formExperimentalModelCatalogEnabled
+                              ? t("codex.modelManagement.enabledDescription")
+                              : t("codex.modelManagement.disabledDescription")}
                           </p>
-                          {formCodexQuickContextWindowError && (
-                            <div className="form-error instance-codex-quick-field-error">
-                              {formCodexQuickContextWindowError}
+                          {formModelRoutingEnabled && (
+                            <p className="form-hint">
+                              {t(
+                                "codex.modelManagement.routingManagedHint",
+                                "混合模型路由只在实例运行时临时使用这份模型目录，停止后自动恢复；它不会改动这里的开关状态。",
+                              )}
+                            </p>
+                          )}
+                          {formExperimentalModelUnavailableMessage && (
+                            <div className="form-error instance-codex-experimental-model__error">
+                              {formExperimentalModelUnavailableMessage}
                             </div>
                           )}
                         </div>
-                        <div className="instance-codex-quick-field">
-                          <label>
-                            {t(
-                              "instances.form.codexQuickConfig.autoCompactLimit",
-                              "自动压缩阈值",
-                            )}
-                          </label>
+                        <label className="instance-codex-experimental-model__switch">
                           <input
-                            className="form-input"
-                            type="text"
-                            inputMode="numeric"
-                            value={formCodexQuickCompactLimitInput}
-                            onChange={(event) => {
-                              setFormCodexQuickConfigError(null);
-                              setFormCodexQuickCompactLimitInput(
-                                event.target.value,
-                              );
-                            }}
-                            disabled={!formCodexQuickIsCustomPreset}
-                            placeholder={String(
-                              DEFAULT_AUTO_COMPACT_TOKEN_LIMIT,
-                            )}
+                            id="instance-codex-experimental-model-catalog"
+                            type="checkbox"
+                            checked={formExperimentalModelCatalogEnabled}
+                            onChange={(event) => void handleFormModelCatalogEnabledChange(event.target.checked)}
+                            disabled={
+                              actionLoading === editing.id ||
+                              (!formExperimentalModelCatalogEnabled &&
+                                !formCodexQuickConfig?.experimental_model_catalog_available)
+                            }
                           />
-                          <p className="form-hint">
-                            {t(
-                              "instances.form.codexQuickConfig.autoCompactLimitHint",
-                              "写入 model_auto_compact_token_limit。仅在“自定义”模式可编辑。",
-                            )}
-                          </p>
-                          {formCodexQuickCompactLimitError && (
-                            <div className="form-error instance-codex-quick-field-error">
-                              {formCodexQuickCompactLimitError}
-                            </div>
-                          )}
-                        </div>
+                          <span className="instance-codex-experimental-model__switch-track" />
+                        </label>
                       </div>
-                      {formCodexQuickConfigWarning && (
-                        <p className="form-hint warning">
-                          {formCodexQuickConfigWarning}
-                        </p>
+                      {(formExperimentalModelCatalogEnabled || formModelRoutingEnabled) && (
+                        <CodexExperimentalModelEditor
+                          instanceId={editing.id}
+                          models={formExperimentalModels}
+                          defaultModelId={formExperimentalDefaultModelId}
+                          mode="summary"
+                          availableChannels={formAvailableChannels}
+                          resolveModelSource={resolveFormModelSource}
+                          onChange={(models) => {
+                            setFormExperimentalModels(models);
+                            setFormCodexQuickConfigError(null);
+                          }}
+                          onDefaultModelChange={(modelId) => {
+                            setFormExperimentalDefaultModelId(modelId);
+                            setFormCodexQuickConfigError(null);
+                          }}
+                          onValidationChange={setFormExperimentalModelsError}
+                          onModelRemoved={(removedId) => {
+                            setFormModelRoutes((prevRoutes) =>
+                              toggleRouteModelInRoutes(prevRoutes, removedId, accounts, "remove"),
+                            );
+                          }}
+                          onModelAdded={(addedId) => {
+                            setFormModelRoutes((prevRoutes) =>
+                              toggleRouteModelInRoutes(prevRoutes, addedId, accounts, "add"),
+                            );
+                          }}
+                          disabled={actionLoading === editing.id || !formExperimentalModelCatalogEnabled}
+                        />
                       )}
                       {formCodexQuickConfigError && (
                         <div className="form-error">
