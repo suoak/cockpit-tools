@@ -1,6 +1,6 @@
 cask "cockpit-tools" do
-  version "1.3.14"
-  sha256 "f66e5711b2e5754a14c032657af263d54c3cd42d97c58d072ecc8bcf61a52a6a"
+  version "1.5.8"
+  sha256 "3b8eb9093ad930178c477862626d2ec3d8dabd02bd6250080b6951edca42a1b7"
 
   url "https://github.com/suoak/cockpit-tools/releases/download/v#{version}/SC-Cockpit.Tools_#{version}_universal.dmg",
       verified: "github.com/suoak/cockpit-tools/"
